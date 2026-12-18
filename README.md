@@ -42,6 +42,8 @@ Jupiter/
 
 知识库对应系列：`./02_wiki/06_projects/202612_reverse_antigravity/`。
 
+新增 POC 时，README 骨架参照知识库模板（权威版本）：`./00_schema/templates/01_sdlc/jupiter-poc/poc-readme.template.md`。
+
 ## 链接约定
 
 文档中 `./02_wiki/...` 形式的链接是本机知识库锚点，不是本仓库内路径，在 GitHub 上不可解析，这是预期行为。
