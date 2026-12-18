@@ -1,0 +1,21 @@
+# 本地映射与 Agent 说明，不入库
+AGENTS.local.md
+
+# 凭据与令牌：任何形式都不入库
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+service-account*.json
+token*.json
+*-token.txt
+
+# 原始证据与运行产物：evidence/ 只收脱敏摘要
+logs/
+evidence-raw/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+.DS_Store
