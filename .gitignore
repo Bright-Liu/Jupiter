@@ -1,5 +1,6 @@
 # 本地映射与 Agent 说明，不入库
 AGENTS.local.md
+CLAUDE.local.md
 
 # 凭据与令牌：任何形式都不入库
 .env
