@@ -1,0 +1,31 @@
+# POC 03 agy-shell 离线测试输出（脱敏）
+- 日期：2026-12-21
+- 来源：npm test（tsc 构建 + node --test，夹具为本地 fake-agy.mjs，全程无网络、无登录态）
+- 路径脱敏：/Users/kaixin → ~
+
+
+> agy-shell-poc@0.1.0 test
+> npm run build && node --test --test-concurrency=1 test/offline.test.mjs
+
+
+> agy-shell-poc@0.1.0 build
+> tsc -p tsconfig.json
+
+✔ healthz reports ok and breaker state (47.64675ms)
+✔ /v1/models lists catalog families from the fake agy (5.789208ms)
+✔ non-stream completion returns OpenAI shape with usage and stop finish (176.997375ms)
+✔ stream completion emits role, deltas, finish_reason, usage and [DONE] (74.769958ms)
+✔ multi-turn with x-agy-session reuses one hot ACP session (warm incremental) (77.48ms)
+✔ tool loop: parallel tool_calls returned, tool results continue the hot session (235.943625ms)
+✔ upstream 429 stops on attempt 1 and trips identity cooldown (threshold=1) (124.305583ms)
+✔ upstream TOS 403 freezes the channel on first occurrence (107.81925ms)
+✔ bearer token auth gates /v1/* when configured (85.61525ms)
+✔ breaker unit: 429 window counting, cooldown, and TOS freeze (0.464542ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2944.427875
