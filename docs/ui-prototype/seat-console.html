@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>坐席池化平台 · 页面原型（假数据）</title>
+<style>
+  :root {
+    --bg: #f4f6f9; --card: #ffffff; --ink: #1f2937; --muted: #6b7280;
+    --line: #e5e7eb; --accent: #2563eb; --accent-soft: #eff6ff;
+    --ok: #10b981; --ok-soft: #ecfdf5; --busy: #3b82f6; --busy-soft: #eff6ff;
+    --warm: #22c55e; --warm-soft: #f0fdf4; --cold: #94a3b8; --cold-soft: #f1f5f9;
+    --cool: #f59e0b; --cool-soft: #fffbeb; --frozen: #ef4444; --frozen-soft: #fef2f2;
+    --c1: #7c3aed; --c1-soft: #f5f3ff; --c2: #0d9488; --c2-soft: #f0fdfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { background: #111827; color: #f9fafb; padding: 14px 24px; display: flex;
+           align-items: baseline; gap: 14px; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: #374151; color: #d1d5db; }
+  .pill.warn { background: #7c2d12; color: #fed7aa; }
+  header .right { margin-left: auto; font-size: 12px; color: #9ca3af; }
+  nav { position: sticky; top: 0; z-index: 5; background: var(--card); border-bottom: 1px solid var(--line);
+        padding: 0 24px; display: flex; gap: 4px; }
+  nav button { border: 0; background: none; padding: 12px 16px; font: inherit; color: var(--muted);
+               cursor: pointer; border-bottom: 2px solid transparent; }
+  nav button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  main { padding: 20px 24px 48px; max-width: 1180px; margin: 0 auto; }
+  section.tab { display: none; }
+  section.tab.active { display: block; }
+  h2 { font-size: 15px; margin: 22px 0 10px; }
+  h2 .ref { font-weight: 400; color: var(--muted); font-size: 12px; margin-left: 8px; }
+  .grid { display: grid; gap: 12px; }
+  .g4 { grid-template-columns: repeat(4, 1fr); }
+  .g3 { grid-template-columns: repeat(3, 1fr); }
+  .g2 { grid-template-columns: 3fr 2fr; }
+  @media (max-width: 900px) { .g4, .g3, .g2 { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; }
+  .stat .num { font-size: 26px; font-weight: 700; line-height: 1.2; }
+  .stat .sub { font-size: 12px; color: var(--muted); }
+  .badge { display: inline-block; font-size: 12px; padding: 1px 9px; border-radius: 999px; white-space: nowrap; }
+  .b-cold   { background: var(--cold-soft);   color: #475569; }
+  .b-warm   { background: var(--warm-soft);   color: #15803d; }
+  .b-busy   { background: var(--busy-soft);   color: #1d4ed8; }
+  .b-cool   { background: var(--cool-soft);   color: #b45309; }
+  .b-frozen { background: var(--frozen-soft); color: #b91c1c; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--line);
+       padding: 6px 8px; white-space: nowrap; }
+  td { border-bottom: 1px solid var(--line); padding: 7px 8px; vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  td.mono, .mono { font-family: var(--mono); font-size: 12px; }
+  .flow { display: flex; flex-direction: column; gap: 10px; }
+  .frow { display: flex; align-items: stretch; gap: 10px; }
+  .fnode { border: 1.5px solid var(--line); border-radius: 10px; padding: 8px 12px; background: var(--card);
+           font-size: 13px; text-align: center; flex: 1; }
+  .fnode b { display: block; font-size: 13px; }
+  .fnode .d { color: var(--muted); font-size: 12px; }
+  .fnode.gateway { border-color: #a78bfa; background: #f5f3ff; }
+  .fnode.external { background: #f9fafb; color: #475569; }
+  .farrow { align-self: center; color: var(--muted); font-size: 12px; text-align: center; min-width: 110px; }
+  .farrow .lbl { display: block; color: var(--accent); }
+  .chan { border-top: 3px solid var(--line); border-radius: 10px; background: var(--card);
+          padding: 12px 14px; flex: 1; }
+  .chan.c1 { border-top-color: var(--c1); }
+  .chan.c2 { border-top-color: var(--c2); }
+  .chan .tag { font-size: 12px; font-weight: 600; }
+  .chan.c1 .tag { color: var(--c1); }
+  .chan.c2 .tag { color: var(--c2); }
+  .steps { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; font-size: 12.5px; }
+  .steps .s { background: var(--accent-soft); color: #1e40af; border-radius: 6px; padding: 3px 9px; white-space: nowrap; }
+  .steps .a { color: var(--muted); }
+  .sm { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .sm .st { border-radius: 8px; padding: 8px 12px; font-size: 12.5px; text-align: center; min-width: 92px; }
+  .sm .ar { color: var(--muted); font-size: 12px; text-align: center; max-width: 130px; }
+  .sm .ar .lbl { display: block; color: #64748b; font-size: 11px; }
+  .kv { font-size: 13px; }
+  .kv dt { color: var(--muted); margin-top: 8px; }
+  .kv dd { margin: 1px 0 0; }
+  pre { background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 12px 14px; overflow: auto;
+        font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
+  .note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .warnbox { background: var(--cool-soft); border: 1px solid #fde68a; border-radius: 10px;
+             padding: 10px 14px; font-size: 13px; }
+  .critbox { background: var(--frozen-soft); border: 1px solid #fecaca; border-radius: 10px;
+             padding: 10px 14px; font-size: 13px; }
+  .lvl { display: inline-block; font-size: 11px; padding: 0 7px; border-radius: 5px; font-weight: 600; }
+  .lv-info { background: var(--cold-soft); color: #475569; }
+  .lv-warn { background: var(--cool-soft); color: #b45309; }
+  .lv-high { background: #ffedd5; color: #c2410c; }
+  .lv-crit { background: var(--frozen-soft); color: #b91c1c; }
+  footer { padding: 18px 24px 40px; color: var(--muted); font-size: 12px; max-width: 1180px; margin: 0 auto; }
+  .legend { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>坐席池化平台 · 管理控制台</h1>
+  <span class="pill warn">页面原型 · 全部为假数据</span>
+  <span class="pill">试点规模 40 身份</span>
+  <span class="right">对照文档：seat_pool_production_design.md · 2026-12-21</span>
+</header>
+
+<nav id="nav">
+  <button data-t="overview" class="active">总览</button>
+  <button data-t="pool">坐席池</button>
+  <button data-t="channels">通道与模型</button>
+  <button data-t="ledger">台账与对账</button>
+  <button data-t="alerts">告警与熔断</button>
+  <button data-t="employee">员工接入</button>
+</nav>
+
+<main>
+
+<!-- ================= 总览 ================= -->
+<section class="tab active" id="tab-overview">
+  <h2>系统拓扑 <span class="ref">生产设计篇 §3 系统上下文 · §4 逻辑视图</span></h2>
+  <div class="card flow">
+    <div class="frow">
+      <div class="fnode" style="flex:2"><b>员工的 Agent</b><span class="d">Claude Code · WorkBuddy · 自研 Agent</span></div>
+      <div class="farrow"><span class="lbl">OpenAI / Anthropic 协议</span>唯一入口</div>
+      <div class="fnode gateway" style="flex:1.4"><b>New API</b><span class="d">令牌 · 分组 · 按人计量</span></div>
+      <div class="farrow"><span class="lbl">按模型名分流</span></div>
+    </div>
+    <div class="frow">
+      <div class="chan c1">
+        <span class="tag">通道一 · ge-assistant-*</span>
+        <div class="steps">
+          <span class="s">assistant-adapter</span><span class="a">→</span>
+          <span class="s">Discovery Engine streamAssist</span><span class="a">→</span>
+          <span class="s">Assistant 日池</span>
+        </div>
+        <div class="note">官方接口直调（ADC / 服务账号）。计量按次：200 次/席/日，试点 40 席合计 8,000 次/日。</div>
+      </div>
+      <div class="chan c2">
+        <span class="tag">通道二 · agy-gemini-*</span>
+        <div class="steps">
+          <span class="s">seat-router</span><span class="a">→</span>
+          <span class="s">seat-agent</span><span class="a">→</span>
+          <span class="s">agy-shell（POC 03）</span><span class="a">→</span>
+          <span class="s">官方 agy 进程</span><span class="a">→</span>
+          <span class="s">开发工具周池</span>
+        </div>
+        <div class="note">出网由官方二进制完成。计量按美元：$15/席/月折算周池，试点 40 席名义 $150/周。</div>
+      </div>
+    </div>
+    <div class="frow">
+      <div class="fnode external"><b>出海线路</b><span class="d">全部出网经固定出口 IP，长连接流式</span></div>
+      <div class="farrow"><span class="lbl">策略下发（虚线）</span></div>
+      <div class="fnode external"><b>Google 管理后台</b><span class="d">四个开关由 SRE 部署时设置</span></div>
+      <div class="farrow"></div>
+      <div class="fnode external"><b>台账数据库 + 会话缓存</b><span class="d">PostgreSQL / Redis（选型待定）</span></div>
+    </div>
+  </div>
+
+  <h2>关键数字 <span class="ref">生产设计篇 §1.5</span></h2>
+  <div class="grid g4">
+    <div class="card stat"><div class="num">40</div><div class="sub">池身份（试点），不与 4000 坐席一一对应</div></div>
+    <div class="card stat"><div class="num">≈100</div><div class="sub">试点员工数，每人一把 New API 令牌</div></div>
+    <div class="card stat"><div class="num">8,000</div><div class="sub">通道一日池（次/日）= 40 席 × 200</div></div>
+    <div class="card stat"><div class="num">$150</div><div class="sub">通道二名义周池 = 40 席 × $3.75</div></div>
+  </div>
+
+  <h2>试点准入状态 <span class="ref">生产设计篇 §8.4</span></h2>
+  <div class="card">
+    <table>
+      <tr><th>实验</th><th>内容</th><th>状态</th></tr>
+      <tr><td class="mono">E1</td><td>Linux 容器跑 agy：登录 / 隔离 / 代理</td><td><span class="badge b-cool">无账号部分完成</span></td></tr>
+      <tr><td class="mono">E2</td><td>通道一身份归因（服务账号扣不扣坐席池）</td><td><span class="badge b-cool">已批准 · 执行中</span></td></tr>
+      <tr><td class="mono">E3-E7</td><td>额度口径 / 限速 / v1 对照 / New API 生产化 / 协议一致性</td><td><span class="badge b-cold">待执行</span></td></tr>
+      <tr><td class="mono">POC 03</td><td>agy-shell 离线原型（本平台通道二的服务壳）</td><td><span class="badge b-warm">离线 10 项断言通过</span></td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ================= 坐席池 ================= -->
+<section class="tab" id="tab-pool">
+  <h2>池身份状态机 <span class="ref">生产设计篇 §6.2</span></h2>
+  <div class="card">
+    <div class="sm">
+      <div class="st" style="background:var(--cold-soft);color:#475569">冷<br><span style="font-size:11px;color:var(--muted)">无 agy 进程</span></div>
+      <div class="ar">选中拉起<span class="lbl">→</span></div>
+      <div class="st" style="background:var(--warm-soft);color:#15803d">暖空闲<br><span style="font-size:11px;color:var(--muted)">进程在 · 无回合</span></div>
+      <div class="ar">派入回合 / 回合结束<span class="lbl">⇄</span></div>
+      <div class="st" style="background:var(--busy-soft);color:#1d4ed8">忙<br><span style="font-size:11px;color:var(--muted)">回合进行中</span></div>
+      <div class="ar">收到 429<span class="lbl">→</span></div>
+      <div class="st" style="background:var(--cool-soft);color:#b45309">冷却<br><span style="font-size:11px;color:var(--muted)">不派单</span></div>
+      <div class="ar">条款类 403 / 人工停用<span class="lbl">→</span></div>
+      <div class="st" style="background:var(--frozen-soft);color:#b91c1c">冻结<br><span style="font-size:11px;color:var(--muted)">整通道同停</span></div>
+    </div>
+    <div class="note">冷 ⇄ 暖：空闲超时（15-30 分钟）回收进程；冷却结束自动回暖。冻结退出时删除凭据卷并在 Google 侧吊销会话。</div>
+  </div>
+
+  <h2>身份分布 <span class="ref">试点 40 个：专用服务账号为主，员工自愿坐席为辅</span></h2>
+  <div class="legend">
+    <span class="badge b-cold">冷 12</span>
+    <span class="badge b-warm">暖空闲 18</span>
+    <span class="badge b-busy">忙 6</span>
+    <span class="badge b-cool">冷却 3</span>
+    <span class="badge b-frozen">冻结 1</span>
+  </div>
+
+  <div class="card">
+    <table>
+      <tr><th>身份</th><th>类型</th><th>状态</th><th>会话</th><th>本周用量 / 上限</th><th>429 计数</th><th>agy 版本</th><th>最近使用</th></tr>
+      <tr><td class="mono">pool-01</td><td>专用服务账号</td><td><span class="badge b-busy">忙</span></td><td>1</td><td class="mono">$2.14 / $7.50</td><td>0</td><td class="mono">1.6.1</td><td>1 分钟前</td></tr>
+      <tr><td class="mono">pool-02</td><td>专用服务账号</td><td><span class="badge b-warm">暖空闲</span></td><td>2</td><td class="mono">$0.87 / $7.50</td><td>0</td><td class="mono">1.6.1</td><td>6 分钟前</td></tr>
+      <tr><td class="mono">pool-03</td><td>员工自愿坐席</td><td><span class="badge b-cool">冷却</span></td><td>0</td><td class="mono">$4.60 / $7.50</td><td>2</td><td class="mono">1.6.1</td><td>12 分钟前</td></tr>
+      <tr><td class="mono">pool-04</td><td>专用服务账号</td><td><span class="badge b-cold">冷</span></td><td>0</td><td class="mono">$0.00 / $7.50</td><td>0</td><td class="mono">1.6.1</td><td>2 小时前</td></tr>
+      <tr><td class="mono">pool-07</td><td>专用服务账号</td><td><span class="badge b-busy">忙</span></td><td>2</td><td class="mono">$3.02 / $7.50</td><td>1</td><td class="mono">1.6.1</td><td>刚刚</td></tr>
+      <tr><td class="mono">pool-22</td><td>员工自愿坐席</td><td><span class="badge b-cool">冷却</span></td><td>0</td><td class="mono">$5.31 / $7.50</td><td>2</td><td class="mono">1.6.1</td><td>25 分钟前</td></tr>
+      <tr><td class="mono">pool-31</td><td>专用服务账号</td><td><span class="badge b-frozen">冻结</span></td><td>0</td><td class="mono">—</td><td>—</td><td class="mono">—</td><td>已清凭据（演练）</td></tr>
+    </table>
+    <div class="note">显示 7 / 40。单身份周上限 = 名义额度 2 倍（$7.50），替代取值（真实员工 P95 分位）是开放问题 O3。pool-31 为演练数据。</div>
+  </div>
+
+  <h2>调度规则 <span class="ref">生产设计篇 §6.2 五条</span></h2>
+  <div class="card kv">
+    <dl>
+      <dt>会话粘滞</dt><dd>一个会话固定一个身份，换会话才换身份（会话键 = 系统提示 + 首条用户消息摘要）。</dd>
+      <dt>并发与限速</dt><dd>每身份并发 1-2 回合，每分钟请求数另设上限（E4 实测后定值）。</dd>
+      <dt>滚动预算</dt><dd>每身份 7 天滚动预算，台账累计，到顶停用到窗口结束。</dd>
+      <dt>熔断</dt><dd>同身份 10 分钟两次 429 进冷却；条款类 403 冻结该身份并整通道同停。</dd>
+      <dt>回收与金丝雀</dt><dd>空闲 15-30 分钟回收进程；新 agy 版本金丝雀回归 48 小时不通过不进镜像。</dd>
+    </dl>
+  </div>
+</section>
+
+<!-- ================= 通道与模型 ================= -->
+<section class="tab" id="tab-channels">
+  <h2>两条通道 <span class="ref">决策 D11：双额度池分通道，不混成一个池</span></h2>
+  <div class="grid g2">
+    <div class="chan c1">
+      <span class="tag">通道一 · Assistant 查询池</span>
+      <dl class="kv">
+        <dt>模型名前缀</dt><dd class="mono">ge-assistant-*</dd>
+        <dt>上游</dt><dd>Discovery Engine <span class="mono">streamAssist</span>（官方接口）</dd>
+        <dt>实现</dt><dd>assistant-adapter（workbuddy fork + 四缺陷修复）</dd>
+        <dt>计量</dt><dd>按次；上游无 token 用量，New API 按次或本地估算，估算值不作结算口径</dd>
+        <dt>池容量</dt><dd>200 次/席/日，按项目/区域/edition 池化</dd>
+      </dl>
+    </div>
+    <div class="chan c2">
+      <span class="tag">通道二 · AI Developer tools 周池</span>
+      <dl class="kv">
+        <dt>模型名前缀</dt><dd class="mono">agy-gemini-*</dd>
+        <dt>上游</dt><dd>官方 <span class="mono">agy acp</span>（出网 100% 官方二进制）</dd>
+        <dt>实现</dt><dd>seat-router → seat-agent → agy-shell（POC 03 原型）</dd>
+        <dt>计量</dt><dd>ACP 回合 usage 为权威，回合末对账；token × 系数折美元</dd>
+        <dt>池容量</dt><dd>$15/席/月（Plus），7 天重置不滚存；仅 Gemini 系消耗</dd>
+      </dl>
+    </div>
+  </div>
+
+  <h2>模型清单（New API 渠道视图）</h2>
+  <div class="card">
+    <table>
+      <tr><th>模型名</th><th>通道</th><th>上游实际模型</th><th>计费</th><th>说明</th></tr>
+      <tr><td class="mono">ge-assistant-carbon</td><td>通道一</td><td>streamAssist 模型别名</td><td>按次</td><td>问答 / 检索类任务</td></tr>
+      <tr><td class="mono">ge-assistant-hydrogen</td><td>通道一</td><td>streamAssist 模型别名</td><td>按次</td><td>轻量问答</td></tr>
+      <tr><td class="mono">agy-gemini-4-carbon</td><td>通道二</td><td class="mono">gemini-4-carbon-*</td><td>token 折美元</td><td>编码主力，默认 high 档</td></tr>
+      <tr><td class="mono">agy-gemini-4-hydrogen</td><td>通道二</td><td class="mono">gemini-4-hydrogen-*</td><td>token 折美元</td><td>快速迭代档</td></tr>
+      <tr><td class="mono">agy-gemini-4-neon</td><td>通道二</td><td class="mono">gemini-4-neon-*</td><td>token 折美元</td><td>长上下文档</td></tr>
+    </table>
+    <div class="note">白名单只有 Gemini 系：Claude 系经 agy 恒按量计费不扣坐席额度，永不进白名单（§7.1 硬约束）。</div>
+  </div>
+
+  <div class="critbox" style="margin-top:14px">
+    <b>PAYG 兜底（显式分组，默认关闭）</b>：席位池耗尽、429、403、超时都不会静默切到按量付费。启用需显式分组 + 显式开关 + 预算告警（验收清单第 26 条）。当前状态：<span class="badge b-frozen">已关闭</span>
+  </div>
+</section>
+
+<!-- ================= 台账与对账 ================= -->
+<section class="tab" id="tab-ledger">
+  <h2>调用台账 <span class="ref">生产设计篇 §12.2：每条记录三件事——员工令牌、所用身份、token 数</span></h2>
+  <div class="card">
+    <table>
+      <tr><th>时间</th><th>员工</th><th>令牌</th><th>模型</th><th>身份</th><th>输入</th><th>输出</th><th>缓存命中</th><th>合计</th></tr>
+      <tr><td class="mono">14:02:11</td><td>zhang.san@corp.example</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">pool-01</td><td class="mono">18,204</td><td class="mono">1,372</td><td class="mono">71%</td><td class="mono">19,576</td></tr>
+      <tr><td class="mono">14:01:47</td><td>li.si@corp.example</td><td class="mono">tok-dev-…2c</td><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">pool-02</td><td class="mono">9,410</td><td class="mono">866</td><td class="mono">64%</td><td class="mono">10,276</td></tr>
+      <tr><td class="mono">13:58:03</td><td>wang.wu@corp.example</td><td class="mono">tok-qa-…a1</td><td class="mono">ge-assistant-carbon</td><td class="mono">通道一·服务账号</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">1 次</td></tr>
+      <tr><td class="mono">13:55:29</td><td>zhang.san@corp.example</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">pool-07</td><td class="mono">42,880</td><td class="mono">3,204</td><td class="mono">83%</td><td class="mono">46,084</td></tr>
+    </table>
+    <div class="note">显示 4 / 今日 1,183 条。通道一按次记「1 次」；工具回合含挂起-唤醒，一次 API 调用可能对应多个内部步骤，台账记回合级合计。</div>
+  </div>
+
+  <div class="grid g2" style="margin-top:14px">
+    <div class="card">
+      <h3>周对账（每周一次人工核对）</h3>
+      <table>
+        <tr><th>口径</th><th>本周</th></tr>
+        <tr><td>台账合计（通道二折美元）</td><td class="mono">$96.40</td></tr>
+        <tr><td>Google 用量页（企业侧按人日志）</td><td class="mono">$97.10</td></tr>
+        <tr><td>偏差</td><td class="mono" style="color:#15803d">0.7%（阈值内）</td></tr>
+      </table>
+      <div class="note">企业侧日志前提：管理员打开 Metadata logging（默认关）。折算系数待 E3 实测定值。</div>
+    </div>
+    <div class="card">
+      <h3>员工周用量 Top（按人计量，供额度治理）</h3>
+      <table>
+        <tr><th>员工</th><th>token 合计</th><th>折美元</th></tr>
+        <tr><td class="mono">zhang.san@…</td><td class="mono">1.24M</td><td class="mono">$18.6</td></tr>
+        <tr><td class="mono">li.si@…</td><td class="mono">0.87M</td><td class="mono">$13.0</td></tr>
+        <tr><td class="mono">wang.wu@…</td><td class="mono">0.42M</td><td class="mono">$6.3</td></tr>
+      </table>
+      <div class="note">按人上限不在官方侧（官方只有粗粒度 IAM 工具），超限治理由台账判定后动 New API 令牌额度。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 告警与熔断 ================= -->
+<section class="tab" id="tab-alerts">
+  <h2>告警规则 <span class="ref">生产设计篇 §12.3</span></h2>
+  <div class="card">
+    <table>
+      <tr><th>告警</th><th>条件</th><th>级别</th><th>动作</th></tr>
+      <tr><td>条款类 403</td><td>任一身份出现一次</td><td><span class="lvl lv-crit">最高</span></td><td>冻结通道，呼叫值班</td></tr>
+      <tr><td>429 频率</td><td>单身份 10 分钟内两次</td><td><span class="lvl lv-high">高</span></td><td>该身份进冷却</td></tr>
+      <tr><td>对账偏差</td><td>台账与 Google 用量页差超阈值</td><td><span class="lvl lv-warn">中</span></td><td>人工核对</td></tr>
+      <tr><td>agy 版本变化</td><td>金丝雀版本与基线不一致</td><td><span class="lvl lv-warn">中</span></td><td>暂停通道二，跑回归</td></tr>
+      <tr><td>PAYG 开关</td><td>超额按量付费被打开</td><td><span class="lvl lv-high">高</span></td><td>关闭并排查</td></tr>
+    </table>
+  </div>
+
+  <h2>事件流（演示数据）</h2>
+  <div class="card">
+    <table>
+      <tr><th>时间</th><th>级别</th><th>事件</th><th>已执行动作</th></tr>
+      <tr><td class="mono">14:02</td><td><span class="lvl lv-warn">中</span></td><td class="mono">pool-07 收到 429 #1（窗口计数 1/2）</td><td>继续观察，无动作</td></tr>
+      <tr><td class="mono">13:47</td><td><span class="lvl lv-info">信息</span></td><td class="mono">agy 1.6.1 金丝雀回归 48h 通过</td><td>版本进镜像白名单</td></tr>
+      <tr><td class="mono">09:15</td><td><span class="lvl lv-high">高</span></td><td class="mono">pool-22 十分钟内第二次 429</td><td>pool-22 进冷却 10 分钟</td></tr>
+      <tr><td class="mono">昨日 22:31</td><td><span class="lvl lv-crit">最高</span></td><td class="mono">【演练】pool-31 注入 TOS_VIOLATION 横幅</td><td>通道冻结 → 值班确认 → 解除；全流程 42 秒</td></tr>
+    </table>
+    <div class="note">演练事件由假上游注入（POC 03 的 SIMULATE_TOS_403 场景），用于验证「条款类 403 到冻结生效 &lt; 1 分钟」的 SLO。</div>
+  </div>
+
+  <h2>可观测指标 <span class="ref">§12.1 质量属性目标</span></h2>
+  <div class="grid g4">
+    <div class="card stat"><div class="num">99.7%</div><div class="sub">月度可用性（目标 ≥ 99.5%）</div></div>
+    <div class="card stat"><div class="num">1.9s</div><div class="sub">首分片延迟 p95（目标 &lt; 3s）</div></div>
+    <div class="card stat"><div class="num">42s</div><div class="sub">403 到冻结生效（目标 &lt; 1 分钟）</div></div>
+    <div class="card stat"><div class="num">2.1min</div><div class="sub">告警触达（目标 &lt; 3 分钟）</div></div>
+  </div>
+</section>
+
+<!-- ================= 员工接入 ================= -->
+<section class="tab" id="tab-employee">
+  <h2>三步接入</h2>
+  <div class="grid g3">
+    <div class="card"><h3>1 · 领令牌</h3>在 New API 用公司邮箱注册，创建个人令牌。令牌限定可用模型组与月度额度，挂在员工名下。</div>
+    <div class="card"><h3>2 · 配 Agent</h3>把 Agent 的接口地址指向 New API，填令牌，选模型名。Agent 软件本身不换。</div>
+    <div class="card"><h3>3 · 用模型</h3>编码类用 <span class="mono">agy-gemini-*</span>（开发工具周池），问答助手类用 <span class="mono">ge-assistant-*</span>（查询日池）。</div>
+  </div>
+
+  <h2>OpenAI 兼容客户端</h2>
+  <pre>from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://newapi.corp.example/v1",   # 公司内网 New API
+    api_key="sk-你的令牌",                        # 令牌即身份，用量按人记账
+)
+resp = client.chat.completions.create(
+    model="agy-gemini-4-carbon",
+    messages=[{"role": "user", "content": "修复 tests/parser 的失败用例"}],
+    tools=get_workspace_tools(),                  # 工具照常声明，平台会回传 tool_calls
+)
+print(resp.usage)                                 # 台账与响应里的 token 数一致</pre>
+
+  <h2>Claude Code（Anthropic 协议）</h2>
+  <pre>export ANTHROPIC_BASE_URL=https://newapi.corp.example
+export ANTHROPIC_AUTH_TOKEN=sk-你的令牌
+claude --model agy-gemini-4-carbon</pre>
+
+  <h2>员工须知</h2>
+  <div class="card kv">
+    <dl>
+      <dt>额度耗尽会明确报错</dt><dd>池耗尽、限流、超时都返回明确错误，不会静默切换到按量付费通道。</dd>
+      <dt>令牌即身份</dt><dd>所有用量记在你名下；令牌泄露等于额度泄露，不要提交进代码仓库。</dd>
+      <dt>选择通道</dt><dd>编码/Agent 任务用 agy-gemini-*；普通问答用 ge-assistant-*，后者按次计数，省给需要的人。</dd>
+      <dt>限流表现</dt><dd>高峰期请求可能排队或短暂 429，属身份级熔断保护，稍后重试即可。</dd>
+    </dl>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  页面原型对应关系——总览：§3/§4/§8.4 · 坐席池：§6.2 状态机与调度规则 · 通道与模型：D11/§7.1 · 台账：§12.2 · 告警：§12.3/§12.1 · 员工接入：§8.4 回滚方案与验收 26。
+  所有数字为演示假数据；seat-router / seat-agent / 台账落库尚未开发（M4），本原型用于在开发前对齐功能理解。
+</footer>
+
+<script>
+  const nav = document.getElementById('nav');
+  nav.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    for (const b of nav.querySelectorAll('button')) b.classList.toggle('active', b === btn);
+    for (const s of document.querySelectorAll('section.tab')) {
+      s.classList.toggle('active', s.id === 'tab-' + btn.dataset.t);
+    }
+  });
+</script>
+</body>
+</html>
