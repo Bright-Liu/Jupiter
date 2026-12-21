@@ -63,6 +63,6 @@ bash scripts/install.sh --project <GCP_PROJECT_ID> --location global --app-id <G
   - `install.sh`：一键部署、常驻服务注册与健康检查。
   - `requirements.txt`：Python 依赖。
 - 原仓库：`github.com/zhengmike/workbuddy-gemini-enterprise-skill`（本地 origin 为 fork Bright-Liu/workbuddy-gemini-enterprise-skill）。
-- fork 演进：`4886c6d` 之后追加安全加固提交 `db78ba0`（2026-12-21），修复本 POC 记录的 V1/V2/V5/V6 四项缺陷，回归套件见 fork `tests/test_hardening.py`（15 项断言）。本目录 `scripts/` 快照仍为 `4886c6d` 基线，生产化以后续 fork 提交为准。
+- fork 演进：`4886c6d` 之后追加安全加固提交 `db78ba0`（2026-12-21），修复本 POC 记录的 V1/V2/V5/V6 四项缺陷，回归套件见 fork `tests/test_hardening.py`（15 项断言）。同日追加 `6ba5085`：assistant-adapter 默认迁移 Discovery Engine v1（带 tools 的请求保留 v1alpha 的 `actionSpec.actionDisabled`），移除 v1 拒绝的 `assistSkippingMode`，修复 `fileIds` 注入缺陷 V7（该字段在两版本 schema 均不存在），并补通道限速熔断（429 窗口冷却、TOS 措辞 403 冻结，回归套件 fork `tests/test_v1_migration.py` 28 项断言）。本目录 `scripts/` 快照仍为 `4886c6d` 基线，生产化以后续 fork 提交为准。
 - 知识库验证档（执行细节与证据链）：`./02_wiki/06_projects/202612_reverse_antigravity/05_testing/workbuddy_ge_skill_local_verification.md`
 - 知识库计费认知篇：`./02_wiki/06_projects/202612_reverse_antigravity/01_requirements_and_goals/google_ai_product_landscape_and_billing.md`
