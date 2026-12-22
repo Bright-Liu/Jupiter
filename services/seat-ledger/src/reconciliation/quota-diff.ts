@@ -125,10 +125,15 @@ export async function runQuotaDiff(
   params: QuotaDiffParams
 ): Promise<ReconciliationReportRow[]> {
   const channel = CHANNEL_BY_KIND[params.ledgerKind];
-  const channelCondition = channel !== undefined ? ` AND channel = '${channel}'` : '';
+  // channel 值虽是白名单常量，仍走占位符参数，与全仓全参数化风格一致
+  const channelCondition = channel !== undefined ? ' AND channel = $3' : '';
+  const platformParams =
+    channel !== undefined
+      ? [params.windowStart, params.windowEnd, channel]
+      : [params.windowStart, params.windowEnd];
   const platformResult = await runner.query(
     `${PLATFORM_AGGREGATE_SQL}${channelCondition} GROUP BY identity_id, model ORDER BY identity_id, model`,
-    [params.windowStart, params.windowEnd]
+    platformParams
   );
   const platformRows = platformResult.rows as PlatformAggregateRow[];
 

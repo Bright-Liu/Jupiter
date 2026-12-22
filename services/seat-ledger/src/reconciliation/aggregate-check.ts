@@ -10,8 +10,9 @@
  * 导入值存储形态（实现选择）：POST /ledger/v1/reconciliation/newapi-import 直接
  * 在 reconciliation_reports 落一条 status='aggregate_only' 的候选行，platform_*
  * 四列为 NULL、note 记 source；runAggregateCheck 按窗口（与可选 channel/model）
- * 取这些行，就地回填平台侧计数并把 note 改写为「聚合核对」结论。不建新表、
- * 不改 Task 4 迁移。重复 run 会对同一批行重算（幂等刷新平台侧计数）。
+ * 取这些行，就地回填平台侧计数并把 note 固定为「聚合核对结论；导入原 note」，
+ * source 线索保留。不建新表、不改 Task 4 迁移。重复 run 会对同一批行重算
+ * （幂等刷新平台侧计数，note 不重复追加）。
  *
  * 行 status 恒为 aggregate_only：本核对不产生 flagged 判定，只呈现两侧总量。
  *
@@ -36,6 +37,17 @@ const EFFECTIVE_TIME_SQL = 'coalesce(finished_at, started_at, received_at)';
 /** 聚合核对结论 note：必须明确「聚合核对」且不宣称逐请求还原。 */
 const AGGREGATE_NOTE =
   '聚合核对：按时间窗/通道/模型比较总量（非逐请求还原），平台侧来自 attempts 聚合';
+
+/**
+ * 回填时的 note 结构固定为「AGGREGATE_NOTE；导入原 note」，导入原 note 里
+ * 的 source 线索因此永久保留。原 note 已以 AGGREGATE_NOTE 开头（重复 run）
+ * 时原样保留，不无限追加。
+ */
+function buildResultNote(existing: string | null): string {
+  if (existing === null || existing.length === 0) return AGGREGATE_NOTE;
+  if (existing.startsWith(AGGREGATE_NOTE)) return existing;
+  return `${AGGREGATE_NOTE}；${existing}`;
+}
 
 interface CandidateRow extends ReconciliationReportRow {
   channel: string | null;
@@ -110,7 +122,7 @@ export async function runAggregateCheck(
        SET platform_requests = $1, platform_successes = $2, note = $3
        WHERE report_id = $4
        RETURNING ${REPORT_PROJECTION_SQL}`,
-      [platformRequests, platformSuccesses, AGGREGATE_NOTE, candidate.report_id]
+      [platformRequests, platformSuccesses, buildResultNote(candidate.note), candidate.report_id]
     );
     const row = (updated.rows as ReconciliationReportRow[])[0];
     if (row !== undefined) rows.push(row);

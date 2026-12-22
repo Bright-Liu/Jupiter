@@ -398,8 +398,9 @@ describe('POST /ledger/v1/reconciliation/run aggregate_check', () => {
     expect(row.official_requests).toBe('100');
     expect(row.platform_successes).toBe('88');
     expect(row.official_successes).toBe('90');
-    // MUST NOT 宣称逐请求还原
+    // MUST NOT 宣称逐请求还原；导入时的 source 线索在 run 后仍保留在 note 里
     expect(row.note).toContain('聚合核对');
+    expect(row.note).toContain('log_export_csv');
   });
 
   it('用例 5：无导入数据跑 aggregate_check → 0 行', async () => {
