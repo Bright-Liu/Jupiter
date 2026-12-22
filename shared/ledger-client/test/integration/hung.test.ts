@@ -204,17 +204,19 @@ describe('HungScanner（真实库）', () => {
     scanner.start();
     try {
       await waitFor(() => batches.length >= 1, '第一轮扫描');
-      // 第二轮前：再加 1 条悬挂。
+      // 第二轮前：再加 1 条悬挂。悬挂行就绪前触发的中间 tick 只会多出
+      // 一轮「当次 1 条」的扫描，所以等「最近一轮为 2」而不是等轮次数，
+      // 断言也与索引位置解耦（用 at(-1)）。
       const second = await writeStartRow({ correlation_id: 'req_hung_case05b' });
       await rewindReceivedAt(second, 10);
-      await waitFor(() => batches.length >= 2, '第二轮扫描');
+      await waitFor(() => batches.at(-1) === 2, '最近一轮扫描到 2 条悬挂');
       const observedRounds = batches.length;
       scanner.stop();
       await sleep(150);
       // stop 后不再有新一轮扫描。
       expect(batches.length).toBe(observedRounds);
       expect(batches[0]).toBe(1);
-      expect(batches[1]).toBe(2);
+      expect(batches.at(-1)).toBe(2);
     } finally {
       scanner.stop();
     }

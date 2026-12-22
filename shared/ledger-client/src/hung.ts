@@ -103,17 +103,21 @@ export class HungScanner {
     }
   }
 
-  /** 单轮扫描：防重入、异常吞掉交给 onError，永不抛出。 */
+  /** 单轮扫描：防重入；扫描查询异常吞掉交给 onError，永不抛出。 */
   private async scanOnce(): Promise<void> {
     if (this.scanning) return;
     this.scanning = true;
+    let hung: HungAttempt[];
     try {
-      const hung = await scanHungAttempts(this.pool, { hungTimeoutMs: this.options.hungTimeoutMs });
-      this.options.onScan(hung);
+      hung = await scanHungAttempts(this.pool, { hungTimeoutMs: this.options.hungTimeoutMs });
     } catch (error) {
       this.options.onError?.(error);
+      return;
     } finally {
       this.scanning = false;
     }
+    // onScan 在异常边界之外调用：扫描器只兜底扫描查询的失败，
+    // 回调自身抛出的错误不归本类吞掉，避免静默丢失。
+    this.options.onScan(hung);
   }
 }
