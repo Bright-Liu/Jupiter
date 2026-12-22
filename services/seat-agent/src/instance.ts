@@ -53,11 +53,17 @@ export interface InstanceHealth {
   pid?: number;
 }
 
-/** 注册表与聚合消费的最小实例面（便于单测注入桩实例；可选成员为 reaper 观测/回收面）。 */
+/**
+ * 注册表与聚合消费的最小实例面（便于单测注入桩实例；可选成员为 reaper 观测/回收面与
+ * Task 10 回合转发面）。shell 暴露成 {port} 结构而非完整 ShellProcess：server.ts 只需要
+ * 端口拼转发 URL，桩实例不必伪造子进程句柄。
+ */
 export interface InstanceLike {
   readonly identityId: string;
   readonly state: InstanceState;
   health(): InstanceHealth;
+  /** 当前 agy-shell 句柄的端口面（回合转发拼上游 URL 消费）；桩实例可不实现。 */
+  readonly shell?: { readonly port: number };
   /** 健康轮询（reaper 空闲判定消费）；桩实例可不实现。 */
   pollHealth?(): Promise<ShellHealth | null>;
   /** RSS 字节采样（reaper 指标消费）；桩实例可不实现。 */
@@ -68,6 +74,10 @@ export interface InstanceLike {
   markIdleCandidate?(): void;
   /** 强制停止（reaper 回收执行面）；桩实例可不实现。 */
   stop?(): Promise<void>;
+  /** 回合开始计数（server.ts 转发前调用）：ready→busy、busy 累加；桩实例可不实现。 */
+  markBusy?(): void;
+  /** 回合结束计数（server.ts 转发结算后调用）：归零且 busy 时回 ready；桩实例可不实现。 */
+  markIdle?(): void;
 }
 
 /** verify 来源未配置：start() 在任何 spawn 之前失败闭合。 */

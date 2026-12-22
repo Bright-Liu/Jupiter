@@ -1,12 +1,16 @@
 /**
- * seat-agent 入口（tasks.md 3.3 最小装配，完整装配随 Task 10 路由面扩展）：
- * loadConfig → 空注册表 + reaper → fastify server 按 resolveListenHost 规则监听 →
- * SIGTERM/SIGINT 先停 reaper 再关 server（不主动停止实例：Pod 退场由排空流程负责，
- * 空注册表下无实例可停；Task 10 接上实例创建后在此补排空语义）。
+ * seat-agent 入口（tasks.md 3.3/3.4 装配）：loadConfig → 空注册表 + reaper → fastify
+ * server 按 resolveListenHost 规则监听 → SIGTERM/SIGINT 先停 reaper 再关 server。
+ * 完整路由面（启动/停止/回合转发/取消/排空）在 server.ts；start 路由经 instanceFactory
+ * 拉新身份：create IdentityInstance → await start()（收据/摘要守卫、目录分配、spawn、
+ * 就绪等待都在实例层）。工厂失败即该次 start 请求 500，实例不进注册表（启动失败观测
+ * 走 jupiter_agy_process_start_failures_total 指标与日志）。
+ * drain 路由当前用 server.ts 内置占位（立即完成）；Task 11 在 createServer 的 opts.drain
+ * 注入真实排空并在此接 SIGTERM 排空语义。
  */
 import { loadConfig } from './config.js';
 import { createLogger } from './logger.js';
-import { InstanceRegistry } from './instance.js';
+import { IdentityInstance, InstanceRegistry } from './instance.js';
 import { createReaper } from './reaper.js';
 import { createServer, resolveListenHost } from './server.js';
 
@@ -14,7 +18,15 @@ const log = createLogger();
 const config = loadConfig();
 const registry = new InstanceRegistry();
 const reaper = createReaper(registry, { idleTimeoutMs: config.idleTimeoutMs, intervalMs: config.reapIntervalMs });
-const app = createServer(registry, { authToken: config.serviceToken, listenHost: config.listenHost });
+const app = createServer(registry, {
+  authToken: config.serviceToken,
+  listenHost: config.listenHost,
+  instanceFactory: async (identityId) => {
+    const inst = new IdentityInstance({ identityId, config });
+    await inst.start();
+    return inst;
+  },
+});
 
 const listenHost = resolveListenHost({ authToken: config.serviceToken, listenHost: config.listenHost });
 if (config.listenHost !== listenHost) {
