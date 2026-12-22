@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang=en>
+  <meta charset=utf-8>
+  <meta name=viewport content="initial-scale=1, minimum-scale=1, width=device-width">
+  <!-- diagnostic trace: bearer ya29.fake-example -->
+  <title>Error 404 (Not Found)!!1</title>
+  <style>
+    * { margin: 0; padding: 0; }
+    body { font-family: Roboto, Arial, sans-serif; color: #222; }
+  </style>
+  <body>
+    <p><b>404.</b> <ins>That's an error.</ins></p>
+    <p>The requested URL was not found on this server. <ins>That's all we know.</ins></p>
+  </body>
+</html>

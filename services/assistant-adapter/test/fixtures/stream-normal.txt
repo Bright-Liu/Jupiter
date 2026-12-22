@@ -1,0 +1,13 @@
+data: {"sessionInfo":{"session":"projects/proj-1/locations/global/collections/default_collection/engines/app-1/sessions/session-1"}}
+
+event: reply
+data: {"answer":{"replies":[{"groundedContent":{"content":{"thought":true,"text":"正在查询订单状态"}}}]}}
+
+data: {"answer":{"replies":[{"groundedContent":{"content":{"text":"您的订单已在配送中"}}}]}}
+
+data: {"answer":{"replies":[{"groundedContent":{"content":{"text":"，预计今天送达。"}}}]}}
+
+data: {"answer":{"replies":[]}}
+
+data: [DONE]
+

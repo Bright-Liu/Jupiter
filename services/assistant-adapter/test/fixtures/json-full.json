@@ -1,0 +1,31 @@
+{
+  "sessionInfo": {
+    "session": "projects/proj-1/locations/global/collections/default_collection/engines/app-1/sessions/session-full"
+  },
+  "answer": {
+    "replies": [
+      {
+        "groundedContent": {
+          "content": {
+            "text": "第一段回答。"
+          }
+        }
+      },
+      {
+        "groundedContent": {
+          "content": {
+            "thought": true,
+            "text": "整理检索结果中"
+          }
+        }
+      },
+      {
+        "groundedContent": {
+          "content": {
+            "text": "第二段回答。"
+          }
+        }
+      }
+    ]
+  }
+}
