@@ -1,0 +1,11 @@
+# BuildKit 在「构建上下文 = 仓库根、-f services/seat-router/Dockerfile」时优先读取本文件
+# （规则：<Dockerfile 路径>.dockerignore）。与 services/seat-router/.dockerignore 内容一致。
+# 默认全部排除，只放行镜像构建需要的路径，防止 .env、node_modules、web/、.worktrees/ 等进上下文。
+*
+!shared/contracts
+!services/seat-router
+shared/contracts/node_modules
+services/seat-router/node_modules
+services/seat-router/dist
+services/seat-router/.env
+services/seat-router/.env.*

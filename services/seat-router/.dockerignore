@@ -1,0 +1,16 @@
+# 本文件在「构建上下文 = services/seat-router」时生效。本服务的标准构建方式是
+# 仓库根作上下文（@jupiter/contracts 是 file:../../shared/contracts 依赖），
+# 那种构建下 BuildKit 读取的是同目录的 Dockerfile.dockerignore，内容与本文件保持一致。
+# 默认全部排除，只放行镜像构建需要的路径，防止 .env、node_modules、本地构建产物进镜像。
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!src
+!migrations
+# 放行后剔除依赖与本地产物（tsc 不复制 lua，dist 必须在容器内重新构建生成）
+node_modules
+dist
+.env
+.env.*
+*.log
