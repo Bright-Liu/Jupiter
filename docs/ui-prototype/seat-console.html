@@ -95,35 +95,469 @@
   .lv-crit { background: var(--frozen-soft); color: #b91c1c; }
   footer { padding: 18px 24px 40px; color: var(--muted); font-size: 12px; max-width: 1180px; margin: 0 auto; }
   .legend { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+  /* 0.4 新增：轮换形态 */
+  .b-reserve { background: #f5f3ff; color: #6d28d9; }
+  .b-cd      { background: #fdf2f8; color: #be185d; }
+  .b-locked  { background: #fef2f2; color: #991b1b; }
+  .bar { position: relative; height: 10px; border-radius: 5px; background: var(--line); overflow: hidden; min-width: 90px; }
+  .bar > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; }
+  .bar i.ok  { background: var(--ok); }
+  .bar i.warn { background: var(--cool); }
+  .bar i.bad { background: var(--frozen); }
+  .bar i.res { background: #a78bfa; }
+  .bucket { display: flex; flex-direction: column; gap: 2px; }
+  .bucket .lbl { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .subnav { display: flex; gap: 6px; margin: 4px 0 12px; flex-wrap: wrap; }
+  .subnav button { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 4px 12px;
+                   font: inherit; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+  .subnav button.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .subnav button .n { font-size: 11px; opacity: .8; margin-left: 3px; }
+  .seg { display: flex; gap: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; background: var(--card); padding: 5px 12px; font: inherit; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+  .seg button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; font-size: 12.5px; }
+  .toolbar .sp { margin-left: auto; }
+  .chip { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px;
+          color: var(--muted); background: var(--card); }
+  .chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .forecast { display: grid; grid-template-columns: repeat(14, 1fr); gap: 3px; margin-top: 6px; }
+  .forecast .d { border-radius: 4px; height: 26px; position: relative; }
+  .forecast .d.covered { background: #d1fae5; }
+  .forecast .d.gap { background: #fee2e2; }
+  .forecast .d.today { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .forecast .d span { position: absolute; left: 0; right: 0; top: 4px; text-align: center; font-size: 10px; color: var(--muted); }
+  .btn { border: 1px solid var(--line); background: var(--card); border-radius: 7px; padding: 4px 11px; font: inherit;
+         font-size: 12.5px; color: var(--ink); cursor: pointer; }
+  .btn.pri { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .btn.sm { padding: 2px 8px; font-size: 11.5px; }
+  .req { font-size: 12px; }
+  .req .att { color: var(--muted); font-size: 11px; display: block; margin-top: 2px; }
+  .pos { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+  .shadow { background: #f8fafc; border: 1px dashed var(--line); border-radius: 10px; padding: 10px 14px; font-size: 13px; }
 </style>
 </head>
 <body>
 <header>
   <h1>坐席池化平台 · 管理控制台</h1>
   <span class="pill warn">页面原型 · 全部为假数据</span>
-  <span class="pill">试点规模 40 身份</span>
-  <span class="right">对照文档：seat_pool_production_design.md · 2026-12-21</span>
+  <span class="pill">轮换策略 · 试点</span>
+  <span class="pill">3 Pod × 12 槽位</span>
+  <span class="right">对照文档：seat_pool_production_design.md 0.5</span>
 </header>
 
 <nav id="nav">
   <button data-t="overview" class="active">总览</button>
   <button data-t="pool">坐席池</button>
+  <button data-t="policy">调度策略</button>
   <button data-t="channels">通道与模型</button>
   <button data-t="ledger">台账与对账</button>
+  <button data-t="requests">请求监控</button>
   <button data-t="alerts">告警与熔断</button>
-  <button data-t="employee">员工接入</button>
+  <button data-t="employee">员工自助</button>
 </nav>
 
 <main>
 
 <!-- ================= 总览 ================= -->
 <section class="tab active" id="tab-overview">
+  <h2>运行形态 <span class="ref">生产设计篇 §6.3 · Pod 与槽位常驻，身份按额度消耗流转</span></h2>
+  <div class="card">
+    <div class="flow">
+      <div class="frow">
+        <div class="fnode" style="flex:1.2;border-color:#a78bfa;background:#f5f3ff"><b>储备 <span class="mono">3,842</span></b><span class="d">已登记未登入，不占槽位</span></div>
+        <div class="farrow"><span class="lbl">槽位空出 → 登入</span></div>
+        <div class="fnode" style="flex:2;border-color:#2563eb;background:#eff6ff"><b>在岗 <span class="mono">36</span></b><span class="d">3 Pod × 12 槽位 = 36 个身份，各绑一个官方 agy 进程</span></div>
+        <div class="farrow"><span class="lbl">用完 → 退出</span></div>
+        <div class="fnode" style="flex:1.2;border-color:#f472b6;background:#fdf2f8"><b>冷却中 <span class="mono">118</span></b><span class="d">已退出，等冷却截止，不占槽位</span></div>
+      </div>
+      <div class="frow" style="align-items:center">
+        <div class="farrow" style="min-width:auto;flex:1;text-align:right;padding-right:12px"><span class="lbl">↺ 冷却截止 + 预热验证通过 → 回储备</span></div>
+        <div class="fnode" style="flex:0 0 220px;border-color:#fca5a5;background:#fef2f2"><b>冻结 <span class="mono">1</span></b><span class="d">条款 403 / 管理员锁定，需人工介入</span></div>
+      </div>
+    </div>
+    <div class="note">身份是流转单元，Pod 是固定检票口。4000 个坐席任一时刻只有 36 个在岗，每个坐席每个 7 天周期被用满一次。冻结不占槽位，任一状态都可进入。</div>
+  </div>
+
+  <h2>关键数字</h2>
+  <div class="grid g4">
+    <div class="card stat"><div class="num">36 / 36</div><div class="sub">槽位占用（在岗 / 总槽位）</div></div>
+    <div class="card stat"><div class="num">3,842</div><div class="sub">储备身份数，按当前消耗可撑 <b style="color:#b45309">6.2 天</b></div></div>
+    <div class="card stat"><div class="num">5.8<span style="font-size:14px;font-weight:400"> 次/天</span></div><div class="sub">槽位周转率，每槽位每天换 5.8 个身份</div></div>
+    <div class="card stat"><div class="num">2.4<span style="font-size:14px;font-weight:400"> 小时</span></div><div class="sub">身份平均在岗时长（用满一周额度所需）</div></div>
+  </div>
+
+  <h2>储备消耗预测 <span class="ref">按近 7 天消耗节奏外推 · 借鉴 cockpit-tools 配额预测</span></h2>
+  <div class="card">
+    <div class="forecast">
+      <div class="d covered today"><span>今</span></div>
+      <div class="d covered"><span>+1</span></div>
+      <div class="d covered"><span>+2</span></div>
+      <div class="d covered"><span>+3</span></div>
+      <div class="d covered"><span>+4</span></div>
+      <div class="d covered"><span>+5</span></div>
+      <div class="d covered"><span>+6</span></div>
+      <div class="d gap"><span>+7</span></div>
+      <div class="d gap"><span>+8</span></div>
+      <div class="d gap"><span>+9</span></div>
+      <div class="d gap"><span>+10</span></div>
+      <div class="d gap"><span>+11</span></div>
+      <div class="d gap"><span>+12</span></div>
+      <div class="d gap"><span>+13</span></div>
+    </div>
+    <div class="legend" style="margin-top:10px">
+      <span class="chip" style="border-color:#10b981">■ 储备可覆盖</span>
+      <span class="chip" style="border-color:#ef4444">■ 缺口：储备耗尽但冷却中的身份还没到期</span>
+    </div>
+    <div class="note">
+      绿色 = 储备够。红色 = 储备耗尽、最早一批冷却身份尚未到期，槽位会空转。
+      当前缺口从第 7 天开始，意味着 <b>登入速度跟不上</b> 或 <b>登记的坐席不够一个周期轮转</b>。要消除缺口：加快登记、或切到常驻策略降低周转。
+    </div>
+  </div>
+
+  <div class="grid g2" style="margin-top:14px;align-items:start">
+    <div class="card">
+      <h3>Pod 槽位分布</h3>
+      <table>
+        <tr><th>Pod</th><th>槽位</th><th>忙</th><th>暖空闲</th><th>冷</th><th>限速冷却</th><th>内存</th></tr>
+        <tr><td class="mono">seat-agent-7c9f</td><td class="mono">12</td><td>6</td><td>4</td><td>2</td><td>0</td><td class="mono">5.1 / 8 GB</td></tr>
+        <tr><td class="mono">seat-agent-7d2k</td><td class="mono">12</td><td>5</td><td>5</td><td>1</td><td>1</td><td class="mono">5.4 / 8 GB</td></tr>
+        <tr><td class="mono">seat-agent-7m4x</td><td class="mono">12</td><td>7</td><td>3</td><td>2</td><td>0</td><td class="mono">5.8 / 8 GB</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3>准入状态 <span class="ref">生产设计篇 §8.4</span></h3>
+      <table>
+        <tr><th>实验</th><th>内容</th><th>状态</th></tr>
+        <tr><td class="mono">E1</td><td>Linux 容器跑 agy：登录 / 隔离 / 代理</td><td><span class="badge b-cool">无账号部分完成</span></td></tr>
+        <tr><td class="mono">E2</td><td>通道一身份归因</td><td><span class="badge b-warm">已完成</span></td></tr>
+        <tr><td class="mono">E3</td><td>配额口径与 <span class="mono">agy -p /usage</span>，调度策略前置</td><td><span class="badge b-busy">待执行 · 最高优先</span></td></tr>
+        <tr><td class="mono">E5</td><td>streamAssist v1 与 v1alpha 对照</td><td><span class="badge b-warm">已完成</span></td></tr>
+        <tr><td class="mono">E4, E6, E7</td><td>限速 / New API 渠道接入 / 协议一致性</td><td><span class="badge b-cold">待执行</span></td></tr>
+      </table>
+      <div class="note">E3 决定轮换策略能否成立：重置窗口按身份算则轮换有效，按项目算则转常驻。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 坐席池 ================= -->
+<section class="tab" id="tab-pool">
+  <h2>身份状态机 <span class="ref">生产设计篇 §6.2 · 七态，两个策略共用</span></h2>
+  <div class="card">
+    <div class="sm">
+      <div class="st" style="background:#f5f3ff;color:#6d28d9">储备<br><span style="font-size:11px;color:var(--muted)">已登记未登入<br>不占槽位</span></div>
+      <div class="ar">槽位空出，登入<span class="lbl">→</span></div>
+      <div class="st" style="background:var(--cold-soft);color:#475569">冷<br><span style="font-size:11px;color:var(--muted)">已登入无进程</span></div>
+      <div class="ar">拉起 / 空闲超时<span class="lbl">⇄</span></div>
+      <div class="st" style="background:var(--warm-soft);color:#15803d">暖空闲<br><span style="font-size:11px;color:var(--muted)">进程在 · 无回合</span></div>
+      <div class="ar">派入回合 / 回合结束<span class="lbl">⇄</span></div>
+      <div class="st" style="background:var(--busy-soft);color:#1d4ed8">忙<br><span style="font-size:11px;color:var(--muted)">回合进行中</span></div>
+    </div>
+    <div class="sm" style="margin-top:8px">
+      <div class="st" style="background:var(--cool-soft);color:#b45309">限速冷却<br><span style="font-size:11px;color:var(--muted)">限速类 429 后不派单<br>占槽位</span></div>
+      <div class="ar">冷却结束<span class="lbl">→</span></div>
+      <div class="st" style="background:var(--warm-soft);color:#15803d">暖空闲</div>
+      <div class="ar" style="max-width:none">忙 / 暖 用完判定成立<span class="lbl">→</span></div>
+      <div class="st" style="background:#fdf2f8;color:#be185d">冷却中<br><span style="font-size:11px;color:var(--muted)">已退出，等冷却截止<br>不占槽位</span></div>
+      <div class="ar">冷却截止 + 预热通过<span class="lbl">↺</span></div>
+      <div class="st" style="background:#f5f3ff;color:#6d28d9">储备</div>
+    </div>
+    <div class="sm" style="margin-top:8px">
+      <div class="st" style="background:var(--frozen-soft);color:#b91c1c">冻结<br><span style="font-size:11px;color:var(--muted)">条款 403 / 管理员锁定<br>不占槽位，需人工</span></div>
+      <div class="ar">任一状态可进入<span class="lbl">←</span></div>
+      <div class="note" style="margin:0">冻结退出时删除凭据卷并在 Google 侧吊销会话。</div>
+    </div>
+  </div>
+
+  <div class="subnav" id="pool-sub">
+    <button data-v="active" class="active">在岗 <span class="n">36</span></button>
+    <button data-v="reserve">储备 <span class="n">3,842</span></button>
+    <button data-v="cooldown">冷却中 <span class="n">118</span></button>
+    <button data-v="frozen">冻结 <span class="n">1</span></button>
+    <button data-v="lifecycle">生命周期</button>
+  </div>
+
+  <!-- 在岗 -->
+  <div class="pool-view" id="pv-active">
+    <div class="toolbar">
+      <span class="chip on">全部状态</span><span class="chip">忙 18</span><span class="chip">暖空闲 12</span><span class="chip">冷 5</span><span class="chip">限速冷却 1</span>
+      <span style="color:var(--muted)">排序</span>
+      <div class="seg"><button class="active">余量升序</button><button>在岗时长</button><button>429 计数</button></div>
+      <span class="sp"></span>
+      <button class="btn">批量移入冷却</button><button class="btn">锁定</button><button class="btn pri">+ 登入储备身份</button>
+    </div>
+    <div class="card">
+      <table>
+        <tr><th><input type="checkbox"></th><th>身份</th><th>Pod / 槽位</th><th>状态</th><th style="min-width:180px">本周额度</th><th style="min-width:180px">5 小时桶 <span class="ref" style="margin:0">待 E3</span></th><th>在岗时长</th><th>会话</th><th>429</th><th>判定</th><th>动作</th></tr>
+        <tr>
+          <td><input type="checkbox"></td><td class="mono">seat-0187</td><td class="mono">7c9f / 03</td><td><span class="badge b-busy">忙</span></td>
+          <td><div class="bucket"><div class="lbl"><span>$6.92 / $7.50</span><span>92%</span></div><div class="bar"><i class="bad" style="width:92%"></i></div></div></td>
+          <td><div class="bucket"><div class="lbl"><span>—</span><span class="mono">E3</span></div><div class="bar"><i class="res" style="width:0"></i></div></div></td>
+          <td class="mono">2h 14m</td><td>1</td><td>0</td><td><span class="badge b-cd">预警 B</span></td>
+          <td><button class="btn sm">提前换</button></td>
+        </tr>
+        <tr>
+          <td><input type="checkbox"></td><td class="mono">seat-0203</td><td class="mono">7c9f / 07</td><td><span class="badge b-busy">忙</span></td>
+          <td><div class="bucket"><div class="lbl"><span>$7.50 / $7.50</span><span>100%</span></div><div class="bar"><i class="bad" style="width:100%"></i></div></div></td>
+          <td><div class="bucket"><div class="lbl"><span>—</span><span class="mono">E3</span></div><div class="bar"><i class="res" style="width:0"></i></div></div></td>
+          <td class="mono">2h 31m</td><td>0</td><td>0</td><td><span class="badge b-frozen">用完 A</span></td>
+          <td><span class="note" style="margin:0">本回合结束后退出</span></td>
+        </tr>
+        <tr>
+          <td><input type="checkbox"></td><td class="mono">seat-0211</td><td class="mono">7d2k / 01</td><td><span class="badge b-warm">暖空闲</span></td>
+          <td><div class="bucket"><div class="lbl"><span>$5.10 / $7.50</span><span>68%</span></div><div class="bar"><i class="warn" style="width:68%"></i></div></div></td>
+          <td><div class="bucket"><div class="lbl"><span>—</span><span class="mono">E3</span></div><div class="bar"><i class="res" style="width:0"></i></div></div></td>
+          <td class="mono">1h 02m</td><td>2</td><td>0</td><td><span class="badge b-cold">正常</span></td>
+          <td><button class="btn sm">提前换</button></td>
+        </tr>
+        <tr>
+          <td><input type="checkbox"></td><td class="mono">seat-0219</td><td class="mono">7d2k / 05</td><td><span class="badge b-warm">暖空闲</span></td>
+          <td><div class="bucket"><div class="lbl"><span>$2.30 / $7.50</span><span>31%</span></div><div class="bar"><i class="ok" style="width:31%"></i></div></div></td>
+          <td><div class="bucket"><div class="lbl"><span>—</span><span class="mono">E3</span></div><div class="bar"><i class="res" style="width:0"></i></div></div></td>
+          <td class="mono">48m</td><td>0</td><td>0</td><td><span class="badge b-cold">正常</span></td>
+          <td><button class="btn sm">提前换</button></td>
+        </tr>
+        <tr>
+          <td><input type="checkbox"></td><td class="mono">seat-0234</td><td class="mono">7m4x / 09</td><td><span class="badge b-cool">限速冷却</span></td>
+          <td><div class="bucket"><div class="lbl"><span>$4.80 / $7.50</span><span>64%</span></div><div class="bar"><i class="warn" style="width:64%"></i></div></div></td>
+          <td><div class="bucket"><div class="lbl"><span>—</span><span class="mono">E3</span></div><div class="bar"><i class="res" style="width:0"></i></div></div></td>
+          <td class="mono">1h 40m</td><td>0</td><td class="mono">2</td><td><span class="badge b-cold">冷却 8m</span></td>
+          <td><button class="btn sm">解除</button></td>
+        </tr>
+        <tr>
+          <td><input type="checkbox"></td><td class="mono">seat-0240</td><td class="mono">7m4x / 11</td><td><span class="badge b-cold">冷</span></td>
+          <td><div class="bucket"><div class="lbl"><span>$0.00 / $7.50</span><span>0%</span></div><div class="bar"><i class="ok" style="width:0"></i></div></div></td>
+          <td><div class="bucket"><div class="lbl"><span>—</span><span class="mono">E3</span></div><div class="bar"><i class="res" style="width:0"></i></div></div></td>
+          <td class="mono">6m</td><td>0</td><td>0</td><td><span class="badge b-cold">刚登入</span></td>
+          <td><button class="btn sm">提前换</button></td>
+        </tr>
+      </table>
+      <div class="note">
+        显示 6 / 36。<b>判定</b>列是三叠加判据的当前状态：A = 官方余量判用完，B = 自算预算预警（停派新会话，在途回合跑完），冷却 = 限速冷却中。
+        <b>5 小时桶</b>列留空：GE 坐席是否有 5 小时桶待 E3 确认，页面按多 bucket 结构预留。
+      </div>
+    </div>
+  </div>
+
+  <!-- 储备 -->
+  <div class="pool-view" id="pv-reserve" style="display:none">
+    <div class="toolbar">
+      <span class="chip on">全部 3,842</span><span class="chip">专用账号 3,200</span><span class="chip">员工自愿 642</span><span class="chip">许可将到期 14</span>
+      <span style="color:var(--muted)">筛选</span><input class="chip" style="padding:3px 10px" placeholder="部门 / 标签 / 邮箱">
+      <span class="sp"></span>
+      <button class="btn">批量登记</button><button class="btn">导出</button><button class="btn pri">登入下一个空槽</button>
+    </div>
+    <div class="card">
+      <table>
+        <tr><th><input type="checkbox"></th><th>身份</th><th>类型</th><th>部门</th><th>许可到期</th><th>上次冷却截止</th><th>历史用满次数</th><th>预热验证</th><th>标签</th></tr>
+        <tr><td><input type="checkbox"></td><td class="mono">seat-0301</td><td>专用服务账号</td><td>平台组</td><td class="mono">2027-01-15</td><td class="mono">从未登入</td><td class="mono">0</td><td><span class="badge b-warm">通过</span></td><td><span class="chip">首批</span></td></tr>
+        <tr><td><input type="checkbox"></td><td class="mono">seat-0302</td><td>专用服务账号</td><td>平台组</td><td class="mono">2027-01-15</td><td class="mono">从未登入</td><td class="mono">0</td><td><span class="badge b-warm">通过</span></td><td><span class="chip">首批</span></td></tr>
+        <tr><td><input type="checkbox"></td><td class="mono">seat-0104</td><td>专用服务账号</td><td>数据组</td><td class="mono">2027-01-15</td><td class="mono">12-22 09:00</td><td class="mono">1</td><td><span class="badge b-warm">通过</span></td><td></td></tr>
+        <tr><td><input type="checkbox"></td><td class="mono">seat-0112</td><td>员工自愿坐席</td><td>搜索组</td><td class="mono">2027-03-01</td><td class="mono">12-22 09:00</td><td class="mono">1</td><td><span class="badge b-cool">待验证</span></td><td><span class="chip">自愿</span></td></tr>
+        <tr><td><input type="checkbox"></td><td class="mono">seat-0088</td><td>专用服务账号</td><td>平台组</td><td class="mono" style="color:#b91c1c">2027-01-02</td><td class="mono">12-21 14:00</td><td class="mono">3</td><td><span class="badge b-frozen">失败：许可</span></td><td><span class="chip">许可将到期</span></td></tr>
+      </table>
+      <div class="note">
+        显示 5 / 3,842。储备身份按「许可将到期」与「预热验证失败」优先暴露：这两类登入也会立刻退出，不该占槽位。
+        <b>历史用满次数</b>是轮换策略的核心指标：试点 1 个月后每个身份应接近 4。
+      </div>
+    </div>
+  </div>
+
+  <!-- 冷却中 -->
+  <div class="pool-view" id="pv-cooldown" style="display:none">
+    <div class="toolbar">
+      <span class="chip on">全部 118</span><span class="chip">今天到期 23</span><span class="chip">明天到期 41</span><span class="chip">3 天后 54</span>
+      <span class="sp"></span><span class="note" style="margin:0">冷却截止 = 官方 <span class="mono">reset_time</span>；拿不到时按退出时刻 + 7 天兜底</span>
+    </div>
+    <div class="card">
+      <table>
+        <tr><th>身份</th><th>退出时间</th><th>退出原因</th><th>本周期消耗</th><th>冷却截止</th><th>剩余</th><th>CD 来源</th><th>状态</th></tr>
+        <tr><td class="mono">seat-0091</td><td class="mono">14:02</td><td><span class="badge b-frozen">用完 A</span></td><td class="mono">$7.50</td><td class="mono">12-29 09:14</td><td class="mono">6d 19h</td><td class="mono">官方</td><td><span class="badge b-cd">等冷却</span></td></tr>
+        <tr><td class="mono">seat-0092</td><td class="mono">13:47</td><td><span class="badge b-frozen">用完 C</span> 429</td><td class="mono">$7.61</td><td class="mono">12-29 09:14</td><td class="mono">6d 19h</td><td class="mono">官方</td><td><span class="badge b-cd">等冷却</span></td></tr>
+        <tr><td class="mono">seat-0055</td><td class="mono">12-21 16:30</td><td><span class="badge b-frozen">用完 A</span></td><td class="mono">$7.50</td><td class="mono">12-28 16:30</td><td class="mono">5d 2h</td><td class="mono" style="color:#b45309">兜底 +7d</td><td><span class="badge b-cd">等冷却</span></td></tr>
+        <tr><td class="mono">seat-0061</td><td class="mono">12-15 10:02</td><td><span class="badge b-frozen">用完 A</span></td><td class="mono">$7.50</td><td class="mono">12-22 10:02</td><td class="mono">已到期</td><td class="mono">官方</td><td><span class="badge b-busy">预热中</span></td></tr>
+        <tr><td class="mono">seat-0067</td><td class="mono">12-15 11:20</td><td><span class="badge b-frozen">用完 A</span></td><td class="mono">$7.50</td><td class="mono">12-22 11:20</td><td class="mono">已到期</td><td class="mono">官方</td><td><span class="badge b-warm">预热通过 → 储备</span></td></tr>
+      </table>
+      <div class="note">
+        显示 5 / 118。<b>CD 来源</b>为「兜底」的身份说明 <span class="mono">agy -p /usage</span> 当时没返回 <span class="mono">reset_time</span>，E3 要查这类情况的比例。
+        冷却截止后先经一次 <span class="mono">agy -p</span> 预热请求验证额度确已恢复，再回储备。
+      </div>
+    </div>
+  </div>
+
+  <!-- 冻结 -->
+  <div class="pool-view" id="pv-frozen" style="display:none">
+    <div class="critbox">
+      <b>整条通道处于熔断状态</b>。seat-0031 于昨日 22:31 收到条款类 403（演练注入）。所有路由返回 503，需值班确认后恢复通道。该身份永久标记，不恢复。
+    </div>
+    <div class="card" style="margin-top:12px">
+      <table>
+        <tr><th>身份</th><th>冻结类型</th><th>触发时间</th><th>原因</th><th>凭据卷</th><th>Google 会话</th><th>动作</th></tr>
+        <tr><td class="mono">seat-0031</td><td><span class="badge b-locked">条款 403</span></td><td class="mono">12-21 22:31</td><td class="mono">TOS_VIOLATION（演练）</td><td>已删除</td><td>已吊销</td><td><button class="btn sm pri">恢复通道（身份不恢复）</button></td></tr>
+        <tr><td class="mono">seat-0044</td><td><span class="badge b-frozen">管理员锁定</span></td><td class="mono">12-20 10:00</td><td>人工停用：许可转移</td><td>已删除</td><td>已吊销</td><td><button class="btn sm">解锁</button> <button class="btn sm">回收站</button></td></tr>
+      </table>
+      <div class="note">两种冻结分开建模：条款 403 是自动触发、身份永久标记；管理员锁定是人工触发、跨冷却周期不恢复，可解锁。</div>
+    </div>
+  </div>
+
+  <!-- 生命周期 -->
+  <div class="pool-view" id="pv-lifecycle" style="display:none">
+    <h2 style="margin-top:0">单身份生命周期 <span class="ref">台账按身份聚合</span></h2>
+    <div class="grid g2">
+      <div class="card">
+        <h3>seat-0104 · 近 4 个周期</h3>
+        <table>
+          <tr><th>周期</th><th>登入</th><th>在岗时长</th><th>消耗</th><th>退出原因</th><th>CD 截止</th><th>预热</th></tr>
+          <tr><td class="mono">第 4 周</td><td class="mono">12-15 09:02</td><td class="mono">2h 20m</td><td class="mono">$7.50</td><td>用完 A</td><td class="mono">12-22 09:14</td><td><span class="badge b-warm">通过</span></td></tr>
+          <tr><td class="mono">第 3 周</td><td class="mono">12-08 09:01</td><td class="mono">2h 45m</td><td class="mono">$7.50</td><td>用完 A</td><td class="mono">12-15 09:14</td><td><span class="badge b-warm">通过</span></td></tr>
+          <tr><td class="mono">第 2 周</td><td class="mono">12-01 09:03</td><td class="mono">2h 10m</td><td class="mono">$7.48</td><td>用完 C</td><td class="mono">12-08 09:14</td><td><span class="badge b-warm">通过</span></td></tr>
+          <tr><td class="mono">第 1 周</td><td class="mono">11-24 09:00</td><td class="mono">3h 05m</td><td class="mono">$7.50</td><td>用完 A</td><td class="mono">12-01 09:14</td><td><span class="badge b-warm">通过</span></td></tr>
+        </table>
+        <div class="note">
+          这张表直接回答 E3 的子项 (c)：四个周期的冷却截止日都是<strong>周二 09:14</strong>。
+          若所有身份的 CD 都落在同一时刻，说明重置窗口<b>按项目算</b>，轮换策略无意义，推广期要转常驻。
+        </div>
+      </div>
+      <div class="card">
+        <h3>身份群体 · 冷却截止时刻分布</h3>
+        <table>
+          <tr><th>冷却截止</th><th>身份数</th><th>含义</th></tr>
+          <tr><td class="mono">周二 09:14</td><td class="mono">118</td><td>全部落在同一时刻</td></tr>
+          <tr><td class="mono">其他时刻</td><td class="mono">0</td><td></td></tr>
+        </table>
+        <div class="critbox" style="margin-top:10px">
+          <b>按项目算的信号</b>：118 个冷却中身份的 CD 全部是同一时刻。若 E3 确认，轮换策略在当前租户不成立。
+        </div>
+        <div class="note">试点期这张表是决定推广策略的依据，见调度策略页的决策表。</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 调度策略 ================= -->
+<section class="tab" id="tab-policy">
+  <h2>当前策略 <span class="ref">生产设计篇 §6.3 · ADR-008</span></h2>
+  <div class="card">
+    <div class="toolbar" style="margin-bottom:6px">
+      <div class="seg"><button class="active">轮换（试点）</button><button disabled title="试点结论出来后启用">常驻</button></div>
+      <span class="chip on">生效中</span>
+      <span class="sp"></span><span class="note" style="margin:0">切换策略不改代码，只改打分函数与换票时机</span>
+    </div>
+    <div class="grid g2">
+      <div class="card" style="background:#fffbeb;border-color:#fde68a">
+        <h3 style="color:#b45309">轮换策略 · 填充优先</h3>
+        <table>
+          <tr><td>目标</td><td>全部坐席的额度用满</td></tr>
+          <tr><td>在岗身份数</td><td class="mono">36 = 槽位数，固定</td></tr>
+          <tr><td>选身份打分</td><td>① 已在岗者优先 ② 余量多的先用到完 ③ 周窗口将重置者优先</td></tr>
+          <tr><td>换票时机</td><td>用完才换</td></tr>
+          <tr><td>储备队列</td><td>必需</td></tr>
+          <tr><td>登入频次</td><td>每个坐席每周期一次，约 4000 次/周</td></tr>
+        </table>
+      </div>
+      <div class="card" style="background:#f9fafb">
+        <h3>常驻策略 · 均衡 <span class="badge b-cold">未启用</span></h3>
+        <table>
+          <tr><td>目标</td><td>少量身份撑住吞吐</td></tr>
+          <tr><td>在岗身份数</td><td class="mono">等于登记的池身份数</td></tr>
+          <tr><td>选身份打分</td><td>① 剩余额度多者优先 ② 在途并发少者优先 ③ 周窗口将重置者优先</td></tr>
+          <tr><td>换票时机</td><td>几乎不换，用完进限速冷却等窗口重置</td></tr>
+          <tr><td>储备队列</td><td>不需要</td></tr>
+          <tr><td>登入频次</td><td>少，登一次用长期</td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <h2>三叠加判据 <span class="ref">轮换策略下「什么时候换票」</span></h2>
+  <div class="card">
+    <div class="grid g3">
+      <div class="card" style="background:#fffbeb;border-color:#fde68a">
+        <h3 style="color:#92400e">信号 A · 官方余量 <span class="badge b-frozen">主判据</span></h3>
+        <dl class="kv">
+          <dt>来源</dt><dd class="mono">agy -p /usage</dd>
+          <dt>精度</dt><dd>官方口径，最准</dd>
+          <dt>时效</dt><dd>按轮询周期，默认 60 分钟</dd>
+          <dt>可用性</dt><dd><span class="badge b-cool">取决于 E3</span></dd>
+        </dl>
+        <div class="warnbox" style="margin-top:8px">余量 ≤ 阈值 → <b>判用完</b>，身份直接退出</div>
+      </div>
+      <div class="card" style="background:#f0fdf4;border-color:#bbf7d0">
+        <h3 style="color:#166534">信号 B · 平台自算 <span class="badge b-cd">预警</span></h3>
+        <dl class="kv">
+          <dt>来源</dt><dd>台账累计</dd>
+          <dt>精度</dt><dd>估算，有偏差</dd>
+          <dt>时效</dt><dd>实时</dd>
+          <dt>可用性</dt><dd><span class="badge b-warm">始终可用</span></dd>
+        </dl>
+        <div class="warnbox" style="margin-top:8px">累计 ≥ 周上限 × 预警比 → <b>停派新会话</b>，在途回合跑完，等 A 或 C 确认</div>
+      </div>
+      <div class="card" style="background:#fef2f2;border-color:#fecaca">
+        <h3 style="color:#991b1b">信号 C · 配额类 429 <span class="badge b-frozen">兜底</span></h3>
+        <dl class="kv">
+          <dt>来源</dt><dd>上游响应</dd>
+          <dt>精度</dt><dd>确定</dd>
+          <dt>时效</dt><dd>滞后，事发才知道</dd>
+          <dt>可用性</dt><dd><span class="badge b-warm">始终可用</span></dd>
+        </dl>
+        <div class="warnbox" style="margin-top:8px">收到一次 → <b>判用完</b>，身份直接退出</div>
+      </div>
+    </div>
+    <div class="note" style="margin-top:12px">
+      <b>B 是预警不是判决。</b>自算预算只拦新会话，不杀在途回合。即使自算有偏差，也不会因估算错误浪费额度，最坏是提前一点停派，由 A 或 C 最终确认。
+    </div>
+  </div>
+
+  <h2>两类 429 要分开</h2>
+  <div class="card">
+    <table>
+      <tr><th>429 类型</th><th>识别依据</th><th>处理</th><th>与三叠加的关系</th></tr>
+      <tr><td><b>配额类</b></td><td class="mono">RESOURCE_EXHAUSTED / QuotaFailure</td><td>一次即判用完，身份退出进冷却中</td><td>走信号 C</td></tr>
+      <tr><td><b>限速类</b></td><td class="mono">RATE_LIMIT_EXCEEDED 或其他速率超限</td><td>10 分钟内两次进限速冷却，身份留在槽位</td><td>不走三叠加，走状态机的限速冷却态</td></tr>
+    </table>
+    <div class="note">GE 坐席上两类 429 的实际响应形态待 E3 核实。识别依据来自 antigravity-account-switcher 的 <span class="mono">failover.go:49-59</span>。</div>
+  </div>
+
+  <h2>冷却截止时间</h2>
+  <div class="card kv">
+    <dl>
+      <dt>取值优先级</dt><dd>① 官方 <span class="mono">reset_time</span>（<span class="mono">agy -p /usage</span> 输出）。② 兜底：退出时刻 + 7 天。</dd>
+      <dt>冷却截止后</dt><dd>不直接回在岗。先经一次 <span class="mono">agy -p</span> 预热请求验证额度确已恢复，再回储备队列。</dd>
+      <dt>为什么要预热</dt><dd>防止官方重置时刻与实际有偏差，导致刚登入就撞 429。</dd>
+    </dl>
+  </div>
+
+  <h2>试点结论决定推广策略 <span class="ref">E3 是前置条件</span></h2>
+  <div class="card">
+    <table>
+      <tr><th>E3 结论</th><th>推广期策略</th><th>当前页面信号</th></tr>
+      <tr><td>重置窗口<b>按身份算</b>，登入速度够</td><td><span class="badge b-warm">轮换可推广</span></td><td>各身份 CD 截止时刻分散</td></tr>
+      <tr><td>重置窗口<b>按项目算</b></td><td><span class="badge b-cool">转常驻</span>，全部身份共享同一重置时刻，轮换无意义</td><td class="mono" style="color:#b91c1c">当前观察到：118 个 CD 全在周二 09:14</td></tr>
+      <tr><td>登入速度不够</td><td>轮换只用于批量任务，日常用常驻</td><td>储备预测第 7 天起有缺口</td></tr>
+  </table>
+    <div class="critbox" style="margin-top:10px">
+      <b>两个 E3 前置条件</b>：(c) 重置窗口按谁算，决定轮换是否成立。(b) <span class="mono">agy -p /usage</span> 在 GE 坐席上是否可用，决定信号 A 能否作主判据。开源的配额查询实现全部锚定消费级端点，GE 坐席没有实测样本。
+    </div>
+  </div>
+
+  <h2>派单理由 <span class="ref">借鉴 lbjlaq「木桶短板」推荐 · 让调度可解释</span></h2>
+  <div class="card">
+    <table>
+      <tr><th>时间</th><th>会话</th><th>选中身份</th><th>打分明细</th><th>落选原因（前 2）</th></tr>
+      <tr><td class="mono">14:02:11</td><td class="mono">sess-8f3a…</td><td class="mono">seat-0211</td><td>已在岗 +50 · 余量 32% +8 · 并发 2/2 −5</td><td>seat-0187：预警 B 停派 · seat-0203：用完 A</td></tr>
+      <tr><td class="mono">14:01:47</td><td class="mono">sess-2c91…</td><td class="mono">seat-0240</td><td>已在岗 +50 · 余量 100% +20 · 并发 0/2 +5 · 周窗口将重置 +15</td><td>seat-0234：限速冷却 · seat-0219：并发满</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ================= 通道与模型 ================= -->
+<section class="tab" id="tab-channels">
   <h2>系统拓扑 <span class="ref">生产设计篇 §3 系统上下文 · §4 逻辑视图</span></h2>
   <div class="card flow">
     <div class="frow">
-      <div class="fnode" style="flex:2"><b>员工的 Agent</b><span class="d">Claude Code · WorkBuddy · 自研 Agent</span></div>
+      <div class="fnode" style="flex:2"><b>员工的 Agent</b><span class="d">Claude Code · 自研 Agent 等，软件不换</span></div>
       <div class="farrow"><span class="lbl">OpenAI / Anthropic 协议</span>唯一入口</div>
-      <div class="fnode gateway" style="flex:1.4"><b>New API</b><span class="d">令牌 · 分组 · 按人计量</span></div>
+      <div class="fnode gateway" style="flex:1.4"><b>New API</b><span class="d">公司现成实例 · 令牌 · 分组 · 按人计量<br>本项目只注册渠道，不部署</span></div>
       <div class="farrow"><span class="lbl">按模型名分流</span></div>
     </div>
     <div class="frow">
@@ -134,18 +568,18 @@
           <span class="s">Discovery Engine streamAssist</span><span class="a">→</span>
           <span class="s">Assistant 日池</span>
         </div>
-        <div class="note">官方接口直调（ADC / 服务账号）。计量按次：200 次/席/日，试点 40 席合计 8,000 次/日。</div>
+        <div class="note">官方接口。身份用持证用户身份池。计量按次：200 次/席/日。</div>
       </div>
       <div class="chan c2">
         <span class="tag">通道二 · agy-gemini-*</span>
         <div class="steps">
           <span class="s">seat-router</span><span class="a">→</span>
           <span class="s">seat-agent</span><span class="a">→</span>
-          <span class="s">agy-shell（POC 03）</span><span class="a">→</span>
+          <span class="s">agy-shell</span><span class="a">→</span>
           <span class="s">官方 agy 进程</span><span class="a">→</span>
           <span class="s">开发工具周池</span>
         </div>
-        <div class="note">出网由官方二进制完成。计量按美元：$15/席/月折算周池，试点 40 席名义 $150/周。</div>
+        <div class="note">出网由官方二进制完成。身份按额度轮换，Pod 与槽位常驻。计量：token × 系数折美元。</div>
       </div>
     </div>
     <div class="frow">
@@ -153,85 +587,10 @@
       <div class="farrow"><span class="lbl">策略下发（虚线）</span></div>
       <div class="fnode external"><b>Google 管理后台</b><span class="d">四个开关由 SRE 部署时设置</span></div>
       <div class="farrow"></div>
-      <div class="fnode external"><b>台账数据库 + 会话缓存</b><span class="d">PostgreSQL（已定 2026-12-22）/ Redis（待定）</span></div>
+      <div class="fnode external"><b>台账 PostgreSQL + 会话缓存</b><span class="d">seat-router 两个副本的调度状态全部外置于此</span></div>
     </div>
   </div>
 
-  <h2>关键数字 <span class="ref">生产设计篇 §1.5</span></h2>
-  <div class="grid g4">
-    <div class="card stat"><div class="num">40</div><div class="sub">池身份（试点），不与 4000 坐席一一对应</div></div>
-    <div class="card stat"><div class="num">≈100</div><div class="sub">试点员工数，每人一把 New API 令牌</div></div>
-    <div class="card stat"><div class="num">8,000</div><div class="sub">通道一日池（次/日）= 40 席 × 200</div></div>
-    <div class="card stat"><div class="num">$150</div><div class="sub">通道二名义周池 = 40 席 × $3.75</div></div>
-  </div>
-
-  <h2>试点准入状态 <span class="ref">生产设计篇 §8.4</span></h2>
-  <div class="card">
-    <table>
-      <tr><th>实验</th><th>内容</th><th>状态</th></tr>
-      <tr><td class="mono">E1</td><td>Linux 容器跑 agy：登录 / 隔离 / 代理</td><td><span class="badge b-cool">无账号部分完成</span></td></tr>
-      <tr><td class="mono">E2</td><td>通道一身份归因（服务账号扣不扣坐席池）</td><td><span class="badge b-cool">已批准 · 执行中</span></td></tr>
-      <tr><td class="mono">E3-E7</td><td>额度口径 / 限速 / v1 对照 / 现成 New API 渠道接入 / 协议一致性</td><td><span class="badge b-cold">待执行</span></td></tr>
-      <tr><td class="mono">POC 03</td><td>agy-shell 离线原型（本平台通道二的服务壳）</td><td><span class="badge b-warm">离线 10 项断言通过</span></td></tr>
-    </table>
-  </div>
-</section>
-
-<!-- ================= 坐席池 ================= -->
-<section class="tab" id="tab-pool">
-  <h2>池身份状态机 <span class="ref">生产设计篇 §6.2</span></h2>
-  <div class="card">
-    <div class="sm">
-      <div class="st" style="background:var(--cold-soft);color:#475569">冷<br><span style="font-size:11px;color:var(--muted)">无 agy 进程</span></div>
-      <div class="ar">选中拉起<span class="lbl">→</span></div>
-      <div class="st" style="background:var(--warm-soft);color:#15803d">暖空闲<br><span style="font-size:11px;color:var(--muted)">进程在 · 无回合</span></div>
-      <div class="ar">派入回合 / 回合结束<span class="lbl">⇄</span></div>
-      <div class="st" style="background:var(--busy-soft);color:#1d4ed8">忙<br><span style="font-size:11px;color:var(--muted)">回合进行中</span></div>
-      <div class="ar">收到 429<span class="lbl">→</span></div>
-      <div class="st" style="background:var(--cool-soft);color:#b45309">冷却<br><span style="font-size:11px;color:var(--muted)">不派单</span></div>
-      <div class="ar">条款类 403 / 人工停用<span class="lbl">→</span></div>
-      <div class="st" style="background:var(--frozen-soft);color:#b91c1c">冻结<br><span style="font-size:11px;color:var(--muted)">整通道同停</span></div>
-    </div>
-    <div class="note">冷 ⇄ 暖：空闲超时（15-30 分钟）回收进程；冷却结束自动回暖。冻结退出时删除凭据卷并在 Google 侧吊销会话。</div>
-  </div>
-
-  <h2>身份分布 <span class="ref">试点 40 个：专用服务账号为主，员工自愿坐席为辅</span></h2>
-  <div class="legend">
-    <span class="badge b-cold">冷 12</span>
-    <span class="badge b-warm">暖空闲 18</span>
-    <span class="badge b-busy">忙 6</span>
-    <span class="badge b-cool">冷却 3</span>
-    <span class="badge b-frozen">冻结 1</span>
-  </div>
-
-  <div class="card">
-    <table>
-      <tr><th>身份</th><th>类型</th><th>状态</th><th>会话</th><th>本周用量 / 上限</th><th>429 计数</th><th>agy 版本</th><th>最近使用</th></tr>
-      <tr><td class="mono">pool-01</td><td>专用服务账号</td><td><span class="badge b-busy">忙</span></td><td>1</td><td class="mono">$2.14 / $7.50</td><td>0</td><td class="mono">1.6.1</td><td>1 分钟前</td></tr>
-      <tr><td class="mono">pool-02</td><td>专用服务账号</td><td><span class="badge b-warm">暖空闲</span></td><td>2</td><td class="mono">$0.87 / $7.50</td><td>0</td><td class="mono">1.6.1</td><td>6 分钟前</td></tr>
-      <tr><td class="mono">pool-03</td><td>员工自愿坐席</td><td><span class="badge b-cool">冷却</span></td><td>0</td><td class="mono">$4.60 / $7.50</td><td>2</td><td class="mono">1.6.1</td><td>12 分钟前</td></tr>
-      <tr><td class="mono">pool-04</td><td>专用服务账号</td><td><span class="badge b-cold">冷</span></td><td>0</td><td class="mono">$0.00 / $7.50</td><td>0</td><td class="mono">1.6.1</td><td>2 小时前</td></tr>
-      <tr><td class="mono">pool-07</td><td>专用服务账号</td><td><span class="badge b-busy">忙</span></td><td>2</td><td class="mono">$3.02 / $7.50</td><td>1</td><td class="mono">1.6.1</td><td>刚刚</td></tr>
-      <tr><td class="mono">pool-22</td><td>员工自愿坐席</td><td><span class="badge b-cool">冷却</span></td><td>0</td><td class="mono">$5.31 / $7.50</td><td>2</td><td class="mono">1.6.1</td><td>25 分钟前</td></tr>
-      <tr><td class="mono">pool-31</td><td>专用服务账号</td><td><span class="badge b-frozen">冻结</span></td><td>0</td><td class="mono">—</td><td>—</td><td class="mono">—</td><td>已清凭据（演练）</td></tr>
-    </table>
-    <div class="note">显示 7 / 40。单身份周上限 = 名义额度 2 倍（$7.50），替代取值（真实员工 P95 分位）是开放问题 O3。pool-31 为演练数据。</div>
-  </div>
-
-  <h2>调度规则 <span class="ref">生产设计篇 §6.2 五条</span></h2>
-  <div class="card kv">
-    <dl>
-      <dt>会话粘滞</dt><dd>一个会话固定一个身份，换会话才换身份（会话键 = 系统提示 + 首条用户消息摘要）。</dd>
-      <dt>并发与限速</dt><dd>每身份并发 1-2 回合，每分钟请求数另设上限（E4 实测后定值）。</dd>
-      <dt>滚动预算</dt><dd>每身份 7 天滚动预算，台账累计，到顶停用到窗口结束。</dd>
-      <dt>熔断</dt><dd>同身份 10 分钟两次 429 进冷却；条款类 403 冻结该身份并整通道同停。</dd>
-      <dt>回收与金丝雀</dt><dd>空闲 15-30 分钟回收进程；新 agy 版本金丝雀回归 48 小时不通过不进镜像。</dd>
-    </dl>
-  </div>
-</section>
-
-<!-- ================= 通道与模型 ================= -->
-<section class="tab" id="tab-channels">
   <h2>两条通道 <span class="ref">决策 D11：双额度池分通道，不混成一个池</span></h2>
   <div class="grid g2">
     <div class="chan c1">
@@ -240,6 +599,7 @@
         <dt>模型名前缀</dt><dd class="mono">ge-assistant-*</dd>
         <dt>上游</dt><dd>Discovery Engine <span class="mono">streamAssist</span>（官方接口）</dd>
         <dt>实现</dt><dd>assistant-adapter 独立重写（逆向实现参考 POC 01，不带 WorkBuddy 形态）</dd>
+        <dt>身份</dt><dd>持证用户身份池，凭据按用户身份保管</dd>
         <dt>计量</dt><dd>按次；上游无 token 用量，New API 按次或本地估算，估算值不作结算口径</dd>
         <dt>池容量</dt><dd>200 次/席/日，按项目/区域/edition 池化</dd>
       </dl>
@@ -249,8 +609,9 @@
       <dl class="kv">
         <dt>模型名前缀</dt><dd class="mono">agy-gemini-*</dd>
         <dt>上游</dt><dd>官方 <span class="mono">agy acp</span>（出网 100% 官方二进制）</dd>
-        <dt>实现</dt><dd>seat-router → seat-agent → agy-shell（POC 03 原型）</dd>
-        <dt>计量</dt><dd>ACP 回合 usage 为权威，回合末对账；token × 系数折美元</dd>
+        <dt>实现</dt><dd>seat-router → seat-agent → agy-shell（代码基础 POC 03，独立成服务）</dd>
+        <dt>身份</dt><dd>按额度轮换，Pod 与槽位常驻，用完即换</dd>
+        <dt>计量</dt><dd><span class="mono">session/prompt</span> 响应 usage 为回合账面；<span class="mono">usage_update</span> 只作上下文水位不入账</dd>
         <dt>池容量</dt><dd>$15/席/月（Plus），7 天重置不滚存；仅 Gemini 系消耗</dd>
       </dl>
     </div>
@@ -276,88 +637,344 @@
 
 <!-- ================= 台账与对账 ================= -->
 <section class="tab" id="tab-ledger">
-  <h2>调用台账 <span class="ref">生产设计篇 §12.2：每条记录三件事——员工令牌、所用身份、token 数</span></h2>
-  <div class="card">
-    <table>
-      <tr><th>时间</th><th>员工</th><th>令牌</th><th>模型</th><th>身份</th><th>输入</th><th>输出</th><th>缓存命中</th><th>合计</th></tr>
-      <tr><td class="mono">14:02:11</td><td>zhang.san@corp.example</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">pool-01</td><td class="mono">18,204</td><td class="mono">1,372</td><td class="mono">71%</td><td class="mono">19,576</td></tr>
-      <tr><td class="mono">14:01:47</td><td>li.si@corp.example</td><td class="mono">tok-dev-…2c</td><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">pool-02</td><td class="mono">9,410</td><td class="mono">866</td><td class="mono">64%</td><td class="mono">10,276</td></tr>
-      <tr><td class="mono">13:58:03</td><td>wang.wu@corp.example</td><td class="mono">tok-qa-…a1</td><td class="mono">ge-assistant-carbon</td><td class="mono">通道一·服务账号</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">1 次</td></tr>
-      <tr><td class="mono">13:55:29</td><td>zhang.san@corp.example</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">pool-07</td><td class="mono">42,880</td><td class="mono">3,204</td><td class="mono">83%</td><td class="mono">46,084</td></tr>
-    </table>
-    <div class="note">显示 4 / 今日 1,183 条。通道一按次记「1 次」；工具回合含挂起-唤醒，一次 API 调用可能对应多个内部步骤，台账记回合级合计。</div>
+  <div class="subnav" id="ledger-sub">
+    <button data-v="turns" class="active">回合台账</button>
+    <button data-v="bymodel">按模型</button>
+    <button data-v="byseat">按身份</button>
+    <button data-v="reconcile">对账</button>
+    <button data-v="pricing">折算系数</button>
   </div>
 
-  <div class="grid g2" style="margin-top:14px">
-    <div class="card">
-      <h3>周对账（每周一次人工核对）</h3>
-      <table>
-        <tr><th>口径</th><th>本周</th></tr>
-        <tr><td>台账合计（通道二折美元）</td><td class="mono">$96.40</td></tr>
-        <tr><td>Google 用量页（企业侧按人日志）</td><td class="mono">$97.10</td></tr>
-        <tr><td>偏差</td><td class="mono" style="color:#15803d">0.7%（阈值内）</td></tr>
-      </table>
-      <div class="note">企业侧日志前提：管理员打开 Metadata logging（默认关）。折算系数待 E3 实测定值。</div>
+  <div class="ledger-view" id="lv-turns">
+    <h2 style="margin-top:0">回合台账 <span class="ref">生产设计篇 §12.2：每条记录员工令牌、所用身份、五字段 token</span></h2>
+    <div class="toolbar">
+      <span class="chip on">今天</span><span class="chip">本周</span><span class="chip">本月</span>
+      <span style="color:var(--muted)">通道</span><span class="chip on">全部</span><span class="chip">通道一</span><span class="chip">通道二</span>
+      <span style="color:var(--muted)">员工</span><input class="chip" style="padding:3px 10px" placeholder="邮箱">
+      <span class="sp"></span><button class="btn">导出 CSV</button>
     </div>
     <div class="card">
-      <h3>员工周用量 Top（按人计量，供额度治理）</h3>
       <table>
-        <tr><th>员工</th><th>token 合计</th><th>折美元</th></tr>
-        <tr><td class="mono">zhang.san@…</td><td class="mono">1.24M</td><td class="mono">$18.6</td></tr>
-        <tr><td class="mono">li.si@…</td><td class="mono">0.87M</td><td class="mono">$13.0</td></tr>
-        <tr><td class="mono">wang.wu@…</td><td class="mono">0.42M</td><td class="mono">$6.3</td></tr>
+        <tr><th>时间</th><th>员工</th><th>令牌</th><th>模型</th><th>身份</th><th>prompt</th><th>candidates</th><th>thoughts</th><th>cached</th><th>合计</th><th>quotatype</th></tr>
+        <tr><td class="mono">14:02:11</td><td>zhang.san@…</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">seat-0187</td><td class="mono">18,204</td><td class="mono">1,372</td><td class="mono">412</td><td class="mono">12,935</td><td class="mono">19,576</td><td><span class="badge b-warm">坐席内含</span></td></tr>
+        <tr><td class="mono">14:01:47</td><td>li.si@…</td><td class="mono">tok-dev-…2c</td><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">seat-0211</td><td class="mono">9,410</td><td class="mono">866</td><td class="mono">203</td><td class="mono">6,022</td><td class="mono">10,276</td><td><span class="badge b-warm">坐席内含</span></td></tr>
+        <tr><td class="mono">13:58:03</td><td>wang.wu@…</td><td class="mono">tok-qa-…a1</td><td class="mono">ge-assistant-carbon</td><td class="mono">通道一·用户身份池</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">1 次</td><td class="mono">—</td></tr>
+        <tr><td class="mono">13:55:29</td><td>zhang.san@…</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">seat-0203</td><td class="mono">42,880</td><td class="mono">3,204</td><td class="mono">1,105</td><td class="mono">35,590</td><td class="mono">46,084</td><td><span class="badge b-frozen">按量 PAYG</span></td></tr>
       </table>
-      <div class="note">按人上限不在官方侧（官方只有粗粒度 IAM 工具），超限治理由台账判定后动 New API 令牌额度。</div>
+      <div class="note">
+        显示 4 / 今日 1,183 条。五字段 token 口径来自 arjuna 实测 schema。<b>quotatype</b> 区分坐席内含与按量：出现「按量」是红线，说明该请求没扣坐席额度而是走了付费，要立即排查身份的登录模式。
+        通道一按次记「1 次」。工具回合含挂起与唤醒，一次 API 调用对应多个内部步骤，台账记回合级合计。
+      </div>
+    </div>
+  </div>
+
+  <div class="ledger-view" id="lv-bymodel" style="display:none">
+    <h2 style="margin-top:0">按模型分布 <span class="ref">本周 · 通道二</span></h2>
+    <div class="grid g2">
+      <div class="card">
+        <table>
+          <tr><th>模型</th><th>回合</th><th>token</th><th>占比</th><th>折美元</th></tr>
+          <tr><td class="mono">agy-gemini-4-carbon</td><td class="mono">8,412</td><td class="mono">182.4M</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="ok" style="width:71%"></i></div> 71%</td><td class="mono">$68.4</td></tr>
+          <tr><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">5,102</td><td class="mono">48.2M</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="ok" style="width:19%"></i></div> 19%</td><td class="mono">$12.1</td></tr>
+          <tr><td class="mono">agy-gemini-4-neon</td><td class="mono">1,203</td><td class="mono">26.6M</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="ok" style="width:10%"></i></div> 10%</td><td class="mono">$15.9</td></tr>
+        </table>
+        <div class="note">carbon 占七成用量。它的单价最高，若氢档能满足，切模型是最直接的省额度手段。</div>
+      </div>
+      <div class="card">
+        <h3>模型效率洞察 <span class="ref">借鉴 agy-quota-config-dash</span></h3>
+        <table>
+          <tr><th>员工</th><th>carbon 占比</th><th>建议</th></tr>
+          <tr><td class="mono">zhang.san@…</td><td class="mono">94%</td><td>编码主力，维持</td></tr>
+          <tr><td class="mono">li.si@…</td><td class="mono">88%</td><td>问答类任务可切 hydrogen，预计省 3x token</td></tr>
+          <tr><td class="mono">wang.wu@…</td><td class="mono">71%</td><td>同上</td></tr>
+        </table>
+        <div class="note">本篇只展示建议，不自动切模型。模型降级策略见通道与模型页。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="ledger-view" id="lv-byseat" style="display:none">
+    <h2 style="margin-top:0">按身份聚合 <span class="ref">轮换策略的核心视图 · 每个身份一周期的消耗</span></h2>
+    <div class="card">
+      <table>
+        <tr><th>身份</th><th>周期</th><th>回合</th><th>token</th><th>折美元</th><th>占周上限</th><th>在岗时长</th><th>退出原因</th></tr>
+        <tr><td class="mono">seat-0187</td><td class="mono">本周</td><td class="mono">214</td><td class="mono">4.1M</td><td class="mono">$6.92</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="bad" style="width:92%"></i></div> 92%</td><td class="mono">2h 14m</td><td>在岗</td></tr>
+        <tr><td class="mono">seat-0203</td><td class="mono">本周</td><td class="mono">198</td><td class="mono">4.5M</td><td class="mono">$7.50</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="bad" style="width:100%"></i></div> 100%</td><td class="mono">2h 31m</td><td><span class="badge b-frozen">用完 A</span></td></tr>
+        <tr><td class="mono">seat-0091</td><td class="mono">本周</td><td class="mono">231</td><td class="mono">4.4M</td><td class="mono">$7.50</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="bad" style="width:100%"></i></div> 100%</td><td class="mono">2h 05m</td><td><span class="badge b-frozen">用完 A</span></td></tr>
+        <tr><td class="mono">seat-0104</td><td class="mono">上周</td><td class="mono">224</td><td class="mono">4.3M</td><td class="mono">$7.50</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="bad" style="width:100%"></i></div> 100%</td><td class="mono">2h 20m</td><td><span class="badge b-frozen">用完 A</span></td></tr>
+      </table>
+      <div class="note">
+        健康形态：每个身份在 2 到 3 小时内用满 $7.50 后退出。<b>偏离这个形态要警惕</b>：在岗超过 6 小时还没用完说明吞吐不足，槽位被低效占用；消耗远低于上限就退出说明用完判据过敏。
+      </div>
+    </div>
+  </div>
+
+  <div class="ledger-view" id="lv-reconcile" style="display:none">
+    <h2 style="margin-top:0">周对账 <span class="ref">每周一次人工核对</span></h2>
+    <div class="grid g2">
+      <div class="card">
+        <table>
+          <tr><th>口径</th><th>本周</th></tr>
+          <tr><td>台账合计（通道二折美元）</td><td class="mono">$96.40</td></tr>
+          <tr><td>Google 推理日志（Metadata logging）</td><td class="mono">$97.10</td></tr>
+          <tr><td>官方 <span class="mono">agy -p /usage</span> 累计扣减</td><td class="mono">$96.85</td></tr>
+          <tr><td>偏差</td><td class="mono" style="color:#15803d">0.7%（阈值内）</td></tr>
+        </table>
+        <div class="note">企业侧日志前提：管理员打开 Metadata logging（默认关）。去重按 arjuna 的插入 ID 口径，防重复计数。</div>
+      </div>
+      <div class="card">
+        <h3>员工周用量 Top <span class="ref">按人计量，供额度治理</span></h3>
+        <table>
+          <tr><th>员工</th><th>部门</th><th>token</th><th>折美元</th><th>占个人额度</th></tr>
+          <tr><td class="mono">zhang.san@…</td><td>平台组</td><td class="mono">1.24M</td><td class="mono">$18.6</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="warn" style="width:78%"></i></div> 78%</td></tr>
+          <tr><td class="mono">li.si@…</td><td>数据组</td><td class="mono">0.87M</td><td class="mono">$13.0</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="ok" style="width:54%"></i></div> 54%</td></tr>
+          <tr><td class="mono">wang.wu@…</td><td>搜索组</td><td class="mono">0.42M</td><td class="mono">$6.3</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="ok" style="width:26%"></i></div> 26%</td></tr>
+        </table>
+        <div class="note">按人上限不在官方侧，超限治理由台账判定后动 New API 令牌额度。按部门分摊供月结，一期两层。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="ledger-view" id="lv-pricing" style="display:none">
+    <h2 style="margin-top:0">折算系数 <span class="ref">token 折美元 · E3 定值后的维护入口</span></h2>
+    <div class="warnbox">E3 子项 (d) 完成前，下表数值是占位，不作为结算口径。</div>
+    <div class="card" style="margin-top:12px">
+      <table>
+        <tr><th>模型</th><th>prompt / 1M</th><th>candidates / 1M</th><th>thoughts / 1M</th><th>cached / 1M</th><th>来源</th><th>更新</th></tr>
+        <tr><td class="mono">agy-gemini-4-carbon</td><td class="mono">$1.25</td><td class="mono">$10.00</td><td class="mono">$10.00</td><td class="mono">$0.125</td><td>E3 占位</td><td><button class="btn sm">编辑</button></td></tr>
+        <tr><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">$0.30</td><td class="mono">$2.50</td><td class="mono">$2.50</td><td class="mono">$0.03</td><td>E3 占位</td><td><button class="btn sm">编辑</button></td></tr>
+        <tr><td class="mono">agy-gemini-4-neon</td><td class="mono">$0.15</td><td class="mono">$1.20</td><td class="mono">$1.20</td><td class="mono">$0.015</td><td>E3 占位</td><td><button class="btn sm">编辑</button></td></tr>
+      </table>
+      <div class="note">
+        四类 token 单价分开维护，不按 total 乘单一系数（agy-quota-config-dash 的做法，会失真）。系数变更走「草稿 → 发布」并产生审计事件。
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 请求监控 ================= -->
+<section class="tab" id="tab-requests">
+  <h2 style="margin-top:0">请求级明细 <span class="ref">台账记回合级合计，本页记每次尝试 · 借鉴 ccLoad Logs 与 Draculabo traffic</span></h2>
+  <div class="toolbar">
+    <span class="chip on">全部状态</span><span class="chip">2xx 1,102</span><span class="chip">429 41</span><span class="chip">403 1</span><span class="chip">5xx 12</span><span class="chip">超时 4</span>
+    <span style="color:var(--muted)">模型</span><input class="chip" style="padding:3px 10px" placeholder="模型名">
+    <span style="color:var(--muted)">身份</span><input class="chip" style="padding:3px 10px" placeholder="seat-…">
+    <span class="sp"></span><span class="pos" style="background:#10b981"></span><span class="note" style="margin:0">实时流</span>
+  </div>
+  <div class="card">
+    <table class="req">
+      <tr><th>时间</th><th>请求 ID</th><th>员工</th><th>模型</th><th>尝试链</th><th>结果</th><th>失败分类</th><th>首分片</th><th>总耗时</th></tr>
+      <tr>
+        <td class="mono">14:02:11</td><td class="mono">req-7f3a…</td><td>zhang.san@…</td><td class="mono">carbon</td>
+        <td><span class="mono">seat-0187</span> <span class="badge b-warm">200</span></td>
+        <td><span class="badge b-warm">成功</span></td><td class="mono">—</td><td class="mono">1.8s</td><td class="mono">42s</td>
+      </tr>
+      <tr>
+        <td class="mono">14:01:47</td><td class="mono">req-2c91…</td><td>li.si@…</td><td class="mono">hydrogen</td>
+        <td><span class="mono">seat-0234</span> <span class="badge b-cool">429 限速</span> → <span class="mono">seat-0211</span> <span class="badge b-warm">200</span></td>
+        <td><span class="badge b-warm">成功</span></td><td class="mono">RATE_LIMIT_EXCEEDED</td><td class="mono">3.1s</td><td class="mono">38s</td>
+      </tr>
+      <tr>
+        <td class="mono">13:58:03</td><td class="mono">req-a1b2…</td><td>wang.wu@…</td><td class="mono">assistant-carbon</td>
+        <td><span class="mono">通道一·用户身份池</span> <span class="badge b-warm">200</span></td>
+        <td><span class="badge b-warm">成功</span></td><td class="mono">—</td><td class="mono">0.9s</td><td class="mono">6s</td>
+      </tr>
+      <tr>
+        <td class="mono">13:55:29</td><td class="mono">req-9d4e…</td><td>zhang.san@…</td><td class="mono">carbon</td>
+        <td><span class="mono">seat-0203</span> <span class="badge b-frozen">429 配额</span></td>
+        <td><span class="badge b-frozen">失败 · 已换身份</span></td><td class="mono">RESOURCE_EXHAUSTED<span class="att">→ 判用完 C，seat-0203 进冷却中</span></td>
+        <td class="mono">—</td><td class="mono">0.4s</td>
+      </tr>
+      <tr>
+        <td class="mono">13:52:10</td><td class="mono">req-5c6d…</td><td>chen.liu@…</td><td class="mono">carbon</td>
+        <td><span class="mono">seat-0240</span> <span class="badge b-cold">503</span></td>
+        <td><span class="badge b-cold">失败 · 未换身份</span></td><td class="mono">上游 5xx<span class="att">→ Google 侧故障，换身份无效，直接重试</span></td>
+        <td class="mono">—</td><td class="mono">12s</td>
+      </tr>
+      <tr>
+        <td class="mono">13:49:33</td><td class="mono">req-3e8f…</td><td>li.si@…</td><td class="mono">carbon</td>
+        <td><span class="mono">seat-0219</span> <span class="badge b-cool">403 白名单</span></td>
+        <td><span class="badge b-cool">失败 · 该模型对此身份禁用</span></td><td class="mono">model not allowed<span class="att">→ 不算健康问题，身份不冷却</span></td>
+        <td class="mono">—</td><td class="mono">0.2s</td>
+      </tr>
+    </table>
+    <div class="note">
+      <b>尝试链</b>展示一次请求在身份间的流转，是排障 429 与 403 的主视图。<b>失败分类</b>决定动作：配额类 429 判用完、限速类 429 走冷却、上游 5xx 不换身份、白名单 403 不算健康问题。
+    </div>
+  </div>
+
+  <h2>请求详情 <span class="ref">点击请求 ID 下钻 · 载荷脱敏</span></h2>
+  <div class="grid g2">
+    <div class="card">
+      <h3 class="mono">req-2c91… · 两次尝试</h3>
+      <table>
+        <tr><th>#</th><th>身份</th><th>开始</th><th>结束</th><th>结果</th><th>响应片段（脱敏）</th></tr>
+        <tr><td>1</td><td class="mono">seat-0234</td><td class="mono">14:01:47.102</td><td class="mono">14:01:50.230</td><td><span class="badge b-cool">429</span></td><td class="mono">{"error":{"code":429,"status":"RATE_LIMIT_EXCEEDED"…}}</td></tr>
+        <tr><td>2</td><td class="mono">seat-0211</td><td class="mono">14:01:50.310</td><td class="mono">14:02:25.890</td><td><span class="badge b-warm">200</span></td><td class="mono">首分片 3.1s · 38 个 SSE 分片 · usage{prompt 9410 …}</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3>本次请求的调度轨迹</h3>
+      <dl class="kv">
+        <dt>粘滞命中</dt><dd>否，新会话</dd>
+        <dt>候选过滤</dt><dd>36 在岗 − 5 排除 = 31 候选</dd>
+        <dt>排除原因</dt><dd>2 个预警 B · 1 个用完 A · 1 个并发满 · 1 个模型不可用</dd>
+        <dt>第一次选中</dt><dd class="mono">seat-0234，打分：余量 36% +9 · 并发 0/2 +5</dd>
+        <dt>429 后</dt><dd>限速类，不判用完。身份进限速冷却计数 1/2，重选</dd>
+        <dt>第二次选中</dt><dd class="mono">seat-0211，打分：余量 68% +14 · 并发 1/2 +2</dd>
+      </dl>
     </div>
   </div>
 </section>
 
 <!-- ================= 告警与熔断 ================= -->
 <section class="tab" id="tab-alerts">
+  <h2 style="margin-top:0">当前熔断状态</h2>
+  <div class="critbox">
+    <b>通道二整池熔断中</b> · 触发原因：<span class="mono">tos_violation</span> · 触发身份：<span class="mono">seat-0031</span> · 时间：昨日 22:31（演练注入）
+    · 所有路由返回 503，需值班确认后 <button class="btn sm pri">恢复通道</button> · 该身份永久标记，不恢复
+  </div>
+
+  <h2>403 四分类 <span class="ref">生产设计篇 §6.2 · 借鉴 agy-acp-gateway</span></h2>
+  <div class="card">
+    <table>
+      <tr><th>403 类型</th><th>识别依据</th><th>处理</th><th>恢复</th><th>本周次数</th></tr>
+      <tr><td><b>条款类</b></td><td class="mono">TOS_VIOLATION / appeal / banned / suspended</td><td>身份永久标记，<b>整池熔断</b>，所有路由 503</td><td>人工确认后恢复通道，身份不恢复</td><td class="mono">1（演练）</td></tr>
+      <tr><td><b>认证类</b></td><td>登录态失效、许可、OAuth 错误码</td><td>30 秒宽限后异步复探。两次确认才隔离</td><td>复探通过即恢复，否则转冷却中重新登入</td><td class="mono">3</td></tr>
+      <tr><td><b>模型白名单拒绝</b></td><td>请求的模型不在该身份可用范围</td><td>忽略，不算健康问题</td><td>该模型对此身份禁用</td><td class="mono">17</td></tr>
+      <tr><td><b>人机验证</b></td><td>响应要求完成验证挑战</td><td>身份隔离 10 分钟。<b>24 小时内两个身份触发即整池熔断</b></td><td>隔离期满复探</td><td class="mono">0</td></tr>
+    </table>
+    <div class="note">认证类第一次只换身份不隔离，防网络抖动误杀。Google 侧 5xx 不触发换身份，那是上游故障。</div>
+  </div>
+
   <h2>告警规则 <span class="ref">生产设计篇 §12.3</span></h2>
   <div class="card">
     <table>
-      <tr><th>告警</th><th>条件</th><th>级别</th><th>动作</th></tr>
-      <tr><td>条款类 403</td><td>任一身份出现一次</td><td><span class="lvl lv-crit">最高</span></td><td>冻结通道，呼叫值班</td></tr>
-      <tr><td>429 频率</td><td>单身份 10 分钟内两次</td><td><span class="lvl lv-high">高</span></td><td>该身份进冷却</td></tr>
-      <tr><td>对账偏差</td><td>台账与 Google 用量页差超阈值</td><td><span class="lvl lv-warn">中</span></td><td>人工核对</td></tr>
-      <tr><td>agy 版本变化</td><td>金丝雀版本与基线不一致</td><td><span class="lvl lv-warn">中</span></td><td>暂停通道二，跑回归</td></tr>
-      <tr><td>PAYG 开关</td><td>超额按量付费被打开</td><td><span class="lvl lv-high">高</span></td><td>关闭并排查</td></tr>
+      <tr><th>告警</th><th>条件</th><th>级别</th><th>动作</th><th>模式</th></tr>
+      <tr><td>条款类 403</td><td>任一身份出现一次</td><td><span class="lvl lv-crit">最高</span></td><td>整池熔断，呼叫值班</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td>人机验证连发</td><td>24 小时内两个身份触发</td><td><span class="lvl lv-crit">最高</span></td><td>整池熔断</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td><b>储备不足</b></td><td>储备可撑天数 &lt; 3 天</td><td><span class="lvl lv-high">高</span></td><td>告警，提示加快登记或切常驻</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td><b>CD 来源为兜底</b></td><td>当日退出身份中兜底占比 &gt; 20%</td><td><span class="lvl lv-warn">中</span></td><td>提示 <span class="mono">agy -p /usage</span> 可能不可用</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td>限速类 429 频率</td><td>单身份 10 分钟内两次</td><td><span class="lvl lv-high">高</span></td><td>该身份进限速冷却</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td>槽位空转</td><td>有空槽但无可登入储备，持续 10 分钟</td><td><span class="lvl lv-high">高</span></td><td>告警，登入速度或储备不够</td><td><span class="badge b-cool">影子运行</span></td></tr>
+      <tr><td>用完判据过敏</td><td>身份消耗 &lt; 50% 上限即退出，日超 5 个</td><td><span class="lvl lv-warn">中</span></td><td>人工核对判据阈值</td><td><span class="badge b-cool">影子运行</span></td></tr>
+      <tr><td>quotatype 出现按量</td><td>任一请求的 quotatype 为 PAYG</td><td><span class="lvl lv-crit">最高</span></td><td>排查身份登录模式，可能是 ADC 模式</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td>对账偏差</td><td>台账与官方日志差超阈值</td><td><span class="lvl lv-warn">中</span></td><td>人工核对</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td>agy 版本变化</td><td>金丝雀版本与基线不一致</td><td><span class="lvl lv-warn">中</span></td><td>暂停通道二，跑回归</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td>PAYG 开关</td><td>超额按量付费被打开</td><td><span class="lvl lv-high">高</span></td><td>关闭并排查</td><td><span class="badge b-frozen">强制</span></td></tr>
     </table>
+    <div class="note">
+      <b>影子运行</b>：新规则先只记录不执行，观察一周无误伤后切强制。借鉴 ai-control-plane 的 DRY_RUN 到 ENFORCED 两段上线。
+    </div>
   </div>
 
   <h2>事件流（演示数据）</h2>
   <div class="card">
     <table>
       <tr><th>时间</th><th>级别</th><th>事件</th><th>已执行动作</th></tr>
-      <tr><td class="mono">14:02</td><td><span class="lvl lv-warn">中</span></td><td class="mono">pool-07 收到 429 #1（窗口计数 1/2）</td><td>继续观察，无动作</td></tr>
+      <tr><td class="mono">14:02</td><td><span class="lvl lv-warn">中</span></td><td class="mono">seat-0234 收到限速 429 #1（窗口计数 1/2）</td><td>继续观察，无动作</td></tr>
+      <tr><td class="mono">13:55</td><td><span class="lvl lv-warn">中</span></td><td class="mono">seat-0203 收到配额 429</td><td>判用完 C → 进冷却中，CD 取官方 reset_time 12-29 09:14</td></tr>
       <tr><td class="mono">13:47</td><td><span class="lvl lv-info">信息</span></td><td class="mono">agy 1.6.1 金丝雀回归 48h 通过</td><td>版本进镜像白名单</td></tr>
-      <tr><td class="mono">09:15</td><td><span class="lvl lv-high">高</span></td><td class="mono">pool-22 十分钟内第二次 429</td><td>pool-22 进冷却 10 分钟</td></tr>
-      <tr><td class="mono">昨日 22:31</td><td><span class="lvl lv-crit">最高</span></td><td class="mono">【演练】pool-31 注入 TOS_VIOLATION 横幅</td><td>通道冻结 → 值班确认 → 解除；全流程 42 秒</td></tr>
+      <tr><td class="mono">11:20</td><td><span class="lvl lv-info">信息</span></td><td class="mono">seat-0067 冷却截止，预热通过</td><td>回储备队列</td></tr>
+      <tr><td class="mono">09:15</td><td><span class="lvl lv-high">高</span></td><td class="mono">储备可撑天数降至 6.2 天，第 7 天起有缺口</td><td>告警已发；建议：加快登记 200 个坐席</td></tr>
+      <tr><td class="mono">09:14</td><td><span class="lvl lv-warn">中</span></td><td class="mono">seat-0061 冷却截止，预热中</td><td>经 agy -p 发预热请求</td></tr>
+      <tr><td class="mono">昨日 22:31</td><td><span class="lvl lv-crit">最高</span></td><td class="mono">【演练】seat-0031 注入 TOS_VIOLATION</td><td>整池熔断 → 值班确认 → 解除；全流程 42 秒</td></tr>
     </table>
-    <div class="note">演练事件由假上游注入（POC 03 的 SIMULATE_TOS_403 场景），用于验证「条款类 403 到冻结生效 &lt; 1 分钟」的 SLO。</div>
+    <div class="note">演练事件由假上游注入（POC 03 的 SIMULATE_TOS_403 场景），验证「条款类 403 到熔断生效 &lt; 1 分钟」的 SLO。</div>
   </div>
 
   <h2>可观测指标 <span class="ref">§12.1 质量属性目标</span></h2>
   <div class="grid g4">
     <div class="card stat"><div class="num">99.7%</div><div class="sub">月度可用性（目标 ≥ 99.5%）</div></div>
     <div class="card stat"><div class="num">1.9s</div><div class="sub">首分片延迟 p95（目标 &lt; 3s）</div></div>
-    <div class="card stat"><div class="num">42s</div><div class="sub">403 到冻结生效（目标 &lt; 1 分钟）</div></div>
+    <div class="card stat"><div class="num">42s</div><div class="sub">403 到熔断生效（目标 &lt; 1 分钟）</div></div>
     <div class="card stat"><div class="num">2.1min</div><div class="sub">告警触达（目标 &lt; 3 分钟）</div></div>
   </div>
 </section>
 
-<!-- ================= 员工接入 ================= -->
+<!-- ================= 员工自助 ================= -->
 <section class="tab" id="tab-employee">
-  <h2>三步接入</h2>
-  <div class="grid g3">
-    <div class="card"><h3>1 · 领令牌</h3>在 New API 用公司邮箱注册，创建个人令牌。令牌限定可用模型组与月度额度，挂在员工名下。</div>
-    <div class="card"><h3>2 · 配 Agent</h3>把 Agent 的接口地址指向 New API，填令牌，选模型名。Agent 软件本身不换。</div>
-    <div class="card"><h3>3 · 用模型</h3>编码类用 <span class="mono">agy-gemini-*</span>（开发工具周池），问答助手类用 <span class="mono">ge-assistant-*</span>（查询日池）。</div>
+  <div class="subnav" id="emp-sub">
+    <button data-v="me" class="active">我的用量</button>
+    <button data-v="request">申请额度</button>
+    <button data-v="onboard">接入指南</button>
   </div>
 
-  <h2>OpenAI 兼容客户端</h2>
-  <pre>from openai import OpenAI
+  <div class="emp-view" id="ev-me">
+    <h2 style="margin-top:0">我的用量 <span class="ref">令牌即身份 · 借鉴 agy-quota-config-dash /my-quota</span></h2>
+    <div class="grid g4">
+      <div class="card stat"><div class="num">$18.6</div><div class="sub">本周消费 / 额度 $24.0</div></div>
+      <div class="card stat"><div class="num" style="color:#b45309">78%</div><div class="sub">已用比例 · <b>80% 触发预警</b></div></div>
+      <div class="card stat"><div class="num">2d 19h</div><div class="sub">距额度重置</div></div>
+      <div class="card stat"><div class="num">3</div><div class="sub">我的令牌数</div></div>
+    </div>
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card">
+        <h3>本周额度</h3>
+        <div class="bucket"><div class="lbl"><span>$18.6 / $24.0</span><span>78%</span></div><div class="bar" style="height:14px"><i class="warn" style="width:78%"></i></div></div>
+        <div class="warnbox" style="margin-top:10px">
+          <b>已接近 80% 预警线。</b>本周剩余 2 天，按当前节奏会超额度。可以：<button class="btn sm">申请临时额度</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>按模型花费拆分</h3>
+        <table>
+          <tr><th>模型</th><th>token</th><th>折美元</th></tr>
+          <tr><td class="mono">agy-gemini-4-carbon</td><td class="mono">1.16M</td><td class="mono">$17.5</td></tr>
+          <tr><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">0.06M</td><td class="mono">$0.3</td></tr>
+          <tr><td class="mono">ge-assistant-carbon</td><td class="mono">14 次</td><td class="mono">$0.8</td></tr>
+        </table>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h3>我的令牌</h3>
+      <table>
+        <tr><th>令牌</th><th>名称</th><th>模型范围</th><th>周额度</th><th>本周用量</th><th>状态</th></tr>
+        <tr><td class="mono">sk-…8f</td><td>claude-code</td><td class="mono">agy-gemini-*</td><td class="mono">$20</td><td class="mono">$17.8</td><td><span class="badge b-warm">正常</span></td></tr>
+        <tr><td class="mono">sk-…9a</td><td>qa-bot</td><td class="mono">ge-assistant-*</td><td class="mono">100 次/日</td><td class="mono">14 次</td><td><span class="badge b-warm">正常</span></td></tr>
+        <tr><td class="mono">sk-…c3</td><td>脚本</td><td class="mono">agy-gemini-hydrogen</td><td class="mono">$4</td><td class="mono">$0.5</td><td><span class="badge b-frozen">已禁用 · 疑似泄露</span></td></tr>
+      </table>
+      <div class="note">令牌在 New API 管理，本页只读展示。令牌可绑定模型范围与周额度。</div>
+    </div>
+  </div>
+
+  <div class="emp-view" id="ev-request" style="display:none">
+    <h2 style="margin-top:0">申请额度 <span class="ref">借鉴 agy-quota-config-dash RequestsTab · 审批结果落到 New API 令牌额度</span></h2>
+    <div class="grid g2">
+      <div class="card">
+        <h3>新建申请</h3>
+        <dl class="kv">
+          <dt>申请理由</dt><dd>
+            <span class="chip on">项目冲刺</span><span class="chip">重构</span><span class="chip">故障处理</span><span class="chip">岗位调整</span><span class="chip">其他</span>
+          </dd>
+          <dt>增加额度</dt><dd><span class="chip">+$5</span><span class="chip on">+$15</span><span class="chip">+$25</span><span class="chip">+$50</span></dd>
+          <dt>时长</dt><dd><span class="chip on">临时（本周）</span><span class="chip">永久</span></dd>
+          <dt>说明</dt><dd><input class="chip" style="padding:4px 10px;width:100%" placeholder="一句话说明用途"></dd>
+        </dl>
+        <div style="margin-top:10px"><button class="btn pri">提交</button> <span class="note" style="margin-left:8px">被拒后本周内不能再申请</span></div>
+      </div>
+      <div class="card">
+        <h3>我的申请记录</h3>
+        <table>
+          <tr><th>时间</th><th>理由</th><th>申请</th><th>批准</th><th>状态</th></tr>
+          <tr><td class="mono">12-20</td><td>项目冲刺</td><td class="mono">+$15 临时</td><td class="mono">+$10 临时</td><td><span class="badge b-warm">已生效 · 周日到期</span></td></tr>
+          <tr><td class="mono">12-08</td><td>重构</td><td class="mono">+$25 永久</td><td>—</td><td><span class="badge b-frozen">已拒 · 用量未达 80%</span></td></tr>
+        </table>
+        <div class="note">审批人可改批准金额与时长。临时额度到期自动回退，不需要人工撤销。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="emp-view" id="ev-onboard" style="display:none">
+    <h2 style="margin-top:0">三步接入</h2>
+    <div class="grid g3">
+      <div class="card"><h3>1 · 领令牌</h3>在 New API 用公司邮箱注册，创建个人令牌。令牌限定可用模型组与周额度，挂在员工名下。</div>
+      <div class="card"><h3>2 · 配 Agent</h3>把 Agent 的接口地址指向 New API，填令牌，选模型名。Agent 软件本身不换。</div>
+      <div class="card"><h3>3 · 用模型</h3>编码类用 <span class="mono">agy-gemini-*</span>（开发工具周池），问答助手类用 <span class="mono">ge-assistant-*</span>（查询日池）。</div>
+    </div>
+
+    <h2>OpenAI 兼容客户端</h2>
+    <pre>from openai import OpenAI
 
 client = OpenAI(
     base_url="https://newapi.corp.example/v1",   # 公司内网 New API
@@ -370,30 +987,33 @@ resp = client.chat.completions.create(
 )
 print(resp.usage)                                 # 台账与响应里的 token 数一致</pre>
 
-  <h2>Claude Code（Anthropic 协议）</h2>
-  <pre>export ANTHROPIC_BASE_URL=https://newapi.corp.example
+    <h2>Claude Code（Anthropic 协议）</h2>
+    <pre>export ANTHROPIC_BASE_URL=https://newapi.corp.example
 export ANTHROPIC_AUTH_TOKEN=sk-你的令牌
 claude --model agy-gemini-4-carbon</pre>
 
-  <h2>员工须知</h2>
-  <div class="card kv">
-    <dl>
-      <dt>额度耗尽会明确报错</dt><dd>池耗尽、限流、超时都返回明确错误，不会静默切换到按量付费通道。</dd>
-      <dt>令牌即身份</dt><dd>所有用量记在你名下；令牌泄露等于额度泄露，不要提交进代码仓库。</dd>
-      <dt>选择通道</dt><dd>编码/Agent 任务用 agy-gemini-*；普通问答用 ge-assistant-*，后者按次计数，省给需要的人。</dd>
-      <dt>限流表现</dt><dd>高峰期请求可能排队或短暂 429，属身份级熔断保护，稍后重试即可。</dd>
-    </dl>
+    <h2>员工须知</h2>
+    <div class="card kv">
+      <dl>
+        <dt>额度耗尽会明确报错</dt><dd>池耗尽、限流、超时都返回明确错误，不会静默切换到按量付费通道。</dd>
+        <dt>令牌即身份</dt><dd>所有用量记在你名下；令牌泄露等于额度泄露，不要提交进代码仓库。</dd>
+        <dt>选择通道</dt><dd>编码/Agent 任务用 agy-gemini-*；普通问答用 ge-assistant-*，后者按次计数，省给需要的人。</dd>
+        <dt>限流表现</dt><dd>高峰期请求可能排队或短暂 429，属身份级熔断保护，稍后重试即可。</dd>
+        <dt>坐席轮换对你是透明的</dt><dd>平台后端的身份在轮换，你感知不到。同一会话内平台保证粘在同一身份上，上下文缓存命中不受影响。</dd>
+      </dl>
+    </div>
   </div>
 </section>
 
 </main>
 
 <footer>
-  页面原型对应关系——总览：§3/§4/§8.4 · 坐席池：§6.2 状态机与调度规则 · 通道与模型：D11/§7.1 · 台账：§12.2 · 告警：§12.3/§12.1 · 员工接入：§8.4 回滚方案与验收 26。
+  页面原型对应关系——总览：§6.3 运行形态与 §8.3 槽位模型 · 坐席池：§6.2 状态机 · 调度策略：§6.3 两策略与三叠加判据 · 通道与模型：§3/§4/§7.1 · 台账：§12.2 与 §4.1 落点五 · 请求监控：§4.1 请求级明细 · 告警：§6.2 403 分类与 §12.3 · 员工自助：§4.1 落点五。
   所有数字为演示假数据；seat-router / seat-agent / 台账落库尚未开发（M4），本原型用于在开发前对齐功能理解。
 </footer>
 
 <script>
+  // 顶部标签页切换
   const nav = document.getElementById('nav');
   nav.addEventListener('click', (e) => {
     const btn = e.target.closest('button');
@@ -403,6 +1023,36 @@ claude --model agy-gemini-4-carbon</pre>
       s.classList.toggle('active', s.id === 'tab-' + btn.dataset.t);
     }
   });
+  // 子视图切换：subnav 的 data-v 对应同 section 内 id 为 <前缀>-<v> 的视图块
+  function wireSubnav(subId, prefix) {
+    const sub = document.getElementById(subId);
+    if (!sub) return;
+    const section = sub.closest('section');
+    sub.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      for (const b of sub.querySelectorAll('button')) b.classList.toggle('active', b === btn);
+      for (const v of section.querySelectorAll('[id^="' + prefix + '-"]')) {
+        v.style.display = v.id === prefix + '-' + btn.dataset.v ? '' : 'none';
+      }
+    });
+  }
+  wireSubnav('pool-sub', 'pv');
+  wireSubnav('ledger-sub', 'lv');
+  wireSubnav('emp-sub', 'ev');
+
+  // 支持用 URL hash 直接打开指定页签与子视图，形如 #tab=pool&view=reserve
+  (function () {
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (h.get('tab')) {
+      const b = nav.querySelector('button[data-t="' + h.get('tab') + '"]');
+      if (b) b.click();
+    }
+    if (h.get('view')) {
+      const sub = document.querySelector('.subnav button[data-v="' + h.get('view') + '"]');
+      if (sub) sub.click();
+    }
+  })();
 </script>
 </body>
 </html>
