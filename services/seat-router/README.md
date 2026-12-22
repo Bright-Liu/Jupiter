@@ -266,7 +266,7 @@ docker compose up -d
 npm test                                  # 单元测试，预期 9 个文件全 passed
 DATABASE_URL='postgres://postgres:postgres@localhost:5432/seat_router' \
 REDIS_URL='redis://localhost:6379/0' \
-  npm run test:integration                # 集成测试，预期 11 个文件全 passed
+  npm run test:integration                # 集成测试，预期 12 个文件全 passed（169 用例）
 npm run typecheck                         # 预期无输出（零错误）
 npm audit --omit=dev --registry=https://registry.npmjs.org   # 预期 found 0 vulnerabilities
 ```

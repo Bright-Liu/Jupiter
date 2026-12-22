@@ -2,7 +2,7 @@
 
 - 日期：2026-12-22
 - 覆盖范围：`specs/caller-access/spec.md` 与 `specs/platform-operations/spec.md` 的全部 Requirement 与 Scenario，逐条对应自动化测试（精确到文件与用例名）或标注外部验收。
-- 复核方式：在 `services/seat-router/` 执行 `npm test`（单元 176 通过）与 `DATABASE_URL=… REDIS_URL=… npm run test:integration`（集成 167 通过）；多副本演练见同目录 `verification-report.md`。
+- 复核方式：在 `services/seat-router/` 执行 `npm test`（单元 176 通过）与 `DATABASE_URL=… REDIS_URL=… npm run test:integration`（集成 169 通过）；多副本演练见同目录 `verification-report.md`。
 - 标记约定：「通过」= 自动化测试覆盖且全量检查通过；「E6 外部验收」= 需要真实 New API 现场环境，属实施计划 Task 11 / tasks 第 8 组，尚未执行，未标通过。「C1 缺陷」（演练发现的 PG Pool 无 error 监听导致连接被杀时进程崩溃）已由 fix round 1 修复并补回归测试，相关行已按修复后结论标注，缺陷细节见 verification-report.md 第 6 节。
 
 ## caller-access spec
