@@ -1,4 +1,5 @@
 import { type Pool } from 'pg';
+import { type QueryRunner } from '../db/client.js';
 
 export type CallerStatus = 'enabled' | 'disabled';
 
@@ -114,7 +115,7 @@ function toCaller(row: CallerRow): CallerRecord {
 
 /** callers / caller_models 的数据访问。所有 SQL 参数化，表名依赖连接池固定在 seat_control 的 search_path。 */
 export class CallerRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: QueryRunner) {}
 
   async findById(callerId: string): Promise<CallerRecord | null> {
     const result = await this.pool.query<CallerRow>(
@@ -181,29 +182,48 @@ export class CallerRepository {
   /**
    * 原子替换某接入方的全部模型授权：先删后插放在同一事务，失败整体回滚。
    * 返回替换后的授权列表（按 pattern 排序）。
+   *
+   * 传入 tx 时直接在调用方给定的执行器上运行（BEGIN/COMMIT 归调用方的事务管，
+   * 服务层用它在同一个事务里编排业务行与审计行）；省略时自开事务，
+   * 因此绑定 PoolClient 的仓库实例不能省略 tx。
    */
-  async replaceModelPatterns(callerId: string, patterns: string[]): Promise<CallerModelPattern[]> {
-    const client = await this.pool.connect();
+  async replaceModelPatterns(
+    callerId: string,
+    patterns: string[],
+    tx?: QueryRunner
+  ): Promise<CallerModelPattern[]> {
+    if (tx) return this.replacePatternsOn(tx, callerId, patterns);
+    // 独立调用（直连用法）：构造时传的是连接池，自开事务保证先删后插原子。
+    const client = await (this.pool as Pool).connect();
     try {
-      await client.query('BEGIN');
-      await client.query('DELETE FROM caller_models WHERE caller_id = $1', [callerId]);
-      const replaced: CallerModelPattern[] = [];
-      for (const pattern of patterns) {
-        const result = await client.query<PatternRow>(
-          'INSERT INTO caller_models (caller_id, pattern) VALUES ($1, $2) RETURNING caller_id, pattern, created_at',
-          [callerId, pattern]
-        );
-        const row = result.rows[0];
-        if (!row) throw new Error('caller_models insert returned no row');
-        replaced.push({ callerId: row.caller_id, pattern: row.pattern, createdAt: row.created_at });
-      }
+      const replaced = await this.replacePatternsOn(client, callerId, patterns);
       await client.query('COMMIT');
-      return replaced.sort((a, b) => (a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0));
+      return replaced;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  /** 在给定执行器上先删后插；不管理事务边界，由调用方（外层事务或独立路径）负责。 */
+  private async replacePatternsOn(
+    runner: QueryRunner,
+    callerId: string,
+    patterns: string[]
+  ): Promise<CallerModelPattern[]> {
+    await runner.query('DELETE FROM caller_models WHERE caller_id = $1', [callerId]);
+    const replaced: CallerModelPattern[] = [];
+    for (const pattern of patterns) {
+      const result = await runner.query<PatternRow>(
+        'INSERT INTO caller_models (caller_id, pattern) VALUES ($1, $2) RETURNING caller_id, pattern, created_at',
+        [callerId, pattern]
+      );
+      const row = result.rows[0];
+      if (!row) throw new Error('caller_models insert returned no row');
+      replaced.push({ callerId: row.caller_id, pattern: row.pattern, createdAt: row.created_at });
+    }
+    return replaced.sort((a, b) => (a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0));
   }
 }

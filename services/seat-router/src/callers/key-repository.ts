@@ -1,4 +1,4 @@
-import { type Pool } from 'pg';
+import { type QueryRunner } from '../db/client.js';
 
 export type ApiKeyStatus = 'active' | 'revoked';
 
@@ -58,7 +58,7 @@ function toKey(row: ApiKeyRow): ApiKeyRecord {
 
 /** api_keys 的数据访问。所有 SQL 参数化，表名依赖连接池固定在 seat_control 的 search_path。 */
 export class ApiKeyRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: QueryRunner) {}
 
   async findByHash(keyHash: string): Promise<ApiKeyRecord | null> {
     const result = await this.pool.query<ApiKeyRow>(`SELECT ${KEY_COLUMNS} FROM api_keys WHERE key_hash = $1`, [

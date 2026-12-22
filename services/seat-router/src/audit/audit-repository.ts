@@ -1,4 +1,4 @@
-import { type Pool } from 'pg';
+import { type QueryRunner } from '../db/client.js';
 
 /** admin_audit 表的读取形态。audit_id 是 bigserial，pg 返回 int8 为字符串。 */
 export interface AuditRecord {
@@ -47,7 +47,7 @@ interface AuditRow {
  * 仓库也不暴露任何改删接口（specs：审计记录一期只追加）。
  */
 export class AuditRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: QueryRunner) {}
 
   async append(input: AuditAppendInput): Promise<AuditRecord> {
     const result = await this.pool.query<AuditRow>(

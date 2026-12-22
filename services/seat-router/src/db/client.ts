@@ -3,6 +3,12 @@ import type { AppConfig } from '../config.js';
 import { listMigrationFileNames, MIGRATIONS_TABLE } from './migrate.js';
 
 /**
+ * 仓库依赖的最小查询面：Pool 与事务里的 PoolClient 都满足该结构。
+ * 服务层据此用同一个事务客户端构造仓库实例，把业务行与审计行放进同一个事务。
+ */
+export type QueryRunner = Pick<Pool, 'query'>;
+
+/**
  * 连接层：平台连接池固定 search_path 到 seat_control，附带迁移状态检查与优雅关闭。
  *
  * 隔离规则（design.md §2）：平台只访问 seat_control，绝不读写 New API 在 public 的表。
