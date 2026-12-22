@@ -5,6 +5,13 @@ context: |
   All artifacts must be written in zh-CN.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
 
+  并行拆分约定（2026-12-22 起）：
+  - 跨服务共享契约由 add-platform-contracts 先行冻结。新 change 不得私自定义台账事件、错误码、关联头、指标名或会话缓存键。
+  - 每个 change 拥有独立 capability 与独占目录；并行 change 不得修改同一服务目录。
+  - add-seat-pool-scheduling 的 core 组（身份状态机、会话粘滞、熔断骨架）可先行；policy 组（轮换、daily_cap 与均衡出票等额度策略）标 blocked-on-E3/E8。两组留在同一个 change，不拆分。
+  - add-capacity-control 的 manual 组（人工扩缩容与槽位管理）可先行；auto 组等 E4/E7 阈值校准。
+  - 管理控制台页面统一归 add-admin-console；各后端 change 只追加对应页面的 live 接线任务，不另建页面。
+
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.
 # Example:
