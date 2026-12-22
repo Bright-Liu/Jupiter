@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { createLedgerPool } from '@jupiter/ledger-client';
-import { listMigrationFileNames, MIGRATIONS_TABLE } from './migrate.js';
+import { LEDGER_SCHEMA, listMigrationFileNames, MIGRATIONS_TABLE } from './migrate.js';
 
 /**
  * 连接层：台账库连接池、迁移状态检查与优雅关闭（tasks 1.3）。
@@ -36,6 +36,8 @@ export async function createDb(config: LedgerDbConfig): Promise<Pool> {
 
 /**
  * 读取当前迁移状态：对比磁盘上的迁移文件与 seat_ledger.pgmigrations 记账表。
+ * SQL 显式带 schema 限定名（task 10 遗留接线）：不再依赖连接级 search_path，
+ * 连接串指向别的库或 search_path 被改时也不误读他处同名表。
  * 记账表不存在（全新数据库）时视为没有任何已应用迁移。
  * 服务启动可用 pending 非空来判断数据库尚未迁移。
  */
@@ -43,7 +45,9 @@ export async function getMigrationStatus(pool: Pool): Promise<MigrationStatus> {
   const files = await listMigrationFileNames();
   let applied: string[];
   try {
-    const result = await pool.query<{ name: string }>(`SELECT name FROM ${MIGRATIONS_TABLE} ORDER BY name`);
+    const result = await pool.query<{ name: string }>(
+      `SELECT name FROM ${LEDGER_SCHEMA}.${MIGRATIONS_TABLE} ORDER BY name`
+    );
     applied = result.rows.map((row) => row.name);
   } catch (error) {
     if (!isUndefinedTableError(error)) throw error;
@@ -63,7 +67,7 @@ export async function closeDb(pool: Pool): Promise<void> {
 
 /**
  * 就绪语义：SELECT 1 成功且没有待应用迁移。数据库不可达或尚未迁移都返回 false。
- * 健康端点 /health/ready 的接线在后续任务；此处只提供函数级判定。
+ * HTTP 接线在 src/routes/health.ts 的 GET /health/ready（task 10）。
  */
 export async function checkReady(pool: Pool): Promise<boolean> {
   try {
