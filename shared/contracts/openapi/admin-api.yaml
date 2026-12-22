@@ -1,0 +1,544 @@
+# Jupiter 管理 API OpenAPI 契约。
+#
+# 来源（design.md D3/D4）：add-platform-foundation SDD Task 4 产物
+# `services/seat-router/src/admin/routes.ts`（f061da2 引入）与 053f73b 的 caller 鉴权。
+# 只覆盖 seat-router 实际注册的管理路由；与实现的一致性由
+# test/admin-api-routes.test.ts 做双向比对校验（路径、方法、错误码）。
+#
+# 写作纪律：以路由实际行为为准，不理想化。两处容易误判为笔误的实际行为：
+# - 请求体字段是 camelCase（callerId、rpmLimit、expiresAt），响应体才是 snake_case，
+#   与 routes.ts / validation.ts / schemas.ts 逐字段一致；
+# - 管理面错误码（admin_unauthorized、caller_conflict 等）是 seat-router errors.ts
+#   注册表之外的带外码（AppError 允许显式 statusCode），不在 shared/contracts
+#   错误码目录的可用集合内；平台层码（internal_error）以错误码目录为准。
+openapi: 3.1.0
+info:
+  title: Jupiter 管理 API（seat-router /admin/v1）
+  version: 0.1.0
+  description: |
+    坐席池化平台的管理 API：接入方（caller）查询、创建、修改、启停，接入方 APIKey
+    创建、列表、吊销，与管理审计查询。契约单一来源为 shared/contracts/openapi/admin-api.yaml。
+
+    ## 鉴权
+
+    凭证只从 `Authorization: Bearer` 读取，与接入方 APIKey（sk-seat-…）体系完全独立。
+    两类静态 token（多值配置以支持轮换）：
+
+    - admin（ADMIN_TOKENS）：读 + 写全部管理操作；
+    - ops（OPS_TOKENS）：只读，访问写操作返回 403 `admin_forbidden`。
+
+    凭证缺失或未知返回 401 `admin_unauthorized`。
+
+    ## 关联 ID
+
+    每个响应（含错误响应）都带 `X-Request-Id` 与 `X-Oneapi-Request-Id` 两个响应头，
+    值为同一个 correlation_id（语义见 shared/contracts/src/correlation.ts）。请求可传
+    合法的 `X-Request-Id` 采纳为本次关联 ID（8-128 字符，仅字母数字与 `._:-`），
+    否则服务端生成 `req_<uuid>`。
+
+    ## 错误响应
+
+    统一为 OpenAI 兼容 error 对象（见 components/schemas/Error）。`code` 是稳定错误码：
+
+    - 平台层错误码目录：shared/contracts/src/error-codes.ts（ERROR_CODE_CATALOG），
+      管理路由可触达的平台码仅 `internal_error`（500）；
+    - 管理面专属错误码（admin_unauthorized、admin_forbidden、invalid_request_body、
+      invalid_audit_query、invalid_caller_input、invalid_key_input、caller_not_found、
+      caller_conflict、caller_delete_not_allowed、key_not_found）是
+      seat-router 管理层的带外码，语义在各响应 description 中说明；
+    - 请求体非合法 JSON、Content-Type 不符或路由不存在等框架层错误由统一错误
+      处理器映射为 400/404/415 `invalid_request`（平台框架层带外码，不在本文件
+      逐响应列出）；
+    - 各响应的 `x-error-codes` 扩展字段机读列出该状态码下可能返回的错误码，
+      一致性校验测试对其与路由实现双向比对。
+
+    未被各响应列出的其他服务端错误统一按 500 `internal_error` 返回。
+
+    审计说明：所有写操作（创建、修改、吊销）按管理操作审计 MUST 落审计行，
+    含来源 IP 与 correlation_id；读操作不入审计。
+tags:
+  - name: callers
+    description: 接入方管理
+  - name: keys
+    description: 接入方 APIKey 管理
+  - name: audit
+    description: 管理操作审计查询
+paths:
+  /admin/v1/callers:
+    get:
+      tags: [callers]
+      summary: 接入方列表
+      description: 列出全部接入方（不含模型授权列表，详情接口才携带）。admin 与 ops 均可调用。
+      operationId: listCallers
+      security: [{ adminBearerAuth: [] }]
+      responses:
+        '200':
+          description: 接入方列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [callers]
+                properties:
+                  callers:
+                    type: array
+                    items: { $ref: '#/components/schemas/CallerSummary' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [callers]
+      summary: 创建接入方
+      description: |
+        创建接入方（含初始模型授权）。请求体字段为 camelCase。
+        语义校验在领域服务层：字段缺失/非法、未知字段返回 400 `invalid_caller_input`；
+        请求体不是 JSON 对象返回 422 `invalid_request_body`；
+        caller_id 重复返回 409 `caller_conflict`。
+      operationId: createCaller
+      security: [{ adminBearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCallerInput' }
+      responses:
+        '201':
+          description: 已创建，返回接入方详情（含模型授权）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CallerDetail' }
+        '400': { $ref: '#/components/responses/InvalidCallerInput' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/CallerNotFound' }
+        '409': { $ref: '#/components/responses/CallerConflict' }
+        '422': { $ref: '#/components/responses/InvalidRequestBody' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/callers/{callerId}:
+    get:
+      tags: [callers]
+      summary: 接入方详情
+      description: 返回单个接入方详情，含模型授权列表。admin 与 ops 均可调用。
+      operationId: getCaller
+      security: [{ adminBearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CallerIdPath'
+      responses:
+        '200':
+          description: 接入方详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CallerDetail' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '404': { $ref: '#/components/responses/CallerNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [callers]
+      summary: 部分更新接入方
+      description: |
+        部分更新接入方（含停用/启用与模型授权整体替换）。请求体字段为 camelCase，
+        至少给一个字段；callerId 不可改（传入即 400）。停用即 PATCH status="disabled"。
+        审计 before/after 同时含旧值与新值。
+      operationId: updateCaller
+      security: [{ adminBearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CallerIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateCallerInput' }
+      responses:
+        '200':
+          description: 更新后的接入方详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CallerDetail' }
+        '400': { $ref: '#/components/responses/InvalidCallerInput' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/CallerNotFound' }
+        '422': { $ref: '#/components/responses/InvalidRequestBody' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [callers]
+      summary: 物理删除（恒被拒绝）
+      description: |
+        一期不提供物理删除，任何调用恒返回 409 `caller_delete_not_allowed`，
+        提示改用 PATCH status="disabled" 停用，以保留审计关联。
+      operationId: deleteCaller
+      security: [{ adminBearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CallerIdPath'
+      responses:
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '409': { $ref: '#/components/responses/CallerDeleteNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/callers/{callerId}/keys:
+    get:
+      tags: [keys]
+      summary: 接入方的 APIKey 列表
+      description: |
+        返回该接入方的全部 key 元数据，含已吊销与已过期行（行不删除）。
+        元数据不含 keyHash 与明文。admin 与 ops 均可调用。
+      operationId: listKeys
+      security: [{ adminBearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CallerIdPath'
+      responses:
+        '200':
+          description: key 元数据列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items: { $ref: '#/components/schemas/KeyMeta' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '404': { $ref: '#/components/responses/CallerNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [keys]
+      summary: 为接入方创建 APIKey
+      description: |
+        生成新 key。明文 secret 只在本次 201 响应中出现一次，之后不可再取；
+        数据库与审计只保存哈希与展示前缀。请求体字段为 camelCase：expiresAt
+        可省略（永不过期），给出时必须是带时区的未来时刻，否则 400 `invalid_key_input`；
+        未知字段返回 422 `invalid_request_body`。
+      operationId: createKey
+      security: [{ adminBearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CallerIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateKeyInput' }
+      responses:
+        '201':
+          description: 已创建，secret 仅本次返回
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyCreated' }
+        '400': { $ref: '#/components/responses/InvalidKeyInput' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/CallerNotFound' }
+        '422': { $ref: '#/components/responses/InvalidRequestBody' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/callers/{callerId}/keys/{keyId}/revoke:
+    post:
+      tags: [keys]
+      summary: 吊销 APIKey
+      description: |
+        单向吊销：只有 active 状态的 key 可吊销（active → revoked）。
+        未知 key、跨接入方不匹配与重复吊销统一返回 404 `key_not_found`。
+      operationId: revokeKey
+      security: [{ adminBearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CallerIdPath'
+        - $ref: '#/components/parameters/KeyIdPath'
+      responses:
+        '200':
+          description: 吊销后的 key 元数据
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyMeta' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/KeyNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/audit:
+    get:
+      tags: [audit]
+      summary: 管理操作审计查询
+      description: |
+        按条件查询管理审计事件（只追加，无改删）。仅 admin 角色可调用。
+        查询参数为 snake_case；未知参数直接拒绝，返回 400 `invalid_audit_query`。
+        action 的已知取值：caller.create、caller.update、key.create、key.revoke。
+      operationId: listAuditEvents
+      security: [{ adminBearerAuth: [] }]
+      parameters:
+        - name: caller_id
+          in: query
+          required: false
+          description: 按接入方过滤
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: action
+          in: query
+          required: false
+          description: 按动作过滤（如 caller.create）
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: from
+          in: query
+          required: false
+          description: 起始时刻（含），ISO 8601 带时区
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          description: 结束时刻（含），ISO 8601 带时区
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数上限，缺省 50
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: 审计事件列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditEvent' }
+        '400': { $ref: '#/components/responses/InvalidAuditQuery' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+components:
+  securitySchemes:
+    adminBearerAuth:
+      type: http
+      scheme: bearer
+      description: 管理端静态 token（admin 或 ops 角色），与接入方 APIKey 体系独立。
+  parameters:
+    CallerIdPath:
+      name: callerId
+      in: path
+      required: true
+      description: 接入方标识
+      schema: { type: string, pattern: '^[a-z][a-z0-9-]{2,63}$' }
+    KeyIdPath:
+      name: keyId
+      in: path
+      required: true
+      description: APIKey 标识（UUID）
+      schema: { type: string }
+  responses:
+    AdminUnauthorized:
+      description: 凭证缺失或未知
+      x-error-codes: [admin_unauthorized]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    AdminForbidden:
+      description: ops 凭证访问了仅 admin 可用的写操作
+      x-error-codes: [admin_forbidden]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidRequestBody:
+      description: 请求体不是合法 JSON 对象（数组、标量、null 都拒绝）
+      x-error-codes: [invalid_request_body]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidCallerInput:
+      description: 请求体是 JSON 对象但字段缺失、类型错误、含未知字段或取值非法
+      x-error-codes: [invalid_caller_input]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidKeyInput:
+      description: expiresAt 非法或不是未来时刻
+      x-error-codes: [invalid_key_input]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidAuditQuery:
+      description: 审计查询参数非法或含未知参数
+      x-error-codes: [invalid_audit_query]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CallerNotFound:
+      description: 接入方不存在
+      x-error-codes: [caller_not_found]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CallerConflict:
+      description: caller_id 已存在
+      x-error-codes: [caller_conflict]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CallerDeleteNotAllowed:
+      description: 物理删除不被允许，改用 PATCH status="disabled" 停用
+      x-error-codes: [caller_delete_not_allowed]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    KeyNotFound:
+      description: key 不存在、不属于该接入方或已不是 active 状态
+      x-error-codes: [key_not_found]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: 未分类服务端错误（错误码目录平台层条目）
+      x-error-codes: [internal_error]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code, request_id]
+          properties:
+            message:
+              type: string
+              description: 可读错误消息
+            type:
+              type: string
+              description: 4xx 为 invalid_request_error，5xx 为 service_error
+            code:
+              type: string
+              description: 稳定错误码，见文档 description 的错误码说明
+            request_id:
+              type: string
+              description: 本次请求的 correlation_id，与响应头 X-Request-Id 同值
+    CallerSummary:
+      type: object
+      description: 列表视图的接入方记录（不含模型授权）
+      required:
+        [caller_id, display_name, owner, status, rpm_limit, max_concurrency, allowed_cidrs, created_at, updated_at]
+      properties:
+        caller_id: { type: string, pattern: '^[a-z][a-z0-9-]{2,63}$' }
+        display_name: { type: string }
+        owner: { type: string }
+        status: { type: string, enum: [enabled, disabled] }
+        rpm_limit: { type: integer, description: 每分钟请求数上限 }
+        max_concurrency: { type: integer, description: 并发回合数上限 }
+        allowed_cidrs:
+          type: array
+          description: 来源 IP 白名单（精确 IP 或 CIDR）；空数组表示不限制
+          items: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CallerDetail:
+      type: object
+      description: 详情视图 = 列表视图字段 + 模型授权列表
+      allOf:
+        - $ref: '#/components/schemas/CallerSummary'
+        - type: object
+          required: [model_patterns]
+          properties:
+            model_patterns:
+              type: array
+              description: |
+                模型授权列表；条目为精确模型名或以单个 `*` 结尾的前缀。
+                空列表语义是全部拒绝（fail closed）。
+              items: { type: string }
+    CreateCallerInput:
+      type: object
+      description: 创建接入方请求体，字段为 camelCase（与实现一致）
+      required: [callerId, displayName, owner, rpmLimit, maxConcurrency]
+      additionalProperties: false
+      properties:
+        callerId:
+          type: string
+          pattern: '^[a-z][a-z0-9-]{2,63}$'
+          description: 小写开头，3-64 位小写字母/数字/连字符
+        displayName: { type: string, minLength: 1 }
+        owner: { type: string, minLength: 1 }
+        status:
+          type: string
+          enum: [enabled, disabled]
+          default: enabled
+        rpmLimit: { type: integer, minimum: 1, maximum: 2147483647 }
+        maxConcurrency: { type: integer, minimum: 1, maximum: 2147483647 }
+        allowedCidrs:
+          type: array
+          description: 省略时为空列表（不限制）
+          items: { type: string }
+        modelPatterns:
+          type: array
+          description: 初始模型授权；省略时为空列表（全部拒绝）
+          items: { type: string }
+    UpdateCallerInput:
+      type: object
+      description: 部分更新请求体，字段为 camelCase，至少给一个字段；callerId 不可改
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        displayName: { type: string, minLength: 1 }
+        owner: { type: string, minLength: 1 }
+        status: { type: string, enum: [enabled, disabled] }
+        rpmLimit: { type: integer, minimum: 1, maximum: 2147483647 }
+        maxConcurrency: { type: integer, minimum: 1, maximum: 2147483647 }
+        allowedCidrs:
+          type: array
+          items: { type: string }
+        modelPatterns:
+          type: array
+          description: 整体替换模型授权列表
+          items: { type: string }
+    CreateKeyInput:
+      type: object
+      description: 创建 key 请求体，字段为 camelCase（与实现一致）；未知字段直接拒绝
+      additionalProperties: false
+      properties:
+        expiresAt:
+          type: string
+          format: date-time
+          description: 过期时刻，ISO 8601 带时区；省略表示永不过期。必须是未来时刻，否则 400 invalid_key_input
+    KeyMeta:
+      type: object
+      description: key 元数据线格式，不含 keyHash 与明文
+      required: [key_id, caller_id, key_prefix, status, expires_at, last_used_at, created_at, revoked_at]
+      properties:
+        key_id: { type: string }
+        caller_id: { type: string }
+        key_prefix: { type: string, description: 页面展示用短前缀，如 sk-seat-<前6位> }
+        status: { type: string, enum: [active, revoked] }
+        expires_at: { type: [string, 'null'], format: date-time, description: null 表示永不过期 }
+        last_used_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+        revoked_at: { type: [string, 'null'], format: date-time }
+    KeyCreated:
+      type: object
+      description: 创建 key 的一次性响应；secret 之后再也无法获取
+      required: [key_id, caller_id, key_prefix, status, expires_at, created_at, secret]
+      properties:
+        key_id: { type: string }
+        caller_id: { type: string }
+        key_prefix: { type: string }
+        status: { type: string, enum: [active, revoked] }
+        expires_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+        secret: { type: string, description: 明文密钥，仅本次响应返回一次 }
+    AuditEvent:
+      type: object
+      description: 管理审计事件行（只追加）
+      required: [audit_id, actor, actor_role, action, caller_id, key_id, correlation_id, source_ip, before, after, created_at]
+      properties:
+        audit_id: { type: string, description: bigserial，pg 返回 int8 为字符串 }
+        actor: { type: string, description: 操作者标识（角色:token 摘要前8位），不含凭证本体 }
+        actor_role: { type: string, description: 当前取值 admin / ops }
+        action: { type: string, description: 已知取值 caller.create、caller.update、key.create、key.revoke }
+        caller_id: { type: [string, 'null'] }
+        key_id: { type: [string, 'null'] }
+        correlation_id: { type: [string, 'null'], description: 写操作请求的关联 ID，语义见 correlation 契约 }
+        source_ip: { type: [string, 'null'], description: 可信代理解析后的真实来源 IP }
+        before:
+          type: [object, 'null']
+          description: 变更前非敏感字段快照，结构随 action 而定
+          additionalProperties: true
+        after:
+          type: [object, 'null']
+          description: 变更后非敏感字段快照，结构随 action 而定
+          additionalProperties: true
+        created_at: { type: string, format: date-time }
