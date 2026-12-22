@@ -7,6 +7,8 @@
 // e) 收据文件损坏 JSON → reason:'receipt-unreadable'。
 // 简报澄清 2 的取舍：f) 探测 --version 失败时 version=null 且 sha256 照常写入；
 // 失败闭合补充：g) 收据文件缺失同样按 receipt-unreadable 处理。
+// 修复轮 1（Important 2，先比对后执行）：c/d/e 补 version 断言，h) 钉住
+// 「比对失败不执行被拦产物」——失败结果的 version 只取收据自报值。
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -91,6 +93,8 @@ describe('verifyAgyBinary', () => {
     // actualSha256 反映磁盘上被篡改文件的真实摘要，与收据记录的原摘要可区分。
     expect(result.actualSha256).toBe(sha256Of(tampered));
     expect(result.actualSha256).not.toBe(sha256Of(FAKE_AGY));
+    // 修复轮 1：失败结果的 version 是收据自报值，不探测磁盘文件。
+    expect(result.version).toBe('fake-agy 0.0.0-test');
   });
 
   test('d) expectedSha256 显式传错值 → expected-mismatch（有无收据两种形态）', async () => {
@@ -100,6 +104,9 @@ describe('verifyAgyBinary', () => {
     expect(bare.ok).toBe(false);
     expect(bare.reason).toBe('expected-mismatch');
     expect(bare.expectedSha256).toBe(wrong);
+    // 修复轮 1：无收据的失败结果没有 version 来源，且不得为取版本而执行被拦产物
+    // （FAKE_AGY 自报 'fake-agy 0.0.0-test'，若探测了就会非 undefined）。
+    expect(bare.version).toBeUndefined();
 
     // 收据正确但 expected 传错：expected-mismatch（收据通过后仍被显式钉住值拦下）。
     const root = makeTempRoot();
@@ -108,6 +115,8 @@ describe('verifyAgyBinary', () => {
     const withReceipt = await verifyAgyBinary({ binaryPath: FAKE_AGY, expectedSha256: wrong, receiptPath });
     expect(withReceipt.ok).toBe(false);
     expect(withReceipt.reason).toBe('expected-mismatch');
+    // 失败 version 取收据自报值。
+    expect(withReceipt.version).toBe('fake-agy 0.0.0-test');
   });
 
   test('e) 收据文件损坏 JSON → receipt-unreadable', async () => {
@@ -119,6 +128,8 @@ describe('verifyAgyBinary', () => {
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe('receipt-unreadable');
+    // 收据不可读即无 version 来源，也不得探测磁盘文件自报版本。
+    expect(result.version).toBeUndefined();
   });
 
   test('g) 收据文件缺失同样 receipt-unreadable（失败闭合）；正确 expectedSha256 → ok:true', async () => {
@@ -132,5 +143,26 @@ describe('verifyAgyBinary', () => {
     // 无收据、仅显式 expected：摘要一致即放行（healthy 版本可正常启动的前提）。
     const pinned = await verifyAgyBinary({ binaryPath: FAKE_AGY, expectedSha256: sha256Of(FAKE_AGY) });
     expect(pinned.ok).toBe(true);
+  });
+
+  test('h) 修复轮 1：比对失败不执行被拦产物（失败 version 只取收据自报值）', async () => {
+    const root = makeTempRoot();
+    const original = path.join(root, 'original-agy.mjs');
+    fs.copyFileSync(FAKE_AGY, original);
+    const receiptPath = path.join(root, 'receipt.json');
+    await writeReceipt(original, receiptPath);
+
+    // 篡改件自报一个截然不同的版本：若实现错误地先探测后比对，
+    // result.version 会变成 TAMPERED-SELF-REPORT 而不是收据值。
+    const tampered = path.join(root, 'tampered-agy.mjs');
+    fs.writeFileSync(tampered, '#!/usr/bin/env node\nconsole.log("TAMPERED-SELF-REPORT");\n');
+    fs.chmodSync(tampered, 0o755);
+
+    const result = await verifyAgyBinary({ binaryPath: tampered, receiptPath });
+
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('receipt-mismatch');
+    expect(result.version).toBe('fake-agy 0.0.0-test');
+    expect(result.version).not.toBe('TAMPERED-SELF-REPORT');
   });
 });

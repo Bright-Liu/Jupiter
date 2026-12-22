@@ -59,7 +59,7 @@ describe('spawnShellProcess 的 verify 接入', () => {
       entryPath: sleeper,
       env: { AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
       readyTimeoutMs: 5_000,
-      verify: { binaryPath: tampered, receiptPath },
+      verify: { mode: 'required', binaryPath: tampered, receiptPath },
     }).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(ShaMismatchError);

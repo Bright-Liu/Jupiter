@@ -97,12 +97,14 @@ export async function writeReceipt(binaryPath: string, receiptPath: string): Pro
 }
 
 /** 读收据：缺失/损坏 JSON/缺合法 sha256 字段一律返回 null（失败闭合，不计具体形态）。 */
-function readReceiptSha256(receiptPath: string): string | null {
+function readReceipt(receiptPath: string): { version: string | null; sha256: string } | null {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
-    const sha256 = (parsed as Partial<Receipt> | null)?.sha256;
-    if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(sha256)) return null;
-    return sha256.toLowerCase();
+    const raw = parsed as Partial<Receipt> | null;
+    if (raw === null || typeof raw.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.sha256)) {
+      return null;
+    }
+    return { version: typeof raw.version === 'string' ? raw.version : null, sha256: raw.sha256.toLowerCase() };
   } catch {
     return null;
   }
@@ -119,28 +121,51 @@ export interface VerifyAgyBinaryOptions {
 
 /**
  * 校验发布物摘要：先收据后显式期望，任一不符即失败（receipt 优先，简报断言清单顺序）。
- * version 为磁盘上发布物的 `--version` 探测值（探测失败时缺省），供失败日志记事实用。
+ *
+ * 先比对后执行（修复轮 1 Important 2）：摘要未通过前不执行被拦产物——`--version`
+ * 探测只在全部比对通过后进行。因此 ok 结果的 version 是磁盘发布物的自报探测值；
+ * 失败结果的 version 只取收据自报值（收据缺失/损坏或收据 version 为 null 时缺省），
+ * 绝不执行失败产物来取版本，失败日志也不会出现磁盘自报 version。
  */
 export async function verifyAgyBinary(opts: VerifyAgyBinaryOptions): Promise<VerificationResult> {
   const actualSha256 = await sha256File(opts.binaryPath);
+
+  let receipt: { version: string | null; sha256: string } | null = null;
+  if (opts.receiptPath !== undefined) {
+    receipt = readReceipt(opts.receiptPath);
+    if (receipt === null) {
+      return failure(opts, actualSha256, null, 'receipt-unreadable');
+    }
+    if (receipt.sha256 !== actualSha256) {
+      return failure(opts, actualSha256, receipt.version, 'receipt-mismatch');
+    }
+  }
+  if (opts.expectedSha256 !== undefined && opts.expectedSha256.toLowerCase() !== actualSha256) {
+    return failure(opts, actualSha256, receipt?.version ?? null, 'expected-mismatch');
+  }
+
+  // 全部比对通过才执行发布物探测版本（healthy 版本可正常启动的前提已成立）。
   const version = await probeAgyVersion(opts.binaryPath);
-  const base = {
+  return {
+    ok: true,
     actualSha256,
     ...(opts.expectedSha256 !== undefined ? { expectedSha256: opts.expectedSha256 } : {}),
     ...(version !== undefined ? { version } : {}),
   };
+}
 
-  if (opts.receiptPath !== undefined) {
-    const receiptSha256 = readReceiptSha256(opts.receiptPath);
-    if (receiptSha256 === null) {
-      return { ...base, ok: false, reason: 'receipt-unreadable' };
-    }
-    if (receiptSha256 !== actualSha256) {
-      return { ...base, ok: false, reason: 'receipt-mismatch' };
-    }
-  }
-  if (opts.expectedSha256 !== undefined && opts.expectedSha256.toLowerCase() !== actualSha256) {
-    return { ...base, ok: false, reason: 'expected-mismatch' };
-  }
-  return { ...base, ok: true };
+/** 失败结论组装：version 只收收据自报值（null/缺收据时缺省），不探测磁盘文件。 */
+function failure(
+  opts: VerifyAgyBinaryOptions,
+  actualSha256: string,
+  receiptVersion: string | null,
+  reason: NonNullable<VerificationResult['reason']>,
+): VerificationResult {
+  return {
+    ok: false,
+    actualSha256,
+    ...(opts.expectedSha256 !== undefined ? { expectedSha256: opts.expectedSha256 } : {}),
+    ...(receiptVersion !== null ? { version: receiptVersion } : {}),
+    reason,
+  };
 }

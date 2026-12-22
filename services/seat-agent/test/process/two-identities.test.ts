@@ -84,14 +84,14 @@ test('两身份并行：端口/身份互不串，目录与会话各自独立，k
     entryPath: AGY_SHELL_ENTRY,
     env: shellEnv(idA, path.join(root, 'ready-a.json'), stateA),
     readyTimeoutMs: 20_000,
-    verify: { binaryPath: FAKE_AGY, receiptPath },
+    verify: { mode: 'required', binaryPath: FAKE_AGY, receiptPath },
   });
   spawned.push(shellA);
   const shellB = await spawnShellProcess({
     entryPath: AGY_SHELL_ENTRY,
     env: shellEnv(idB, path.join(root, 'ready-b.json'), stateB),
     readyTimeoutMs: 20_000,
-    verify: { binaryPath: FAKE_AGY, receiptPath },
+    verify: { mode: 'required', binaryPath: FAKE_AGY, receiptPath },
   });
   spawned.push(shellB);
 
@@ -185,6 +185,8 @@ test('就绪超时：抛错且已 spawn 的子进程被终止（防泄漏）', a
       entryPath: sleeper,
       env: { ...process.env, AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
       readyTimeoutMs: 400,
+      // 假入口不是发布物，无可校验摘要：显式 opt-out（修复轮 1 后 verify 必填）。
+      verify: { mode: 'skip' },
     }),
   ).rejects.toThrow(/等待 agy-shell 就绪文件超时/);
 
@@ -208,6 +210,8 @@ test('忽略 SIGTERM 的子进程在宽限期后被 SIGKILL 升级终止（修�
       env: { ...process.env, AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
       readyTimeoutMs: 400,
       killGraceMs: 300,
+      // 假入口不是发布物，无可校验摘要：显式 opt-out（修复轮 1 后 verify 必填）。
+      verify: { mode: 'skip' },
     }),
   ).rejects.toThrow(/等待 agy-shell 就绪文件超时/);
 
@@ -236,7 +240,7 @@ test('错误收据：spawn 被拒（ShaMismatchError）且无新进程', async (
     entryPath: sleeper,
     env: { ...process.env, AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
     readyTimeoutMs: 20_000,
-    verify: { binaryPath: tampered, receiptPath },
+    verify: { mode: 'required', binaryPath: tampered, receiptPath },
   }).catch((e: unknown) => e);
 
   expect(err).toBeInstanceOf(ShaMismatchError);

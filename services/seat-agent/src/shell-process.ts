@@ -47,14 +47,16 @@ export interface ShellProcess {
   kill(): Promise<void>;
 }
 
-export interface SpawnVerifyOptions {
-  /** 要校验的 agy 发布物路径（通常即 env.AGY_BIN 指向的发布物）。 */
-  binaryPath: string;
-  /** 显式期望摘要（十六进制）；与 receiptPath 二选一或同给。 */
-  expectedSha256?: string;
-  /** 安装收据路径（writeReceipt 产物）；缺失/损坏按 receipt-unreadable 拒绝。 */
-  receiptPath?: string;
-}
+/**
+ * spawn 前的发布物摘要校验配置（修复轮 1 Important 1：由可选改必填，防漏接线——
+ * 漏接即类型错误）。required 是生产形态：必须按 verifyAgyBinary 的入参契约提供
+ * binaryPath，并以 expectedSha256 / receiptPath 至少其一钉住摘要，不 ok 不 spawn。
+ * skip 是显式 opt-out，仅限测试中无发布物可校验的场景（如假入口失败路径测试），
+ * 在调用点类型上可见，code review 一眼可查。
+ */
+export type SpawnVerifyOptions =
+  | { mode: 'required'; binaryPath: string; expectedSha256?: string; receiptPath?: string }
+  | { mode: 'skip' };
 
 export interface SpawnShellProcessOptions {
   /** agy-shell 可执行入口（services/agy-shell/dist/main.js 绝对路径）。 */
@@ -74,10 +76,11 @@ export interface SpawnShellProcessOptions {
    */
   killGraceMs?: number;
   /**
-   * spawn 前的发布物摘要校验（tasks.md 3.2）；未提供则跳过。生产接入（Task 9
-   * 实例层）必须提供——版本固定是 spec 硬约束，跳过仅适用于尚无收据来源的测试。
+   * spawn 前的发布物摘要校验（tasks.md 3.2），必填防漏接线（修复轮 1）。
+   * 生产必须传 { mode: 'required', ... }（按 verifyAgyBinary 的入参契约给全摘要来源）；
+   * { mode: 'skip' } 仅限测试中无发布物可校验的显式豁免。
    */
-  verify?: SpawnVerifyOptions;
+  verify: SpawnVerifyOptions;
 }
 
 /** 就绪文件轮询间隔（毫秒）。 */
@@ -165,9 +168,11 @@ export async function spawnShellProcess(opts: SpawnShellProcessOptions): Promise
 
   const log = createLogger();
 
-  // 版本固定（tasks.md 3.2）：spawn 前校验发布物摘要。不 ok 不 spawn——此处尚无
-  // 子进程，直接 throw，无 terminateChild 需求；unhealthy 转换由 Task 9 包装层负责。
-  if (opts.verify !== undefined) {
+  // 版本固定（tasks.md 3.2）：spawn 前校验发布物摘要（verify 必填，skip 仅测试豁免）。
+  // required 模式不 ok 不 spawn——此处尚无子进程，直接 throw，无 terminateChild 需求；
+  // unhealthy 转换由 Task 9 包装层负责。失败日志的 version 经修复轮 1 后只可能来自
+  // 收据自报值（比对未通过不执行被拦产物，见 version-pin.ts verifyAgyBinary 注释）。
+  if (opts.verify.mode === 'required') {
     const verdict = await verifyAgyBinary({
       binaryPath: opts.verify.binaryPath,
       expectedSha256: opts.verify.expectedSha256,
