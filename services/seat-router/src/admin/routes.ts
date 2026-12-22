@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AuditRecord, AuditRepository } from '../audit/audit-repository.js';
 import type { AdminPrincipal } from '../auth/admin-auth.js';
 import { adminAuth } from '../auth/admin-auth.js';
+import { resolveSourceIp } from '../admission/source-ip.js';
 import type { CallerRecord } from '../callers/caller-repository.js';
 import type { ApiKeyRecord } from '../callers/key-repository.js';
 import type { AdminActor, AuditContext, CallerDetail, CallerService } from '../callers/service.js';
@@ -14,6 +15,8 @@ export interface AdminRouteDeps {
   opsTokens: string[];
   callerService: CallerService;
   audit: AuditRepository;
+  /** 可信代理网段（TRUSTED_PROXY_CIDRS）。审计来源 IP 据此解析 X-Forwarded-For，默认无可信代理。 */
+  trustedProxyCidrs: readonly string[];
 }
 
 function isoOrNull(value: Date | null): string | null {
@@ -95,11 +98,15 @@ function adminPrincipal(request: FastifyRequest): AdminActor {
 }
 
 /**
- * 审计维度上下文：correlationId 来自 Task 1 的关联 ID 钩子；sourceIp 一期取直连对端地址
- * （应用未开启 trustProxy），Task 5 的可信代理解析完成后必须替换为解析出的客户端地址。
+ * 审计维度上下文：correlationId 来自 Task 1 的关联 ID 钩子；sourceIp 用 Task 5 的
+ * resolveSourceIp 解析——对端在可信代理网段内才采信 X-Forwarded-For，否则按直连对端地址
+ * （spec「伪造转发头」：直连调用方不能借转发头伪造来源；直连场景行为与一期一致）。
  */
-function auditContext(request: FastifyRequest): AuditContext {
-  return { sourceIp: request.ip || undefined, correlationId: request.correlationId };
+function auditContext(request: FastifyRequest, trustedProxyCidrs: readonly string[]): AuditContext {
+  return {
+    sourceIp: resolveSourceIp(request.ip, request.headers['x-forwarded-for'], trustedProxyCidrs),
+    correlationId: request.correlationId,
+  };
 }
 
 /**
@@ -111,6 +118,7 @@ function auditContext(request: FastifyRequest): AuditContext {
 export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps): void {
   const requireAdmin = adminAuth(deps, 'admin');
   const requireReader = adminAuth(deps, 'ops');
+  const { trustedProxyCidrs } = deps;
 
   app.get('/admin/v1/callers', { preHandler: requireReader }, async () => {
     return { callers: (await deps.callerService.listCallers()).map(callerDto) };
@@ -118,7 +126,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
 
   app.post('/admin/v1/callers', { preHandler: requireAdmin }, async (request, reply) => {
     const body = parseJsonObjectBody(request);
-    const record = await deps.callerService.createCaller(adminPrincipal(request), body, auditContext(request));
+    const record = await deps.callerService.createCaller(adminPrincipal(request), body, auditContext(request, trustedProxyCidrs));
     const detail = await deps.callerService.getCaller(record.callerId);
     if (!detail) {
       throw new AppError(`caller '${record.callerId}' does not exist`, { code: 'caller_not_found', statusCode: 404 });
@@ -137,7 +145,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
   app.patch('/admin/v1/callers/:callerId', { preHandler: requireAdmin }, async (request) => {
     const { callerId } = request.params as { callerId: string };
     const body = parseJsonObjectBody(request);
-    await deps.callerService.updateCaller(adminPrincipal(request), callerId, body, auditContext(request));
+    await deps.callerService.updateCaller(adminPrincipal(request), callerId, body, auditContext(request, trustedProxyCidrs));
     const detail = await deps.callerService.getCaller(callerId);
     if (!detail) throw new AppError(`caller '${callerId}' does not exist`, { code: 'caller_not_found', statusCode: 404 });
     return callerDetailDto(detail);
@@ -166,7 +174,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       adminPrincipal(request),
       callerId,
       parsed.data.expiresAt !== undefined ? new Date(parsed.data.expiresAt) : undefined,
-      auditContext(request)
+      auditContext(request, trustedProxyCidrs)
     );
     void reply.status(201);
     return {
@@ -186,7 +194,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       adminPrincipal(request),
       callerId,
       keyId,
-      auditContext(request)
+      auditContext(request, trustedProxyCidrs)
     );
     return keyDto(revoked);
   });

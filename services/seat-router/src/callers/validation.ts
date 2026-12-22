@@ -173,8 +173,12 @@ function requireCidrList(value: unknown): string[] {
 
 const IPV4_DOTTED_QUAD = /^\d{1,3}(\.\d{1,3}){3}$/;
 
-/** ipaddr.js 的 parse 接受 '127.1'、'0x7f.0.0.1' 等宽松 IPv4 形态；白名单入库前要求严格点分十进制。 */
-function isStrictIp(value: string): boolean {
+/**
+ * ipaddr.js 的 parse 接受 '127.1'、'0x7f.0.0.1' 等宽松 IPv4 形态；平台所有 IP/CIDR 入口
+ * （白名单写入、可信代理配置、X-Forwarded-For 解析）统一用本函数先挡掉宽松形态。
+ * 导出给 admission/source-ip.ts 复用，保证读侧解析与写入侧校验同一口径。
+ */
+export function isStrictIp(value: string): boolean {
   const looksLikeIp = IPV4_DOTTED_QUAD.test(value) || value.includes(':');
   if (!looksLikeIp) return false;
   try {

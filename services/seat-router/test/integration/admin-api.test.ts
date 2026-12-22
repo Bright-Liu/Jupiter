@@ -59,6 +59,9 @@ describe('admin API', () => {
       opsTokens: [OPS_TOKEN],
       callerService: service,
       audit,
+      // 本地 inject 的对端地址是 127.0.0.1，把它列为可信代理以驱动 XFF 解析分支；
+      // 10.0.0.0/8 供多级代理链用例使用。
+      trustedProxyCidrs: ['127.0.0.1/32', '10.0.0.0/8'],
     });
     await app.ready();
   });
@@ -144,6 +147,34 @@ describe('admin API', () => {
       expect(event.actor_role).toBe('admin');
       expect(event.source_ip).toBe('127.0.0.1');
       expect(event.correlation_id).toBe(correlationId);
+    });
+
+    it('审计 source_ip 采信可信代理转发的 XFF 客户端地址（Task 5 可信代理解析交接项）', async () => {
+      const response = await injectJSON(
+        'POST',
+        '/admin/v1/callers',
+        { ...ADMIN_AUTH, 'x-forwarded-for': '203.0.113.9, 10.0.0.2' },
+        CREATE_BASE
+      );
+      expect(response.statusCode).toBe(201);
+
+      const auditResponse = await injectJSON('GET', '/admin/v1/audit?action=caller.create', ADMIN_AUTH);
+      expect(auditResponse.json().events[0].source_ip).toBe('203.0.113.9');
+    });
+
+    it('审计 source_ip 忽略非可信对端的伪造 XFF，按真实对端地址记录', async () => {
+      // inject 的对端地址覆盖为 203.0.113.5（不在可信网段）：XFF 声明的 10.9.9.9 必须被忽略。
+      const response = await app.inject({
+        method: 'POST',
+        url: '/admin/v1/callers',
+        headers: { ...ADMIN_AUTH, 'x-forwarded-for': '10.9.9.9' },
+        remoteAddress: '203.0.113.5',
+        payload: CREATE_BASE,
+      });
+      expect(response.statusCode).toBe(201);
+
+      const auditResponse = await injectJSON('GET', '/admin/v1/audit?action=caller.create', ADMIN_AUTH);
+      expect(auditResponse.json().events[0].source_ip).toBe('203.0.113.5');
     });
 
     it('GET /callers 列表与 GET /callers/:id 详情（详情含模型授权）', async () => {
