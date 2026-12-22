@@ -6,6 +6,7 @@ import type { Pool } from 'pg';
 import { registerAggregateRoutes } from './routes/aggregate.js';
 import { registerAttemptRoutes } from './routes/attempts.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerSnapshotRoutes } from './routes/snapshots.js';
 import type { LedgerConfig } from './config.js';
 import { AppError } from './errors.js';
 import { createLedgerMetrics, type LedgerMetrics } from './metrics.js';
@@ -74,6 +75,7 @@ export function buildApp(deps: BuildAppDeps): FastifyInstance {
   });
   registerAttemptRoutes(app, deps);
   registerAggregateRoutes(app, deps);
+  registerSnapshotRoutes(app, deps);
 
   return app;
 }
