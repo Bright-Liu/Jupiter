@@ -10,7 +10,7 @@
 - [x] 2.3 实现关联 ID 契约类型与常量（`X-Request-Id`、`X-Oneapi-Request-Id`、`attempt_id`、New API 请求标识），预期与 caller-access spec 语义一致并标注 E6 结论引用。
 - [x] 2.4 实现指标命名约定（统一前缀、snake_case、`caller_id` 标签、401/403/429/503 拒绝分类常量），预期按约定构造示例指标通过、未登记指标名校验失败。
 - [x] 2.5 实现会话缓存键编解码（caller_id、会话标识、身份标识编码规则）与七态枚举，预期编解码往返测试通过、非法字段构造失败、未知状态值校验失败。
-- [ ] 2.6 编写管理 API OpenAPI 文档（依赖 add-platform-foundation 管理 API 就绪，未就绪时标 blocked 并记入验证报告），预期 OpenAPI 路径清单与 seat-router 注册的管理路由一致性校验通过。
+- [x] 2.6 编写管理 API OpenAPI 文档（依赖 add-platform-foundation 管理 API 就绪，未就绪时标 blocked 并记入验证报告），预期 OpenAPI 路径清单与 seat-router 注册的管理路由一致性校验通过。
 
 ## 3. 验证与交接
 
