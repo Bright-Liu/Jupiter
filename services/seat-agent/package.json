@@ -1,0 +1,24 @@
+{
+  "name": "seat-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jupiter agy-runtime seat-agent 服务：身份目录分配与每身份独立 agy-shell 进程拉起",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:process": "vitest run --config vitest.process.config.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "fastify": "^5.12.10"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
