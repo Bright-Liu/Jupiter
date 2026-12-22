@@ -1,0 +1,34 @@
+{
+  "name": "@jupiter/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jupiter 跨服务共享契约单一来源：错误码目录、台账事件、关联 ID、指标命名、会话缓存键与坐席身份状态。条目全部可追溯到已定稿设计或已实现代码。",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
