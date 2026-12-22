@@ -18,6 +18,11 @@ import { validateCallerInput } from './validation.js';
  * - 只做领域编排。HTTP 路由、admin/ops 角色强制与来源 IP 匹配属于后续任务；actor 与角色由调用方传入并如实落审计。
  * - 不提供任何物理删除。停用走 updateCaller 的 status 字段，key 只有 active → revoked 的单向吊销。
  * - 密钥明文只在 createKey 的返回值中出现一次；数据库与审计永远只保存哈希与展示前缀。
+ *
+ * 交接约束（platform-operations spec「管理操作审计」MUST，Task 4 验收点）：
+ * 每条审计行必须含来源 IP 与关联 ID。四个变更方法的 AuditContext 由调用方透传给 audit.append，
+ * Task 4 的管理路由必须从请求上下文解析并带入 sourceIp（可信代理解析后的真实来源）与 correlationId；
+ * 不传时这两列落 NULL，直通映射会造成端到端违反该 MUST。
  */
 
 /** 管理操作者身份。role 取值 admin/ops 由调用方声明，本服务不强制（角色强制是管理 API 层的职责）。 */
@@ -26,6 +31,12 @@ export type AdminRole = 'admin' | 'ops';
 export interface AdminActor {
   actor: string;
   actorRole: AdminRole;
+}
+
+/** 变更方法的审计维度上下文：来源 IP 与关联 ID，由管理 API 从请求上下文带入。 */
+export interface AuditContext {
+  sourceIp?: string;
+  correlationId?: string;
 }
 
 /** createKey 的一次性响应：secret 在此之后再也无法获取。 */
@@ -178,7 +189,7 @@ export class CallerService {
   }
 
   /** 创建接入方（含初始模型授权）。重复 caller_id → 409 caller_conflict。 */
-  async createCaller(actor: AdminActor, input: unknown): Promise<CallerRecord> {
+  async createCaller(actor: AdminActor, input: unknown, context: AuditContext = {}): Promise<CallerRecord> {
     assertActor(actor);
     const validated = validateCallerInput(input);
     return this.inTransaction(async (tx) => {
@@ -203,6 +214,8 @@ export class CallerService {
         actorRole: actor.actorRole,
         action: 'caller.create',
         callerId: validated.callerId,
+        correlationId: context.correlationId,
+        sourceIp: context.sourceIp,
         afterData: callerAuditData(created, patterns.map((row) => row.pattern)),
       });
       return created;
@@ -213,7 +226,7 @@ export class CallerService {
    * 部分更新接入方（含停用/启用与模型授权替换）。
    * 限额与授权变化的审计 before/after 同时包含旧值与新值。
    */
-  async updateCaller(actor: AdminActor, callerId: string, patch: unknown): Promise<CallerRecord> {
+  async updateCaller(actor: AdminActor, callerId: string, patch: unknown, context: AuditContext = {}): Promise<CallerRecord> {
     assertActor(actor);
     const validated = validateCallerInput(patch, 'update');
     return this.inTransaction(async (tx) => {
@@ -250,6 +263,8 @@ export class CallerService {
         actorRole: actor.actorRole,
         action: 'caller.update',
         callerId,
+        correlationId: context.correlationId,
+        sourceIp: context.sourceIp,
         beforeData: callerAuditData(before, patternsChanged ? beforePatterns : undefined),
         afterData: callerAuditData(after, patternsChanged ? afterPatterns : undefined),
       });
@@ -261,7 +276,7 @@ export class CallerService {
    * 为接入方创建一把新 key：生成明文材料后只把 hash/prefix 写库，
    * 一次性明文随本次返回值交付，之后不可再取。
    */
-  async createKey(actor: AdminActor, callerId: string, expiresAt?: Date): Promise<CreatedApiKey> {
+  async createKey(actor: AdminActor, callerId: string, expiresAt?: Date, context: AuditContext = {}): Promise<CreatedApiKey> {
     assertActor(actor);
     const expiry = validateExpiry(expiresAt);
     return this.inTransaction(async (tx) => {
@@ -281,6 +296,8 @@ export class CallerService {
         action: 'key.create',
         callerId,
         keyId: record.keyId,
+        correlationId: context.correlationId,
+        sourceIp: context.sourceIp,
         afterData: apiKeyAuditData(record),
       });
       return {
@@ -299,7 +316,7 @@ export class CallerService {
    * 吊销 key。仓库层同时匹配 keyId 与 callerId 且只迁移 active → revoked，
    * 因此跨接入方、重复吊销与未知 key 都走同一个 404 key_not_found。
    */
-  async revokeKey(actor: AdminActor, callerId: string, keyId: string): Promise<ApiKeyRecord> {
+  async revokeKey(actor: AdminActor, callerId: string, keyId: string, context: AuditContext = {}): Promise<ApiKeyRecord> {
     assertActor(actor);
     return this.inTransaction(async (tx) => {
       const revoked = await tx.keys.revoke(keyId, callerId);
@@ -310,6 +327,8 @@ export class CallerService {
         action: 'key.revoke',
         callerId,
         keyId: revoked.keyId,
+        correlationId: context.correlationId,
+        sourceIp: context.sourceIp,
         beforeData: apiKeyAuditData({ ...revoked, status: 'active', revokedAt: null }),
         afterData: apiKeyAuditData(revoked),
       });
@@ -320,6 +339,7 @@ export class CallerService {
   /**
    * key 元数据直通列表：包含已吊销与已过期的行（行不删除），
    * expiresAt 由鉴权层（Task 5）在请求期判断，列表消费方也能据此过滤展示。
+   * 返回记录含 keyHash，管理 API DTO 不得透出（Task 4）。
    */
   async listKeys(callerId: string): Promise<ApiKeyRecord[]> {
     return this.keys.listByCaller(callerId);

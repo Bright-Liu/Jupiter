@@ -36,6 +36,8 @@ interface AuditRowView {
   action: string;
   callerId: string | null;
   keyId: string | null;
+  sourceIp: string | null;
+  correlationId: string | null;
   beforeData: Record<string, unknown> | null;
   afterData: Record<string, unknown> | null;
 }
@@ -102,10 +104,12 @@ describe('CallerService', () => {
       action: string;
       caller_id: string | null;
       key_id: string | null;
+      source_ip: string | null;
+      correlation_id: string | null;
       before_data: Record<string, unknown> | null;
       after_data: Record<string, unknown> | null;
     }>(
-      `SELECT actor, actor_role, action, caller_id, key_id, before_data, after_data
+      `SELECT actor, actor_role, action, caller_id, key_id, source_ip, correlation_id, before_data, after_data
        FROM seat_control.admin_audit ORDER BY audit_id`
     );
     return result.rows.map((row) => ({
@@ -114,6 +118,8 @@ describe('CallerService', () => {
       action: row.action,
       callerId: row.caller_id,
       keyId: row.key_id,
+      sourceIp: row.source_ip,
+      correlationId: row.correlation_id,
       beforeData: row.before_data,
       afterData: row.after_data,
     }));
@@ -443,6 +449,28 @@ describe('CallerService', () => {
       expect((await service.listKeys('list-b')).length).toBe(1);
       expect(await service.listKeys('missing-caller')).toEqual([]);
     });
+  });
+
+  it('carries source_ip and correlation_id into audit rows when provided and leaves them NULL otherwise', async () => {
+    // 四个变更方法都透传 AuditContext：platform-operations spec 要求每条审计行含来源 IP 与关联 ID。
+    await service.createCaller(ADMIN, { ...CREATE_BASE, callerId: 'ctx-caller' }, {
+      sourceIp: '10.1.2.3',
+      correlationId: 'req_ctx-create',
+    });
+    const key = await service.createKey(ADMIN, 'ctx-caller', undefined, {
+      sourceIp: '10.1.2.4',
+      correlationId: 'req_ctx-key',
+    });
+    await service.updateCaller(ADMIN, 'ctx-caller', { status: 'disabled' });
+    await service.revokeKey(ADMIN, 'ctx-caller', key.keyId, { correlationId: 'req_ctx-revoke' });
+
+    const rows = await auditRows();
+    expect(rows.map((row) => row.action)).toEqual(['caller.create', 'key.create', 'caller.update', 'key.revoke']);
+    expect(rows[0]).toMatchObject({ sourceIp: '10.1.2.3', correlationId: 'req_ctx-create' });
+    expect(rows[1]).toMatchObject({ sourceIp: '10.1.2.4', correlationId: 'req_ctx-key' });
+    // 不传 context 时两列保持 NULL，现有调用不受影响。
+    expect(rows[2]).toMatchObject({ sourceIp: null, correlationId: null });
+    expect(rows[3]).toMatchObject({ sourceIp: null, correlationId: 'req_ctx-revoke' });
   });
 
   it('keeps every audit payload free of key material across all mutations', async () => {
