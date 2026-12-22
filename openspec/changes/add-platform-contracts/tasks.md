@@ -5,7 +5,7 @@
 
 ## 2. 契约条目
 
-- [ ] 2.1 实现错误码目录 schema（错误码、HTTP 状态、重试语义、通道归属、draft 标记），预期与 seat-router 已实现错误类型的一致性校验测试通过，draft 码不在可用集合内。
+- [x] 2.1 实现错误码目录 schema（错误码、HTTP 状态、重试语义、通道归属、draft 标记），预期与 seat-router 已实现错误类型的一致性校验测试通过，draft 码不在可用集合内。
 - [ ] 2.2 实现台账事件 schema（五字段组、六个 token 字段与 quotatype），预期禁存字段（员工邮箱、New API 令牌、提示词正文、员工金额）拒绝测试通过，通道一事件形态（无 token 数值、按次计数）可构造。
 - [ ] 2.3 实现关联 ID 契约类型与常量（`X-Request-Id`、`X-Oneapi-Request-Id`、`attempt_id`、New API 请求标识），预期与 caller-access spec 语义一致并标注 E6 结论引用。
 - [ ] 2.4 实现指标命名约定（统一前缀、snake_case、`caller_id` 标签、401/403/429/503 拒绝分类常量），预期按约定构造示例指标通过、未登记指标名校验失败。
