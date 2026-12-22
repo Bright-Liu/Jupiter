@@ -14,11 +14,32 @@ export function errorHandler(error: unknown, request: FastifyRequest, reply: Fas
   const requestId = request.correlationId ?? generateCorrelationId();
   const appError = error instanceof AppError ? error : undefined;
 
+  // 非 AppError：Fastify 自身错误（未知路由 404、非法 JSON 400、媒体类型 415）自带 statusCode，
+  // 沿用该状态并给稳定码；消息保持通用，绝不透出内部细节。其余仍按 500 internal_error。
+  let statusCode = 500;
+  let code = 'internal_error';
+  let message = 'internal server error';
+  let type = 'service_error';
+  if (appError) {
+    statusCode = appError.statusCode;
+    code = appError.code;
+    message = appError.message;
+    type = appError.type;
+  } else {
+    const frameworkStatus = (error as { statusCode?: unknown } | null)?.statusCode;
+    if (typeof frameworkStatus === 'number' && frameworkStatus >= 400 && frameworkStatus < 500) {
+      statusCode = frameworkStatus;
+      code = 'invalid_request';
+      type = 'invalid_request_error';
+      message = frameworkStatus === 404 ? 'route not found' : 'invalid request';
+    }
+  }
+
   const body = {
     error: {
-      message: appError ? appError.message : 'internal server error',
-      type: appError ? appError.type : 'service_error',
-      code: appError ? appError.code : 'internal_error',
+      message,
+      type,
+      code,
       request_id: requestId,
     },
   };
@@ -30,7 +51,7 @@ export function errorHandler(error: unknown, request: FastifyRequest, reply: Fas
   reply.header('x-request-id', requestId);
   reply.header('x-oneapi-request-id', requestId);
 
-  void reply.status(appError ? appError.statusCode : 500).send(body);
+  void reply.status(statusCode).send(body);
 }
 
 /** 组装 Fastify 应用：先挂关联 ID 钩子，再挂错误处理器与路由。 */

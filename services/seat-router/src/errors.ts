@@ -65,10 +65,17 @@ export class AppError extends Error {
     super(message, init.cause !== undefined ? { cause: init.cause } : undefined);
     this.name = 'AppError';
     this.code = init.code;
-    const knownStatus = init.code in STATUS_BY_CODE ? STATUS_BY_CODE[init.code as AppErrorCode] : undefined;
+    // 只认自有属性：原型链上的 toString/constructor 不是错误码，不能被 `in` 误判命中。
+    const knownStatus = Object.hasOwn(STATUS_BY_CODE, init.code)
+      ? STATUS_BY_CODE[init.code as AppErrorCode]
+      : undefined;
     this.statusCode = init.statusCode ?? knownStatus ?? 500;
     this.type = init.type ?? (this.statusCode < 500 ? 'invalid_request_error' : 'service_error');
+    // 注册表外的带外码拿不到 RETRYABLE_CODES 的默认值：按生效状态补同样的保守兜底（429/503）。
+    const statusDefaultRetryAfter =
+      this.statusCode === 429 || this.statusCode === 503 ? DEFAULT_RETRY_AFTER_SECONDS : undefined;
     this.retryAfter =
-      init.retryAfter ?? (RETRYABLE_CODES.has(init.code as AppErrorCode) ? DEFAULT_RETRY_AFTER_SECONDS : undefined);
+      init.retryAfter ??
+      (RETRYABLE_CODES.has(init.code as AppErrorCode) ? DEFAULT_RETRY_AFTER_SECONDS : statusDefaultRetryAfter);
   }
 }

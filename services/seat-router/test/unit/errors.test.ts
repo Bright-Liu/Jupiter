@@ -141,3 +141,24 @@ describe('Fastify error handler', () => {
     expect(response.headers['x-oneapi-request-id']).toBe(LEGAL_REQUEST_ID);
   });
 });
+
+describe('AppError 错误码注册表', () => {
+  it('注册表查找只认自有属性：原型链上的 toString/constructor 不被误当错误码', () => {
+    for (const poisoned of ['toString', 'constructor']) {
+      const error = new AppError('poisoned', { code: poisoned });
+      expect(error.statusCode, poisoned).toBe(500);
+      expect(error.type, poisoned).toBe('service_error');
+    }
+  });
+
+  it('带外错误码按生效状态码补 Retry-After 默认值：429 与 503 有兜底，其他状态没有', () => {
+    const throttled = new AppError('throttled', { code: 'custom_throttle', statusCode: 429 });
+    expect(throttled.retryAfter).toBeGreaterThan(0);
+
+    const unavailable = new AppError('unavailable', { code: 'custom_unavailable', statusCode: 503 });
+    expect(unavailable.retryAfter).toBeGreaterThan(0);
+
+    const plain = new AppError('plain', { code: 'custom_bad_request', statusCode: 400 });
+    expect(plain.retryAfter).toBeUndefined();
+  });
+});

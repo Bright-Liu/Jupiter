@@ -150,6 +150,11 @@ function validateExpiry(expiresAt?: Date): Date | null {
   return expiresAt;
 }
 
+/** 管理详情视图：接入方记录 + 模型授权列表。 */
+export interface CallerDetail extends CallerRecord {
+  modelPatterns: string[];
+}
+
 export class CallerService {
   private readonly pool: Pool;
   private readonly callers: CallerRepository;
@@ -161,6 +166,19 @@ export class CallerService {
     this.callers = deps.callers;
     this.keys = deps.keys;
     this.audit = deps.audit;
+  }
+
+  /** 管理查询：接入方详情，含模型授权列表。读操作不入审计。 */
+  async getCaller(callerId: string): Promise<CallerDetail | null> {
+    const record = await this.callers.findById(callerId);
+    if (!record) return null;
+    const patterns = await this.callers.listModelPatterns(callerId);
+    return { ...record, modelPatterns: patterns.map((pattern) => pattern.pattern) };
+  }
+
+  /** 管理查询：接入方列表（不含模型授权，详情接口才携带）。 */
+  async listCallers(): Promise<CallerRecord[]> {
+    return this.callers.list();
   }
 
   /**
