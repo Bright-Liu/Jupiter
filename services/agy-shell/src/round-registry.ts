@@ -5,6 +5,7 @@
  * 统一走 finish；`POST /internal/rounds/:roundId/cancel` 经 get 取回在途回合并触发 abort。
  * roundId 取 attempt-id 请求头（`att_<uuid>`），未携带时服务端生成同形态值。
  */
+import type { NormalizedUsage } from './usage.js';
 
 /** 回合终止原因。completed 之外的取值对应 Task 3 简报 b–e 四个场景。 */
 export type RoundEndReason =
@@ -17,6 +18,7 @@ export type RoundEndReason =
 /**
  * 回合结束事件。字段清单按 Task 3 简报 a) 钉死（kind/correlationId/attemptId/reason/totalMs）；
  * Task 6 台账 sink 扩展 usage 字段时不改这五个核心字段。
+ * Task 5：usage 为台账归一口径（成功回合才有；缺用量时带 status:'missing' 与原因）。
  */
 export interface RoundEndEvent {
   kind: 'end';
@@ -24,6 +26,8 @@ export interface RoundEndEvent {
   attemptId: string;
   reason: RoundEndReason;
   totalMs: number;
+  /** 台账归一用量（Task 5）：回合成功路径填充；错误/取消/超时路径无用量，字段缺席。 */
+  usage?: NormalizedUsage;
 }
 
 /** 回合事件监听器：server.roundEvents 数组的元素形态（Task 6 接 LedgerSink）。 */

@@ -22,6 +22,8 @@ export interface ShellConfig {
   identityRoot?: string;
   /** 单回合超时（毫秒）；>0 时回合超时 abort 并以 504 终止（Task 3）。 */
   roundTimeoutMs: number;
+  /** 用量归一口径标识（Task 5）：normalizeUsage 消费，取 ProductionConfig.quotatype。 */
+  quotatype: string;
   breaker: {
     /** Rolling window (ms) for counting upstream 429s. Default 10 min per production design 6.2. */
     windowMs: number;
@@ -57,6 +59,7 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     ...(cfg.identityId !== undefined ? { identityId: cfg.identityId } : {}),
     ...(cfg.identityRoot !== undefined ? { identityRoot: cfg.identityRoot } : {}),
     roundTimeoutMs: cfg.roundTimeoutMs,
+    quotatype: cfg.quotatype,
     breaker: {
       windowMs: cfg.breaker.windowMs,
       rateLimitThreshold: cfg.breaker.rateLimitThreshold,

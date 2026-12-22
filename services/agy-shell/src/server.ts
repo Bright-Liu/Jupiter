@@ -25,6 +25,7 @@ import {
   type RoundEventListener,
   type RegisteredRound,
 } from './round-registry.js';
+import { normalizeUsage, type NormalizedUsage } from './usage.js';
 import type { ShellConfig } from './shell-config.js';
 import {
   buildGenerateOptions,
@@ -151,6 +152,9 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     // 回合登记：abort 控制器 + 超时定时器 + 断开挂钩。此后的所有终止路径统一 finishRound。
     const abort = new AbortController();
     const round: RegisteredRound = registry.register({ roundId, correlationId, attemptId, abort });
+    // 台账归一用量（Task 5）：成功路径在 finishRound 前填充；声明在 close 挂钩之前，
+    // 防止请求体读取阶段断开触发 finishRound 时撞暂态死区。
+    let turnUsage: NormalizedUsage | undefined;
     res.on('error', () => {
       // 客户端断开后的底层 socket 错误：回合终止路径已覆盖，无需上抛。
     });
@@ -186,6 +190,7 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
         attemptId: round.attemptId,
         reason: round.reason ?? 'completed',
         totalMs: Date.now() - round.startedAt,
+        ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
       };
       for (const listener of roundEvents) {
         try {
@@ -194,7 +199,18 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
           // 监听器异常不拖垮回合收尾。
         }
       }
-      log.info('round_end', { round_id: roundId, reason: event.reason, total_ms: event.totalMs });
+      // 用量摘要进日志：成功带台账六字段，成功但缺用量带原因；键均为用量计数约定，
+      // 不属脱敏范围，也不含 usage_update 水位字段（used/size）。
+      log.info('round_end', {
+        round_id: roundId,
+        reason: event.reason,
+        total_ms: event.totalMs,
+        ...(turnUsage?.normalized !== undefined
+          ? { usage: turnUsage.normalized }
+          : turnUsage !== undefined
+            ? { usage_missing: turnUsage.reason ?? 'unknown' }
+            : {}),
+      });
     };
 
     const sessionKey = deriveSessionKey(parsed, req.headers['x-agy-session'] as string | undefined);
@@ -282,6 +298,10 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
           // 无任何内容帧即正常结束（理论分支）：按流式空回复提交 200。
           openStreamHead();
         }
+        // 成功回合入账（Task 5）：按回合原始用量归一台账口径；上游缺 usage 时得到
+        // status:'missing' 标记与原因，不填零冒充计量。
+        turnUsage = normalizeUsage(result.rawUsage, { quotatype: cfg.quotatype });
+        result.normalizedUsage = turnUsage;
         res.end();
         finishRound();
       } else {
@@ -292,6 +312,10 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
           respondTurnError(new Error(result.errorMessage ?? result.errorCode));
           return;
         }
+        // 成功回合入账（Task 5）：与流式路径同口径，归一结果进 end 事件与日志；
+        // 对外 completion 的 usage 保持 OpenAI 展示口径不变。
+        turnUsage = normalizeUsage(result.rawUsage, { quotatype: cfg.quotatype });
+        result.normalizedUsage = turnUsage;
         const completion = {
           id: `chatcmpl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           object: 'chat.completion',

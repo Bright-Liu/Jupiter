@@ -17,6 +17,9 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import type { AgyWorkerPool } from './vendor/worker-pool.js';
+import type { AcpPromptUsage } from './vendor/types.js';
+import type { NormalizedUsage } from './usage.js';
+import { tokenUsageToAcpPromptUsage } from './usage.js';
 
 export interface OpenAiMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -55,6 +58,10 @@ export interface TurnResult {
   errorMessage?: string;
   aborted?: boolean;
   usage?: OpenAiUsage;
+  /** 回合原始用量（Task 5）：vendor usage 事件经 tokenUsageToAcpPromptUsage 转写回 ACP 线格式，仅内部流转。 */
+  rawUsage?: AcpPromptUsage;
+  /** 台账归一用量（Task 5）：server 结束成功回合时按 rawUsage + cfg.quotatype 归一填充，进 end 事件与日志。 */
+  normalizedUsage?: NormalizedUsage;
   replayState?: unknown;
 }
 
@@ -295,6 +302,7 @@ export async function* streamTurnAsSse(
     }
     if (c.type === 'usage') {
       result.usage = toOpenAiUsage(c.usage);
+      result.rawUsage = tokenUsageToAcpPromptUsage(c.usage);
       if (includeUsage) {
         yield frame({}, null, { usage: result.usage });
         includeUsage = false;
@@ -343,6 +351,7 @@ export async function collectTurn(
     }
     if (c.type === 'usage') {
       result.usage = toOpenAiUsage(c.usage);
+      result.rawUsage = tokenUsageToAcpPromptUsage(c.usage);
       continue;
     }
     if (c.type === 'finish') {
