@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import type { AdmissionHook } from './admission/pipeline.js';
 import { correlationHook, generateCorrelationId } from './correlation.js';
 import { AppError } from './errors.js';
 
@@ -61,4 +62,33 @@ export function buildApp(): FastifyInstance {
   app.setErrorHandler(errorHandler);
   app.get('/health/live', async () => ({ status: 'ok' }));
   return app;
+}
+
+/** 一期承接的推理路由（design §4：生产 handler 由后续 change 提供）。 */
+export const INFERENCE_ROUTE_PATHS: readonly string[] = [
+  '/v1/chat/completions',
+  '/v1/responses',
+  '/v1/messages',
+];
+
+export interface InferenceRouteDeps {
+  /** 完整准入 preHandler（pipeline.ts：caller auth → model auth → RPM → 并发租约）。 */
+  admission: AdmissionHook;
+}
+
+/**
+ * 注册推理路由的 501 占位 handler（brief Task 7 Step 4）。
+ *
+ * 通过完整准入链（含并发租约建立）后，明确返回 501 `model_dispatch_not_implemented`，
+ * 绝不伪造模型成功响应；租约由生命周期钩子在响应结束时释放（onResponse/onError）。
+ * 501 错误码已在 errors.ts 注册表（Task 1），非 429/503 故不携带 Retry-After。
+ */
+export function registerInferenceRoutes(app: FastifyInstance, deps: InferenceRouteDeps): void {
+  for (const path of INFERENCE_ROUTE_PATHS) {
+    app.post(path, { preHandler: deps.admission }, async () => {
+      throw new AppError('model dispatch is not implemented yet', {
+        code: 'model_dispatch_not_implemented',
+      });
+    });
+  }
 }

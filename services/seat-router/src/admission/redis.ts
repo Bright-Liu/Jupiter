@@ -18,6 +18,12 @@ import { Redis } from 'ioredis';
  *  src/admission/scripts → dist/admission/scripts（Dockerfile 任务接管，漏拷会导致运行时 readFileSync 抛错）。 */
 const RPM_LUA = readFileSync(new URL('./scripts/rpm.lua', import.meta.url), 'utf8');
 
+/** 并发租约准入脚本内容；脚本本体是 src/admission/scripts/concurrency.lua（同上：dist 需构建时拷贝整个 scripts 目录）。 */
+const CONCURRENCY_LUA = readFileSync(new URL('./scripts/concurrency.lua', import.meta.url), 'utf8');
+
+/** 并发租约续期脚本内容；脚本本体是 src/admission/scripts/concurrency-renew.lua（同上）。 */
+const CONCURRENCY_RENEW_LUA = readFileSync(new URL('./scripts/concurrency-renew.lua', import.meta.url), 'utf8');
+
 /** 注册了准入 Lua 脚本命令的 Redis 客户端形态。 */
 export interface AdmissionRedis extends Redis {
   /**
@@ -25,6 +31,16 @@ export interface AdmissionRedis extends Redis {
    * 返回 [allowed(1/0), retry_after_seconds]；Redis 端把 Lua 数字按整数返回。
    */
   rpmConsume(key: string, ...args: (string | number)[]): Promise<[number, number]>;
+  /**
+   * 并发租约准入（scripts/concurrency.lua）。
+   * 返回 [allowed(1/0), retry_after_seconds]。
+   */
+  concurrencyAcquire(key: string, ...args: (string | number)[]): Promise<[number, number]>;
+  /**
+   * 并发租约续期（scripts/concurrency-renew.lua）。
+   * 返回 1 = 续期成功；0 = 租约已不存在（不得复活）。
+   */
+  concurrencyRenew(key: string, ...args: (string | number)[]): Promise<number>;
 }
 
 /** 创建准入 Redis 客户端并注册 Lua 脚本命令。 */
@@ -36,6 +52,8 @@ export function createAdmissionRedis(url: string): AdmissionRedis {
     retryStrategy: (times: number) => Math.min(times * 100, 2_000),
   });
   redis.defineCommand('rpmConsume', { numberOfKeys: 1, lua: RPM_LUA });
+  redis.defineCommand('concurrencyAcquire', { numberOfKeys: 1, lua: CONCURRENCY_LUA });
+  redis.defineCommand('concurrencyRenew', { numberOfKeys: 1, lua: CONCURRENCY_RENEW_LUA });
   redis.on('error', () => undefined);
   return redis as AdmissionRedis;
 }

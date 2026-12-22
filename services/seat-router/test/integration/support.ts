@@ -74,3 +74,16 @@ export async function deleteRpmKeys(redis: Pick<Redis, 'scan' | 'del'>): Promise
     if (keys.length > 0) await redis.del(...keys);
   } while (cursor !== '0');
 }
+
+/** 并发租约测试共用的键前缀（src/admission/concurrency-limiter.ts 的键约定：seat:conc:{callerId}）。 */
+const CONCURRENCY_KEY_PATTERN = 'seat:conc:*';
+
+/** 删除全部并发租约键，让并发用例从零租约开始，不受上一轮测试影响。 */
+export async function deleteConcurrencyKeys(redis: Pick<Redis, 'scan' | 'del'>): Promise<void> {
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', CONCURRENCY_KEY_PATTERN, 'COUNT', 100);
+    cursor = next;
+    if (keys.length > 0) await redis.del(...keys);
+  } while (cursor !== '0');
+}
