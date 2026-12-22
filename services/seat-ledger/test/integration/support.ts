@@ -41,3 +41,60 @@ export async function truncateLedgerTables(client: Client): Promise<void> {
     'TRUNCATE seat_ledger.attempts, seat_ledger.identity_usage_daily, seat_ledger.identity_usage_weekly, seat_ledger.usage_snapshots, seat_ledger.reconciliation_reports'
   );
 }
+
+/** 台账 attempts 表的全部可写列（种子行允许覆盖的键，多余键直接报错防测试笔误）。 */
+const ATTEMPT_COLUMNS = [
+  'attempt_id',
+  'correlation_id',
+  'new_api_request_id',
+  'caller_id',
+  'model',
+  'channel',
+  'identity_id',
+  'scope',
+  'pod',
+  'slot',
+  'internal_session_id',
+  'status',
+  'error_class',
+  'switched_identity',
+  'attempt_no',
+  'first_chunk_ms',
+  'total_ms',
+  'query_count',
+  'prompt_tokens',
+  'candidates_tokens',
+  'thoughts_tokens',
+  'cached_tokens',
+  'total_tokens',
+  'quotatype',
+  'received_at',
+  'started_at',
+  'finished_at',
+  'window_reset_at',
+] as const;
+
+export type AttemptSeedRow = Partial<Record<(typeof ATTEMPT_COLUMNS)[number], unknown>> & {
+  attempt_id: string;
+  correlation_id: string;
+  caller_id: string;
+  model: string;
+  channel: 'channel1' | 'channel2';
+  identity_id: string;
+};
+
+/**
+ * 直插 seat_ledger.attempts 种子行（绕过 LedgerClient 写入路径），供查询 API 测试使用。
+ * 未提供的列交由表默认值/NULL 处理；每行一条 INSERT，测试数据量小，不做批量优化。
+ */
+export async function seedAttempts(adminClient: Client, rows: AttemptSeedRow[]): Promise<void> {
+  for (const row of rows) {
+    const columns = ATTEMPT_COLUMNS.filter((column) => row[column] !== undefined);
+    const placeholders = columns.map((_, index) => `$${index + 1}`);
+    const values = columns.map((column) => row[column]);
+    await adminClient.query(
+      `INSERT INTO seat_ledger.attempts (${columns.join(', ')}) VALUES (${placeholders.join(', ')})`,
+      values
+    );
+  }
+}
