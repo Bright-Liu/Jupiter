@@ -1,0 +1,227 @@
+// Task 9 Step 3（tasks.md 3.3）：实例包装层单测（不 spawn 真实进程的面）。
+//
+// - start() 守卫：AGY_AGENT_RECEIPT_PATH 与 AGY_AGENT_EXPECTED_SHA256 两者都没配 →
+//   启动失败（ledger 绑定事项 1）：抛 StartConfigError、状态 starting→unhealthy、
+//   jupiter_agy_process_start_failures_total{reason=config_missing} +1、无子进程。
+// - markBusy/markIdle 计数接口（澄清 2）：activeRounds 驱动 ready↔busy，接口留给
+//   Task 10 的回合转发接线。
+// - health() 形态：{ identityId, state, activeRounds, lastActivityAt, pid? }（简报逐字）。
+// - stop()：starting/ready/idle/unhealthy/draining 直停合法、幂等；busy 下调用被拒
+//   （必须先 draining，spec 优雅排空）。
+// - 重启判定开启路径（澄清 1）：unhealthy→starting 重新拉起，注入 fake spawn 验证
+//   start() 被再次调用并回到 ready（进程级只覆盖关闭时不重启，见 lifecycle.test.ts）。
+// - InstanceRegistry：get/list/podHealth（healthy=ready|busy|idle 计数、unhealthy id 列表、
+//   七态零填充计数）。
+// - loadConfig 缺省值（ledger 绑定事项 1 的配置面）。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { metrics } from '../../src/metrics.ts';
+import { IllegalTransitionError, type InstanceState } from '../../src/instance-state.ts';
+import { IdentityInstance, InstanceRegistry, StartConfigError, type InstanceLike, type ShellHealth } from '../../src/instance.ts';
+import { loadConfig, type SeatAgentConfig } from '../../src/config.ts';
+import type { ShellProcess } from '../../src/shell-process.ts';
+
+function makeTempRoot(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'seat-agent-instance-unit-'));
+}
+
+/** 无收据/无期望摘要的 config（触发启动守卫）。 */
+function configWithoutVerifySource(root: string): SeatAgentConfig {
+  return loadConfig({ AGENT_IDENTITY_ROOT: root, AGY_AGENT_AGY_BIN: '/bin/agy' });
+}
+
+/** 带 verify 来源（期望摘要）的 config：fake spawn 不做真校验，值合法即可。 */
+function configForFakeSpawn(root: string, overrides: Partial<SeatAgentConfig> = {}): SeatAgentConfig {
+  return {
+    ...loadConfig({ AGENT_IDENTITY_ROOT: root, AGY_AGENT_AGY_BIN: '/bin/agy' }),
+    expectedSha256: 'a'.repeat(64),
+    ...overrides,
+  };
+}
+
+/** fake spawn：不做任何真实动作，返回可控 ShellProcess 桩。 */
+interface FakeShell extends ShellProcess {
+  emitExit(info: { code: number | null; signal: string | null }): void;
+}
+
+function makeFakeShell(pid: number): FakeShell {
+  let settle!: (info: { code: number | null; signal: string | null }) => void;
+  const exitPromise = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+    settle = resolve;
+  });
+  return {
+    pid,
+    port: 40000 + pid,
+    child: { killed: false, exitCode: null, signalCode: null } as ShellProcess['child'],
+    waitExit: () => exitPromise,
+    kill: async () => {
+      settle({ code: 0, signal: null });
+    },
+    emitExit: settle,
+  };
+}
+
+/** 带注入依赖的实例：spawn 走 fake，健康轮询走 canned 数据。 */
+function makeInstanceWithFakeSpawn(
+  identityId: string,
+  root: string,
+  overrides: Partial<SeatAgentConfig> = {},
+): { inst: IdentityInstance; spawned: FakeShell[] } {
+  const spawned: FakeShell[] = [];
+  const inst = new IdentityInstance({
+    identityId,
+    config: configForFakeSpawn(root, overrides),
+    deps: {
+      spawnShell: async () => {
+        const shell = makeFakeShell(100 + spawned.length);
+        spawned.push(shell);
+        return shell;
+      },
+      fetchHealth: async (): Promise<ShellHealth> => ({ identity_id: identityId, active_rounds: 0, last_activity_at: null }),
+    },
+  });
+  return { inst, spawned };
+}
+
+describe('IdentityInstance.start() 的 verify 来源守卫（两者都没配 → 启动失败）', () => {
+  test('收据与期望摘要都没配：抛 StartConfigError、转 unhealthy、计数 +1、无子进程', async () => {
+    const root = makeTempRoot();
+    const config = configWithoutVerifySource(root);
+    expect(config.receiptPath).toBeUndefined();
+    expect(config.expectedSha256).toBeUndefined();
+
+    const inst = new IdentityInstance({ identityId: 'agy-noverify', config });
+    const before =
+      metrics.snapshot().find((m) => m.name === 'jupiter_agy_process_start_failures_total' && m.labels['reason'] === 'config_missing')?.value ?? 0;
+
+    await expect(inst.start()).rejects.toBeInstanceOf(StartConfigError);
+    expect(inst.state).toBe('unhealthy');
+    expect(inst.shell).toBeUndefined();
+    expect(inst.health().pid).toBeUndefined();
+    const after =
+      metrics.snapshot().find((m) => m.name === 'jupiter_agy_process_start_failures_total' && m.labels['reason'] === 'config_missing')?.value ?? 0;
+    expect(after).toBe(before + 1);
+  });
+});
+
+describe('markBusy/markIdle 计数接口（busy 判定，Task 10 接线）', () => {
+  test('markBusy 递增并在 ready 时转 busy；归零后回 ready', async () => {
+    const { inst } = makeInstanceWithFakeSpawn('agy-counts', makeTempRoot());
+    await inst.start();
+    expect(inst.health().activeRounds).toBe(0);
+    expect(inst.state).toBe('ready');
+
+    inst.markBusy();
+    expect(inst.state).toBe('busy');
+    expect(inst.health().activeRounds).toBe(1);
+    inst.markBusy();
+    expect(inst.health().activeRounds).toBe(2);
+    expect(inst.state).toBe('busy');
+    inst.markIdle();
+    expect(inst.health().activeRounds).toBe(1);
+    expect(inst.state).toBe('busy');
+    inst.markIdle();
+    expect(inst.health().activeRounds).toBe(0);
+    expect(inst.state).toBe('ready');
+  });
+
+  test('多余 markIdle 不产生负计数', async () => {
+    const { inst } = makeInstanceWithFakeSpawn('agy-counts-guard', makeTempRoot());
+    await inst.start();
+    expect(() => inst.markIdle()).not.toThrow();
+    expect(inst.health().activeRounds).toBe(0);
+    expect(inst.state).toBe('ready');
+  });
+});
+
+describe('health() 形态与 stop() 语义', () => {
+  test('新实例：starting、无 pid、lastActivityAt null', () => {
+    const inst = new IdentityInstance({ identityId: 'agy-fresh', config: configWithoutVerifySource(makeTempRoot()) });
+    expect(inst.health()).toEqual({ identityId: 'agy-fresh', state: 'starting', activeRounds: 0, lastActivityAt: null });
+  });
+
+  test('starting 直停合法且幂等；busy 无直停边（必须先排空）', async () => {
+    const root = makeTempRoot();
+    const inst = new IdentityInstance({ identityId: 'agy-stop', config: configWithoutVerifySource(root) });
+    await inst.stop();
+    expect(inst.state).toBe('stopped');
+    await expect(inst.stop()).resolves.toBeUndefined();
+
+    const { inst: busy } = makeInstanceWithFakeSpawn('agy-stop-busy', root);
+    await busy.start();
+    busy.markBusy();
+    // stop() 是异步方法：busy 直停在 promise 拒绝路径抛 IllegalTransitionError。
+    await expect(busy.stop()).rejects.toThrow(IllegalTransitionError);
+    expect(busy.state).toBe('busy');
+    busy.markIdle();
+    await expect(busy.stop()).resolves.toBeUndefined();
+    expect(busy.state).toBe('stopped');
+  });
+});
+
+describe('重启判定开启路径（restartOnCrash: true）', () => {
+  test('进程退出后 unhealthy→starting 重新拉起并回到 ready', async () => {
+    const { inst, spawned } = makeInstanceWithFakeSpawn('agy-restart', makeTempRoot(), { restartOnCrash: true });
+    await inst.start();
+    expect(spawned).toHaveLength(1);
+
+    spawned[0]?.emitExit({ code: 1, signal: null });
+    await expect.poll(() => spawned.length, { timeout: 2_000 }).toBe(2);
+    expect(inst.state).toBe('ready');
+    expect(inst.health().pid).toBe(101);
+    expect(inst.shell).toBe(spawned[1]);
+  });
+});
+
+describe('InstanceRegistry 健康聚合', () => {
+  test('get/list/podHealth：healthy 计数、unhealthy id 列表、七态零填充', () => {
+    const make = (identityId: string, state: InstanceState): InstanceLike => ({
+      identityId,
+      state,
+      health: () => ({ identityId, state, activeRounds: 0, lastActivityAt: null }),
+    });
+    const registry = new InstanceRegistry([
+      make('agy-a', 'ready'),
+      make('agy-b', 'busy'),
+      make('agy-c', 'idle'),
+      make('agy-d', 'unhealthy'),
+      make('agy-e', 'draining'),
+      make('agy-f', 'stopped'),
+      make('agy-g', 'starting'),
+    ]);
+    expect(registry.get('agy-a')?.identityId).toBe('agy-a');
+    expect(registry.get('nope')).toBeUndefined();
+    expect(registry.list()).toHaveLength(7);
+    const pod = registry.podHealth();
+    expect(pod.healthy).toBe(3);
+    expect(pod.unhealthy).toEqual(['agy-d']);
+    expect(pod.states).toEqual({
+      starting: 1,
+      ready: 1,
+      busy: 1,
+      idle: 1,
+      unhealthy: 1,
+      draining: 1,
+      stopped: 1,
+    });
+  });
+});
+
+describe('loadConfig 缺省值', () => {
+  test('AGENT_IDENTITY_ROOT 缺失抛 ConfigError；其余取文档化缺省', () => {
+    expect(() => loadConfig({})).toThrow();
+    const cfg = loadConfig({ AGENT_IDENTITY_ROOT: '/tmp/identities' });
+    expect(cfg.agyBin).toBe('agy');
+    expect(cfg.restartOnCrash).toBe(false);
+    expect(cfg.listenHost).toBe('127.0.0.1');
+    expect(cfg.serviceToken).toBeUndefined();
+    expect(cfg.idleTimeoutMs).toBe(900_000);
+    expect(cfg.readyTimeoutMs).toBe(20_000);
+    expect(cfg.reapIntervalMs).toBe(60_000);
+    expect(cfg.port).toBe(8790);
+    expect(cfg.receiptPath).toBeUndefined();
+    expect(cfg.expectedSha256).toBeUndefined();
+  });
+});

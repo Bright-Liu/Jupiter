@@ -19,13 +19,14 @@
  *
  * 版本固定（tasks.md 3.2）：opts.verify 提供时，spawn 前先对 agy 发布物做 SHA-256
  * 收据/期望值校验（src/version-pin.ts）；不 ok 不 spawn，直接 throw ShaMismatchError
- * （实例转 unhealthy 由 Task 9 实例包装层负责），同时累计启动失败计数（本地临时
- * 计数器，指标名 jupiter_agy_process_start_failures_total 待 contracts 注册后迁移）。
+ * （实例转 unhealthy 由 Task 9 实例包装层负责），同时累计启动失败计数——计数器已迁移
+ * 至 src/metrics.ts（jupiter_agy_process_start_failures_total，reason=sha_mismatch）。
  */
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { createLogger } from './logger.js';
+import { metrics } from './metrics.js';
 import { ShaMismatchError, verifyAgyBinary } from './version-pin.js';
 
 /** 就绪文件内容契约。 */
@@ -95,24 +96,6 @@ function delay(ms: number): Promise<void> {
 }
 
 /**
- * 进程启动失败临时计数器（本地待注册指标 jupiter_agy_process_start_failures_total，
- * 按 reason 标签分组；与 agy-shell src/metrics.ts 的「待注册指标」注释同口径）。
- * Task 9 建 src/metrics.ts（同 agy-shell 精简模式）时把本计数器迁移过去，
- * 读数口与快照面统一，届时删除本模块级 Map。
- */
-const startFailureCounts = new Map<string, number>();
-
-/** 累计一次启动失败。 */
-function countStartFailure(reason: string): void {
-  startFailureCounts.set(reason, (startFailureCounts.get(reason) ?? 0) + 1);
-}
-
-/** 读某 reason 的启动失败计数（测试与 Task 9 迁移前观测用）。 */
-export function readStartFailureCount(reason: string): number {
-  return startFailureCounts.get(reason) ?? 0;
-}
-
-/**
  * 生产 env 组装清洗：剔除 AGY_STATE_DIR，返回副本不改入参。
  * agy-shell 进程与其测试夹具都读该变量决定状态目录，若从 seat-agent 自身进程
  * 环境整体透传，会静默绕过身份目录隔离。Task 9 实例层组装 spawnShellProcess
@@ -179,7 +162,7 @@ export async function spawnShellProcess(opts: SpawnShellProcessOptions): Promise
       receiptPath: opts.verify.receiptPath,
     });
     if (!verdict.ok) {
-      countStartFailure('sha_mismatch');
+      metrics.counter('jupiter_agy_process_start_failures_total', { reason: 'sha_mismatch' });
       // 日志纪律（spec）：只记版本与摘要不匹配事实（摘要/版本/发布物路径），
       // 不含环境变量等其他环境信息。
       log.error('agy_binary_sha_mismatch', {

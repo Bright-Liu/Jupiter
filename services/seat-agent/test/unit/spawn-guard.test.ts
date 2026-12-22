@@ -3,14 +3,15 @@
 //    生产 env 组装必须先过本函数，防身份目录隔离被静默绕过）。
 // b) verify 失败 → spawnShellProcess 直接 throw ShaMismatchError 且不 spawn：
 //    entryPath 指向只睡不写的假入口，若实现错误地先 spawn，会以就绪超时失败而非
-//    校验错误；sha_mismatch 失败计数恰 +1。
+//    校验错误；sha_mismatch 失败计数恰 +1（Task 9 起读数走 metrics 快照面）。
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
-import { readStartFailureCount, sanitizeShellEnv, spawnShellProcess } from '../../src/shell-process.ts';
+import { sanitizeShellEnv, spawnShellProcess } from '../../src/shell-process.ts';
+import { metrics } from '../../src/metrics.ts';
 import { ShaMismatchError, writeReceipt } from '../../src/version-pin.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -23,6 +24,13 @@ function makeTempRoot(): string {
 
 function sha256Of(filePath: string): string {
   return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+/** 读 metrics 快照面里 sha_mismatch 启动失败计数（Task 9 迁移后的读数口）。 */
+function readStartFailures(): number {
+  return (
+    metrics.snapshot().find((m) => m.name === 'jupiter_agy_process_start_failures_total' && m.labels['reason'] === 'sha_mismatch')?.value ?? 0
+  );
 }
 
 describe('sanitizeShellEnv', () => {
@@ -54,7 +62,7 @@ describe('spawnShellProcess 的 verify 接入', () => {
     const sleeper = path.join(root, 'sleep-forever.mjs');
     fs.writeFileSync(sleeper, 'setTimeout(() => {}, 1 << 30);\n');
 
-    const before = readStartFailureCount('sha_mismatch');
+    const before = readStartFailures();
     const err: unknown = await spawnShellProcess({
       entryPath: sleeper,
       env: { AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
@@ -66,6 +74,6 @@ describe('spawnShellProcess 的 verify 接入', () => {
     const mismatch = err as ShaMismatchError;
     expect(mismatch.result.reason).toBe('receipt-mismatch');
     expect(mismatch.result.actualSha256).toBe(sha256Of(tampered));
-    expect(readStartFailureCount('sha_mismatch')).toBe(before + 1);
+    expect(readStartFailures()).toBe(before + 1);
   });
 });

@@ -23,7 +23,8 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { afterAll, expect, test } from 'vitest';
 import { allocateIdentityDir, type IdentityDir } from '../../src/identity-dirs.ts';
-import { readStartFailureCount, spawnShellProcess, type ShellProcess } from '../../src/shell-process.ts';
+import { spawnShellProcess, type ShellProcess } from '../../src/shell-process.ts';
+import { metrics } from '../../src/metrics.ts';
 import { ShaMismatchError, writeReceipt } from '../../src/version-pin.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -64,6 +65,13 @@ function readServingArgv(stateDir: string): string[] {
 
 function argvValue(argv: string[], flag: string): string | undefined {
   return argv[argv.indexOf(flag) + 1];
+}
+
+/** 读 metrics 快照面里 sha_mismatch 启动失败计数（Task 9 迁移后的读数口）。 */
+function readStartFailures(): number {
+  return (
+    metrics.snapshot().find((m) => m.name === 'jupiter_agy_process_start_failures_total' && m.labels['reason'] === 'sha_mismatch')?.value ?? 0
+  );
 }
 
 test('两身份并行：端口/身份互不串，目录与会话各自独立，kill 正常退出', async () => {
@@ -235,7 +243,7 @@ test('错误收据：spawn 被拒（ShaMismatchError）且无新进程', async (
   const sleeper = path.join(root, 'sleep-forever.mjs');
   fs.writeFileSync(sleeper, 'setTimeout(() => {}, 1 << 30);\n');
 
-  const before = readStartFailureCount('sha_mismatch');
+  const before = readStartFailures();
   const err: unknown = await spawnShellProcess({
     entryPath: sleeper,
     env: { ...process.env, AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
@@ -245,7 +253,7 @@ test('错误收据：spawn 被拒（ShaMismatchError）且无新进程', async (
 
   expect(err).toBeInstanceOf(ShaMismatchError);
   expect((err as ShaMismatchError).result.reason).toBe('receipt-mismatch');
-  expect(readStartFailureCount('sha_mismatch')).toBe(before + 1);
+  expect(readStartFailures()).toBe(before + 1);
 
   // 进程表断言：无任何命令行含本测试临时目录名的进程（没有任何子进程被拉起过）。
   const leftover = spawnSync('pgrep', ['-f', 'seat-agent-sha-mismatch-'], { encoding: 'utf8' });
