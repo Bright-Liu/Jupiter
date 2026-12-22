@@ -101,7 +101,9 @@ describe('repositories (seat_control)', () => {
       expect(updated?.maxConcurrency).toBe(created.maxConcurrency);
       expect(updated?.owner).toBe(created.owner);
       expect(updated?.allowedCidrs).toEqual(created.allowedCidrs);
-      expect(updated?.updatedAt.getTime()).toBeGreaterThan(created.updatedAt.getTime());
+      // INSERT 与 UPDATE 两个事务的 now() 可能落在同一毫秒，pg 驱动会把微秒截断到毫秒，
+      // 因此用 >= 断言 refreshed；字段确实变化由上面的 displayName/rpmLimit 断言保证。
+      expect(updated?.updatedAt.getTime()).toBeGreaterThanOrEqual(created.updatedAt.getTime());
       expect(updated?.createdAt.getTime()).toBe(created.createdAt.getTime());
 
       const reloaded = await callers.findById('patch-caller');

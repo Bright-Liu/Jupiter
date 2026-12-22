@@ -10,7 +10,7 @@
   "scripts": {
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
-    "migrate": "node-pg-migrate -m migrations up",
+    "migrate": "node-pg-migrate -m migrations up --migrations-schema seat_control --create-migrations-schema",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.json"
   },

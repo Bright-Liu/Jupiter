@@ -1,13 +1,19 @@
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Pool } from 'pg';
 import { closeDb, createDb, getMigrationStatus } from '../../src/db/client.js';
-import { runMigrations } from '../../src/db/migrate.js';
+import { listMigrationFileNames, runMigrations } from '../../src/db/migrate.js';
 import {
   createAdminClient,
   dropSeatControlSchema,
   integrationDatabaseUrl,
   type Client,
 } from './support.js';
+
+/** 执行真实的 npm script 子进程（如 npm run migrate），让测试直接覆盖 package.json 里的脚本内容。 */
+const runNpmScript = promisify(execFile);
 
 /** 平台四张表与 node-pg-migrate 记账表。不允许其中任何一张出现在 public。 */
 const PLATFORM_TABLES = ['callers', 'caller_models', 'api_keys', 'admin_audit', 'pgmigrations'] as const;
@@ -86,6 +92,9 @@ describe('migrations (seat_control schema)', () => {
     databaseUrl = integrationDatabaseUrl();
     admin = await createAdminClient(databaseUrl);
     await dropSeatControlSchema(admin);
+    // 清掉历史遗留的 public.pgmigrations（修复前的 migrate 脚本会记账到 public），
+    // 否则上一轮运行残留会让本文件的 public 隔离断言误报。
+    await admin.query('DROP TABLE IF EXISTS public.pgmigrations');
   });
 
   afterAll(async () => {
@@ -288,5 +297,41 @@ describe('migrations (seat_control schema)', () => {
     const names = triggers.rows.map((row) => row.tgname);
     expect(names).toContain('admin_audit_no_update');
     expect(names).toContain('admin_audit_no_delete');
+  });
+
+  it('npm run migrate books migrations into seat_control so getMigrationStatus reports no pending', { timeout: 30_000 }, async () => {
+    // 回到空平台数据库：本用例验证 CLI 脚本自己把记账表与平台表都建在 seat_control。
+    await admin.query('DROP SCHEMA IF EXISTS seat_control CASCADE');
+    await admin.query('DROP TABLE IF EXISTS public.pgmigrations');
+
+    // 直接跑 package.json 里的 migrate 脚本（npm run migrate），覆盖真实脚本内容而非复制旗标。
+    // 脚本必须带 --migrations-schema seat_control --create-migrations-schema：
+    // 旧脚本会记账到 public.pgmigrations，getMigrationStatus 将永远报 pending。
+    const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
+    await runNpmScript('npm', ['run', 'migrate'], {
+      cwd: packageRoot,
+      env: { ...process.env, DATABASE_URL: databaseUrl },
+    });
+
+    const seatBookkeeping = await admin.query<{ table_schema: string }>(
+      `SELECT table_schema FROM information_schema.tables
+       WHERE table_schema = 'seat_control' AND table_name = 'pgmigrations'`
+    );
+    expect(seatBookkeeping.rows).toHaveLength(1);
+
+    const publicBookkeeping = await admin.query<{ table_schema: string }>(
+      `SELECT table_schema FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_name = 'pgmigrations'`
+    );
+    expect(publicBookkeeping.rows).toHaveLength(0);
+
+    const pool = await createDb({ databaseUrl });
+    try {
+      const status = await getMigrationStatus(pool);
+      expect(status.applied).toEqual(await listMigrationFileNames());
+      expect(status.pending).toEqual([]);
+    } finally {
+      await closeDb(pool);
+    }
   });
 });
