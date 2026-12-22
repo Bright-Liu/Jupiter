@@ -1,0 +1,36 @@
+{
+  "name": "@jupiter/ledger-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jupiter 坐席台账写入 SDK：供各服务批量写入坐席台账事件，查询侧由 seat-ledger 服务承担。",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@jupiter/contracts": "file:../contracts",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

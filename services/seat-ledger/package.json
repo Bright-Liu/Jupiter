@@ -1,0 +1,31 @@
+{
+  "name": "seat-ledger",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jupiter 坐席池化平台 seat-ledger 服务：坐席台账事件落库与查询",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "migrate": "node-pg-migrate -m migrations up --migrations-schema seat_ledger --create-migrations-schema",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@jupiter/contracts": "file:../../shared/contracts",
+    "@jupiter/ledger-client": "file:../../shared/ledger-client",
+    "fastify": "^5.12.10",
+    "node-pg-migrate": "^9.0.1",
+    "pg": "^8.23.1",
+    "prom-client": "^15.1.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
