@@ -18,7 +18,7 @@
 - 建立 `services/seat-router/` 生产服务骨架与测试体系。
 - 提供接入方、APIKey、模型授权、来源限制、RPM 与并发准入。
 - 保证多副本下限流和并发租约一致，故障时 fail closed。
-- 提供管理 API、最小管理页面、审计、健康检查与结构化日志。
+- 提供管理 API、审计、健康检查与结构化日志。管理界面由独立 change `add-admin-console` 交付（2026-12-22 并行拆分决定）。
 - 建立逻辑请求关联 ID，支持 New API 的 `upstream_request_id` 关联。
 
 **Non-Goals:**
@@ -54,7 +54,6 @@ services/seat-router/
 │   ├── admin/              # 管理 API
 │   └── observability/
 ├── migrations/
-├── public/                 # 无构建步骤的最小管理页
 ├── test/
 │   ├── unit/
 │   └── integration/
@@ -183,15 +182,9 @@ New API 会把上游响应的 `X-Oneapi-Request-Id` 捕获到 `logs.upstream_req
 
 管理员凭证通过 `ADMIN_TOKENS` 与 `OPS_TOKENS` 配置，值为逗号分隔的高熵 token。使用恒定时间比较，支持轮换时配置多个 token。该方案是内部系统的最小实现；SSO 与细粒度权限留给后续独立 change。
 
-### 9. 最小管理页面
+### 9. 管理界面归属
 
-`public/` 提供无构建步骤的 HTML、CSS 与原生 JavaScript，避免为一个内部页面引入完整前端工具链。
-
-- 页面结构参考 `docs/ui-prototype/seat-console.html` 的「接入方与 APIKey」。
-- 管理员 token 只保存在页面内存，刷新后重新输入，不写入 localStorage。
-- 新 key 只在一次性结果区域显示，关闭后不能再次获取。
-- `ops` 角色隐藏写操作，后端仍执行角色校验。
-- 页面不包含员工额度、审批、账单、部门分摊与 New API 渠道管理。
+2026-12-22 并行拆分决定：管理界面不再随本 change 以 `public/` 无构建页面交付，由独立 change `add-admin-console` 承接（Vite + React + TypeScript，mock 先行，九页）。本 change 只交付管理 API 并保持其稳定。原「最小管理页面」一节的安全约束（token 仅存内存、一次性 key 展示、ops 隐藏写操作、不出现员工治理功能）转入 `add-admin-console` 的 spec。
 
 ### 10. 健康检查、日志与指标
 
@@ -221,7 +214,7 @@ TRUSTED_PROXY_CIDRS（可选）
 - [管理员静态 token 没有 SSO 与细粒度权限] → 仅在内网开放，要求高熵、可轮换、审计与网络限制；组织 SSO 后续单独建设。
 - [New API 版本可能不捕获上游 request ID] → E6 先验证；失败时启用 `X-Request-Id` 透传备选，不阻塞接入控制本身。
 - [并发租约续期失败可能提前释放] → 续期失败时记录错误并让请求尽快终止，避免无主租约被其他请求复用；TTL 与心跳间隔在集成测试中验证。
-- [最小管理页与最终控制台视觉不一致] → 只承担一期接入方管理，不复制原型中的所有静态页面。后续完整控制台可以替换它，管理 API 保持稳定。
+- [管理页移出后浏览器级验证后移] → 接入方管理界面由 `add-admin-console` 交付（mock 先行）；管理 API 行为由本 change 契约测试覆盖，浏览器主流程验证（创建 caller、生成 key、停用、轮换）在该 change 的接线任务完成。
 
 ## Migration Plan
 

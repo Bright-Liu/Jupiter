@@ -11,9 +11,9 @@
 - 新增 Bearer APIKey 鉴权、通道与模型授权、来源 IP 白名单、RPM 与并发回合限制。
 - 鉴权、模型授权和限流在坐席选择之前完成。拒绝响应使用明确的 401、403、429 状态码，429 携带 `Retry-After`。
 - 新增逻辑请求关联 ID。每个请求返回 `X-Oneapi-Request-Id`，供 New API 写入 `upstream_request_id`；内部 `attempt_id` 留给后续坐席尝试台账。
-- 新增接入方与密钥管理 API、管理操作审计、健康检查和基础配置。
+- 新增接入方与密钥管理 API、管理操作审计、健康检查和基础配置。管理界面移至独立 change `add-admin-console`（2026-12-22 并行拆分决定，mock 先行）；本 change 的管理 API 是控制台接入方页的接线目标。
 - 新增 PostgreSQL 迁移与 Redis 限流状态约定。可以与 New API 共用 PostgreSQL 实例，但使用独立数据库或 schema，不读写 New API 表。
-- 提供「接入方与 APIKey」管理页的最小可用版本，覆盖原型中的实例列表、创建、轮换、停用和接入说明。
+- 提供「接入方与 APIKey」管理页的最小可用版本的任务移至 `add-admin-console`，覆盖原型中的实例列表、创建、轮换、停用和接入说明。
 
 不在本 change 内：
 
@@ -27,7 +27,7 @@
 ### New Capabilities
 
 - `caller-access`: 多 New API 实例的接入方登记、APIKey 生命周期、模型授权、网络与速率限制、请求关联和隔离。
-- `platform-operations`: 平台基础配置、数据库迁移、管理操作审计、健康检查和最小接入方管理界面。
+- `platform-operations`: 平台基础配置、数据库迁移、管理操作审计、健康检查。
 
 ### Modified Capabilities
 

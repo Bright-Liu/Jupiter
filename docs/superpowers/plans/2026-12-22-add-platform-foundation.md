@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 为坐席平台建立多 New API 接入方鉴权、模型授权、来源与速率限制、审计、健康检查和最小管理界面。
+**Goal:** 为坐席平台建立多 New API 接入方鉴权、模型授权、来源与速率限制、审计与健康检查。管理界面由独立 change `add-admin-console` 交付（2026-12-22 并行拆分决定），本计划只交付管理 API。
 
 **Architecture:** Fastify 服务使用 PostgreSQL 保存接入方、key 元数据与审计，使用 Redis 跨副本执行 RPM 和并发租约。所有准入在模型调度前完成；本计划不实现真实坐席转发，准入后的推理请求明确返回 501。
 
@@ -28,7 +28,7 @@
 - 客户端断开、取消与上游错误都必须释放并发租约，不能只在正常响应结束时释放。由 Task 7 的生命周期测试覆盖。
 - 直连调用方伪造 `X-Forwarded-For` 不能绕过 CIDR 白名单。由 Task 5 的代理信任测试覆盖。
 - Redis 或 PostgreSQL 故障必须 fail closed，恢复后不需要重启。由 Task 7、Task 8 的故障注入测试覆盖。
-- 管理 API、审计、日志和页面都不能泄露完整 key 或哈希。由 Task 3、Task 4、Task 9 的泄露断言覆盖。
+- 管理 API、审计和日志都不能泄露完整 key 或哈希。由 Task 3、Task 4 的泄露断言覆盖；页面侧断言由 add-admin-console 承接。
 
 ---
 
@@ -298,36 +298,9 @@ PG/Redis 正常时 live=200、ready=200；分别注入 PG 与 Redis 故障时 li
 Run: `npm test && npm run test:integration`
 Expected: 健康、指标和脱敏测试 PASS。
 
-### Task 9: 最小管理页面
+### Task 9: 已移出 — 最小管理页面 → add-admin-console
 
-**Files:**
-- Create: `public/index.html`、`public/app.js`、`public/styles.css`
-- Test: `test/unit/admin-ui.test.ts`、`test/e2e/admin-ui-smoke.mjs`
-
-**Interfaces:**
-- Consumes: `/admin/v1/*`
-- 页面 token 只保存在 JS 变量；fetch 使用 `Authorization: Bearer <admin token>`。
-
-- [ ] **Step 1: 写页面行为测试**
-
-用 happy-dom 或等价轻量 DOM 测试：渲染 caller 列表、创建 caller 后显示一次 key、关闭结果区域后不可再次读取、ops 隐藏写按钮、localStorage 没有 token/key。
-
-- [ ] **Step 2: 实现页面**
-
-包含 caller 列表、创建/编辑、模型授权、RPM/并发、启停、key 创建与吊销、轮换步骤提示。复制使用 Clipboard API，失败时允许手动选择。
-
-- [ ] **Step 3: 做浏览器冒烟**
-
-启动服务与测试依赖，用无头 Chrome 打开 `/admin/`，确认页面加载、无 JS console error。完整写操作通过 API 测试覆盖；若浏览器自动化环境可用，再走一遍创建与轮换。
-
-- [ ] **Step 4: 核对功能边界**
-
-grep 页面与路由，不包含员工额度申请、审批、账单、部门月结或 New API 渠道管理。
-
-- [ ] **Step 5: 运行验证**
-
-Run: `npm test && npm run typecheck`
-Expected: UI 单元测试与类型检查 PASS。
+2026-12-22 并行拆分决定：管理界面不再随本 change 交付，由独立控制台 change `add-admin-console` 承接（Vite + React + TypeScript，mock 先行，九页含接入方与 APIKey）。本计划 Task 9 取消，原任务内容（页面行为测试、`public/` 页面实现、浏览器冒烟、功能边界核查）转入该 change 的 tasks 2.1、2.2 与 3.1、3.2。服务端管理 API 行为由 Task 4 契约测试覆盖，管理 API 保持稳定。
 
 ### Task 10: 文档、全量规格追踪与发布验证
 

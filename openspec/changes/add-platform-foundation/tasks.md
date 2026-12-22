@@ -41,15 +41,14 @@
 - [ ] 5.4 实现 `/health/live`、`/health/ready` 与内网 `/metrics`，预期 PostgreSQL 或 Redis 故障时 live 为 200、ready 为 503，恢复后 ready 自动为 200。
 - [ ] 5.5 实现管理操作审计写入，覆盖创建或修改 caller、模型授权、创建或吊销 key、启停 caller，预期审计包含 actor、角色、前后非敏感值、来源 IP 和关联 ID，且没有密钥或哈希。
 
-## 6. 管理 API 与最小管理页面
+## 6. 管理 API
 
 - [ ] 6.1 实现 `ADMIN_TOKENS`、`OPS_TOKENS` 管理员认证和角色校验，预期测试证明 admin 可写、ops 只读、caller APIKey 不能访问管理 API。
 - [ ] 6.2 实现 `/admin/v1/callers` 查询、创建、修改和启停接口，预期契约测试覆盖字段校验、409、403 和审计写入。
 - [ ] 6.3 实现 `/admin/v1/callers/:callerId/keys` 创建、列表和吊销接口，预期测试确认明文只在创建响应出现，列表不含明文或哈希。
 - [ ] 6.4 实现 `/admin/v1/audit` 查询，预期管理员可按 caller、动作和时间过滤，ops 访问审计的权限符合设计且所有查询带分页上限。
-- [ ] 6.5 在 `public/` 实现接入方列表、创建编辑、模型授权、RPM/并发、启停和 key 轮换页面，预期浏览器测试能完成创建 caller、生成 key、停用和轮换的主流程。
-- [ ] 6.6 实现一次性 key 结果区域与内存保存管理员 token，预期页面刷新后要求重新输入，localStorage 中不存在 token 或 APIKey；ops 不显示写操作。
-- [ ] 6.7 核对管理页不包含员工额度审批、员工账单、部门月结和 New API 渠道管理，预期页面与 API 路由清单均无这些能力。
+
+> 2026-12-22 并行拆分决定：原 6.5–6.7（`public/` 最小管理页、一次性 key 页面行为、禁止项核查）移至独立 change `add-admin-console` 承接（mock 先行，九页）。本 change 只交付管理 API；管理 API 保持稳定，作为控制台接入方页的接线目标。
 
 ## 7. 测试、文档与发布准备
 
