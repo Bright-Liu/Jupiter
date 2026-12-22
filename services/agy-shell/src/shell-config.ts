@@ -20,6 +20,8 @@ export interface ShellConfig {
   identityId?: string;
   /** Identity directory root；存在时 agy.extraAgyArgs 注入目录隔离参数。 */
   identityRoot?: string;
+  /** 单回合超时（毫秒）；>0 时回合超时 abort 并以 504 终止（Task 3）。 */
+  roundTimeoutMs: number;
   breaker: {
     /** Rolling window (ms) for counting upstream 429s. Default 10 min per production design 6.2. */
     windowMs: number;
@@ -54,6 +56,7 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     ...(cfg.authToken !== undefined ? { authToken: cfg.authToken } : {}),
     ...(cfg.identityId !== undefined ? { identityId: cfg.identityId } : {}),
     ...(cfg.identityRoot !== undefined ? { identityRoot: cfg.identityRoot } : {}),
+    roundTimeoutMs: cfg.roundTimeoutMs,
     breaker: {
       windowMs: cfg.breaker.windowMs,
       rateLimitThreshold: cfg.breaker.rateLimitThreshold,

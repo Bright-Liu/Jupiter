@@ -1,0 +1,74 @@
+/**
+ * 在途回合登记（tasks.md 1.3 / Task 3）：roundId → AbortController 的进程内注册表。
+ *
+ * server 在回合开始时 register，任一终止路径（完成 / 断开 / 取消 / 超时 / 上游错误）
+ * 统一走 finish；`POST /internal/rounds/:roundId/cancel` 经 get 取回在途回合并触发 abort。
+ * roundId 取 attempt-id 请求头（`att_<uuid>`），未携带时服务端生成同形态值。
+ */
+
+/** 回合终止原因。completed 之外的取值对应 Task 3 简报 b–e 四个场景。 */
+export type RoundEndReason =
+  | 'completed'
+  | 'client_disconnected'
+  | 'cancelled'
+  | 'timeout'
+  | 'upstream_error';
+
+/**
+ * 回合结束事件。字段清单按 Task 3 简报 a) 钉死（kind/correlationId/attemptId/reason/totalMs）；
+ * Task 6 台账 sink 扩展 usage 字段时不改这五个核心字段。
+ */
+export interface RoundEndEvent {
+  kind: 'end';
+  correlationId: string;
+  attemptId: string;
+  reason: RoundEndReason;
+  totalMs: number;
+}
+
+/** 回合事件监听器：server.roundEvents 数组的元素形态（Task 6 接 LedgerSink）。 */
+export type RoundEventListener = (event: RoundEndEvent) => void;
+
+/** 已登记的在途回合。abort 由 server 持有，registry 只做存取。 */
+export interface RegisteredRound {
+  roundId: string;
+  correlationId: string;
+  attemptId: string;
+  abort: AbortController;
+  /** 回合开始时刻（Date.now()），totalMs 的基准。 */
+  startedAt: number;
+  /** 终止原因。cancel/timeout/disconnect 路径在 abort 前写入；finish 时只读一次。 */
+  reason?: RoundEndReason;
+}
+
+export interface RegisterRoundInput {
+  roundId: string;
+  correlationId: string;
+  attemptId: string;
+  abort: AbortController;
+}
+
+/** 进程内在途回合注册表；同 roundId 重复 register 覆盖，finish 幂等。 */
+export class RoundRegistry {
+  readonly #rounds = new Map<string, RegisteredRound>();
+
+  register(round: RegisterRoundInput): RegisteredRound {
+    const entry: RegisteredRound = { ...round, startedAt: Date.now() };
+    this.#rounds.set(round.roundId, entry);
+    return entry;
+  }
+
+  /** 回合终止：移除登记；返回是否真的移除了一个在途回合（幂等去重用）。 */
+  finish(roundId: string): boolean {
+    return this.#rounds.delete(roundId);
+  }
+
+  get(roundId: string): RegisteredRound | undefined {
+    return this.#rounds.get(roundId);
+  }
+
+  /** 当前在途回合快照（观测面 /healthz 等消费）。 */
+  snapshot(): { roundId: string }[] {
+    return [...this.#rounds.keys()].map((roundId) => ({ roundId }));
+  }
+}

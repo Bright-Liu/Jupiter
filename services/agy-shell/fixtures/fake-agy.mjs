@@ -90,6 +90,12 @@ if (process.argv.includes('--help')) {
   process.exit(0);
 }
 
+// Task 3：诊断探针（Task 8 的 probeAgyVersion 消费），输出首行即可。
+if (process.argv.includes('--version')) {
+  console.log('fake-agy 0.0.0-test');
+  process.exit(0);
+}
+
 const rl = createInterface({ input: process.stdin });
 const sessions = new Map();
 const createdInThisProcess = new Set();
@@ -261,7 +267,9 @@ rl.on('line', async (line) => {
       .join('\n');
     const imagePart = prompt.find((p) => p.type === 'image');
 
-    if (!textJoined.includes('CALL_SPARSE_USAGE_LOOP')) {
+    // 慢流场景不吃默认前导（usage_update + thought）：首个可见分片必须推迟到 300ms，
+    // 让 agy-shell 的「内容前 200/超时/取消」窗口可测。
+    if (!textJoined.includes('CALL_SPARSE_USAGE_LOOP') && !textJoined.includes('SIMULATE_SLOW_STREAM')) {
       send({
         method: 'session/update',
         params: {
@@ -560,6 +568,81 @@ rl.on('line', async (line) => {
         });
       }
       send({ id: msg.id, result: { stopReason: sess.cancelled ? 'cancelled' : 'end_turn' } });
+      return;
+    }
+
+    // Task 3 断流场景：输出 2 个分片后子进程直接 exit 1。
+    // 客户端（agy-shell）应观察到传输层异常，而不是拿到正常 finish 帧。
+    if (textJoined.includes('SIMULATE_MIDSTREAM_DROP')) {
+      for (const part of ['drop-part-1;', 'drop-part-2;']) {
+        send({
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: part } },
+          },
+        });
+      }
+      // stdout 是管道，写入异步：留 50ms 冲刷窗口再退出，避免 process.exit 截断分片。
+      setTimeout(() => process.exit(1), 50);
+      return;
+    }
+
+    // Task 3 慢流场景：每分片间隔 300ms 共 5 片；检测到 session/cancel 后停止产出。
+    // 每个分片在 cwd 写一行 slow-stream.log 标记，供测试断言「abort 后上游不再产出新分片」。
+    if (textJoined.includes('SIMULATE_SLOW_STREAM')) {
+      for (let i = 1; i <= 5; i++) {
+        await new Promise((r) => setTimeout(r, 300));
+        if (sess.cancelled) {
+          fs.appendFileSync('slow-stream.log', `stopped:cancelled:after=${i - 1}\n`);
+          send({ id: msg.id, result: { stopReason: 'cancelled' } });
+          return;
+        }
+        fs.appendFileSync('slow-stream.log', `chunk:${i}\n`);
+        send({
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `slow-chunk-${i}` },
+            },
+          },
+        });
+      }
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 500, outputTokens: 100, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 600 },
+        },
+      });
+      return;
+    }
+
+    // Task 3 用量通知场景：回合中先发 usage_update 通知，最终 session/prompt 结果仍带 usage。
+    if (textJoined.includes('SIMULATE_USAGE_UPDATE')) {
+      send({
+        method: 'session/update',
+        params: { sessionId, update: { sessionUpdate: 'usage_update', used: 4096, size: 1048576 } },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'usage-notified' },
+          },
+        },
+      });
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 4096, outputTokens: 64, cachedReadTokens: 128, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 4288 },
+        },
+      });
       return;
     }
 
