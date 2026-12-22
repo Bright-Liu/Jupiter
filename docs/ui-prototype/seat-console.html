@@ -150,6 +150,7 @@
   <button data-t="overview" class="active">总览</button>
   <button data-t="pool">坐席池</button>
   <button data-t="policy">调度策略</button>
+  <button data-t="capacity">容量与弹性</button>
   <button data-t="channels">通道与模型</button>
   <button data-t="ledger">台账与对账</button>
   <button data-t="requests">请求监控</button>
@@ -167,7 +168,7 @@
       <div class="frow">
         <div class="fnode" style="flex:1.2;border-color:#a78bfa;background:#f5f3ff"><b>储备 <span class="mono">3,842</span></b><span class="d">已登记未登入，不占槽位</span></div>
         <div class="farrow"><span class="lbl">槽位空出 → 登入</span></div>
-        <div class="fnode" style="flex:2;border-color:#2563eb;background:#eff6ff"><b>在岗 <span class="mono">36</span></b><span class="d">3 Pod × 12 槽位 = 36 个身份，各绑一个官方 agy 进程</span></div>
+        <div class="fnode" style="flex:2;border-color:#2563eb;background:#eff6ff"><b>在岗 <span class="mono">32</span> / 物理槽位 36</b><span class="d">3 Pod × 12 槽位，当前激活目标 32；每个在岗身份绑一个官方 agy 进程</span></div>
         <div class="farrow"><span class="lbl">用完 → 退出</span></div>
         <div class="fnode" style="flex:1.2;border-color:#f472b6;background:#fdf2f8"><b>冷却中 <span class="mono">118</span></b><span class="d">已退出，等冷却截止，不占槽位</span></div>
       </div>
@@ -181,7 +182,7 @@
 
   <h2>关键数字</h2>
   <div class="grid g4">
-    <div class="card stat"><div class="num">36 / 36</div><div class="sub">槽位占用（在岗 / 总槽位）</div></div>
+    <div class="card stat"><div class="num">32 / 36</div><div class="sub">激活身份 / 物理槽位，当前建议 +4</div></div>
     <div class="card stat"><div class="num">3,842</div><div class="sub">储备身份数，按当前消耗可撑 <b style="color:#b45309">6.2 天</b></div></div>
     <div class="card stat"><div class="num">5.8<span style="font-size:14px;font-weight:400"> 次/天</span></div><div class="sub">槽位周转率，每槽位每天换 5.8 个身份</div></div>
     <div class="card stat"><div class="num">2.4<span style="font-size:14px;font-weight:400"> 小时</span></div><div class="sub">身份平均在岗时长（用满一周额度所需）</div></div>
@@ -547,6 +548,103 @@
       <tr><td class="mono">14:02:11</td><td class="mono">sess-8f3a…</td><td class="mono">seat-0211</td><td>已在岗 +50 · 余量 32% +8 · 并发 2/2 −5</td><td>seat-0187：预警 B 停派 · seat-0203：用完 A</td></tr>
       <tr><td class="mono">14:01:47</td><td class="mono">sess-2c91…</td><td class="mono">seat-0240</td><td>已在岗 +50 · 余量 100% +20 · 并发 0/2 +5 · 周窗口将重置 +15</td><td>seat-0234：限速冷却 · seat-0219：并发满</td></tr>
     </table>
+  </div>
+</section>
+
+<!-- ================= 容量与弹性 ================= -->
+<section class="tab" id="tab-capacity">
+  <h2 style="margin-top:0">容量控制 <span class="ref">生产设计篇 §8.3 · 物理槽位与激活身份数分开管理</span></h2>
+  <div class="card">
+    <div class="toolbar" style="margin-bottom:10px">
+      <span style="color:var(--muted)">调整模式</span>
+      <div class="seg"><button>关闭自动</button><button class="active">人工</button><button disabled title="E4/E7 校准后开放">自动</button></div>
+      <span class="chip on">只调整激活身份数</span>
+      <span class="sp"></span>
+      <span class="note" style="margin:0">Pod 副本由 HPA / SRE 管理</span>
+    </div>
+    <div class="grid g4">
+      <div>
+        <h3>激活身份目标</h3>
+        <input class="chip" style="padding:6px 10px;width:100%;font-size:18px;font-weight:700" value="32">
+        <div class="note">当前实际在岗 32 / 物理槽位 36</div>
+      </div>
+      <div>
+        <h3>坐席号硬上限</h3>
+        <input class="chip" style="padding:6px 10px;width:100%;font-size:18px;font-weight:700" value="200">
+        <div class="note"><b>不会自动突破</b>，防止一次使用过多坐席</div>
+      </div>
+      <div>
+        <h3>每小时新登入上限</h3>
+        <input class="chip" style="padding:6px 10px;width:100%;font-size:18px;font-weight:700" value="60">
+        <div class="note">本小时已登入 12，登入失败 0</div>
+      </div>
+      <div>
+        <h3>单次扩容步长 / 冷却</h3>
+        <input class="chip" style="padding:6px 10px;width:100%;font-size:18px;font-weight:700" value="+4 / 5m">
+        <div class="note">缩容每次 ≤2，冷却 30m</div>
+      </div>
+    </div>
+    <div style="margin-top:12px"><button class="btn pri">应用激活目标</button> <button class="btn">提交 Pod 扩容申请</button> <span class="note" style="margin-left:8px">变更记录操作人、原因、前后值与触发指标</span></div>
+  </div>
+
+  <div class="warnbox" style="margin-top:14px">
+    <b>建议：激活身份 +4，从 32 调到 36，暂不需要加 Pod。</b><br>
+    依据：排队 4 个新会话，<span class="mono">dispatch_wait p95 = 6.2s</span> 超过 5 秒并持续 3 分钟；现有身份可派单余量仅 2，暖空闲 1。
+    上游 5xx 与配额类 429 无异常，储备充足，本小时登入额度足够。
+    <div style="margin-top:8px"><button class="btn pri sm">采纳并调到 36</button> <button class="btn sm">保持观察</button> <span class="note">自动模式下将按策略执行，并受步长与冷却限制</span></div>
+  </div>
+
+  <h2>当前压力与 SLA</h2>
+  <div class="grid g4">
+    <div class="card stat"><div class="num" style="color:#b45309">4</div><div class="sub">排队中的新会话 · 上限等待 30s</div></div>
+    <div class="card stat"><div class="num" style="color:#b45309">6.2s</div><div class="sub">派单等待 p95 · 阈值 5s</div></div>
+    <div class="card stat"><div class="num">82%</div><div class="sub">槽位并发利用率 · 在途 59 / 上限 72</div></div>
+    <div class="card stat"><div class="num">2.8s</div><div class="sub">首分片 TTFT p95 · 目标 &lt; 3s</div></div>
+  </div>
+  <div class="grid g4" style="margin-top:12px">
+    <div class="card stat"><div class="num" style="color:#15803d">99.4%</div><div class="sub">续接请求粘滞保持率 · 目标 ≥ 99.5%</div></div>
+    <div class="card stat"><div class="num">76%</div><div class="sub">缓存 token 占比 · 基线 78%，下降 2pp</div></div>
+    <div class="card stat"><div class="num">0.6%</div><div class="sub">会话重建率 · 基线待 E7 建立</div></div>
+    <div class="card stat"><div class="num">5.8<span style="font-size:13px"> 次/槽位/日</span></div><div class="sub">身份周转率 · 平均在岗 2.4h</div></div>
+  </div>
+
+  <h2>调整判定表 <span class="ref">阈值为初始值，E4 / E7 后校准 · 生产设计篇 §8.3</span></h2>
+  <div class="card">
+    <table>
+      <tr><th>信号</th><th>当前值</th><th>扩容条件</th><th>缩容条件</th><th>持续时间</th><th>动作</th></tr>
+      <tr><td>排队深度</td><td class="mono" style="color:#b45309">4</td><td class="mono">&gt; 0</td><td class="mono">= 0</td><td>扩容 3m / 缩容 20m</td><td><span class="badge b-cool">触发扩容</span></td></tr>
+      <tr><td>派单等待 p95</td><td class="mono" style="color:#b45309">6.2s</td><td class="mono">&gt; 5s</td><td class="mono">正常</td><td>3m / 20m</td><td><span class="badge b-cool">触发扩容</span></td></tr>
+      <tr><td>槽位并发利用率</td><td class="mono">82%</td><td class="mono">&gt; 80% 且暖空闲不足</td><td class="mono">&lt; 30%</td><td>3m / 20m</td><td><span class="badge b-cool">辅助证据</span></td></tr>
+      <tr><td>首分片 TTFT p95</td><td class="mono">2.8s</td><td>恶化时辅助判断</td><td class="mono">正常</td><td>同上</td><td><span class="badge b-warm">未越线</span></td></tr>
+      <tr><td>上游 5xx / 配额 429</td><td class="mono">0 / 2</td><td colspan="2">异常升高时<b>停止扩缩容</b>，先按上游故障处理</td><td>5m</td><td><span class="badge b-warm">正常</span></td></tr>
+      <tr><td>粘滞保持率</td><td class="mono">99.4%</td><td>—</td><td class="mono">&lt; 99.5% 停止缩容</td><td>15m</td><td><span class="badge b-cool">低于目标，禁止缩容</span></td></tr>
+      <tr><td>缓存 token 占比</td><td class="mono">76%</td><td>—</td><td>较基线下降 &gt; 5pp 停止缩容</td><td>15m</td><td><span class="badge b-warm">未触发</span></td></tr>
+      <tr><td>可登入储备</td><td class="mono">3,842</td><td>不足一个步长时停止</td><td>—</td><td>实时</td><td><span class="badge b-warm">充足</span></td></tr>
+    </table>
+    <div class="note">CPU 只用于判断 Pod 资源瓶颈，不单独作为槽位扩缩容依据。agy 大量时间等待上游，CPU 低不代表还有并发容量。</div>
+  </div>
+
+  <div class="grid g2" style="margin-top:14px;align-items:start">
+    <div class="card">
+      <h3>缩容排空 <span class="ref">不迁移活跃会话</span></h3>
+      <table>
+        <tr><th>身份</th><th>在途回合</th><th>未过期粘滞绑定</th><th>排空状态</th><th>可退出</th></tr>
+        <tr><td class="mono">seat-0155</td><td class="mono">0</td><td class="mono">0</td><td><span class="badge b-warm">待退出</span></td><td>是</td></tr>
+        <tr><td class="mono">seat-0162</td><td class="mono">1</td><td class="mono">3</td><td><span class="badge b-cool">draining · 等回合结束</span></td><td>否</td></tr>
+        <tr><td class="mono">seat-0170</td><td class="mono">0</td><td class="mono">2</td><td><span class="badge b-cool">等绑定过期</span></td><td>否</td></tr>
+      </table>
+      <div class="note">身份退出只选无在途回合且无未过期绑定的对象。Pod 排空时，仍有绑定的身份可漂移到其他 Pod，身份与会话归属不变；超过排空时限只告警，不强杀。</div>
+    </div>
+    <div class="card">
+      <h3>容量变更记录</h3>
+      <table>
+        <tr><th>时间</th><th>触发</th><th>调整</th><th>会话影响</th><th>结果</th></tr>
+        <tr><td class="mono">13:40</td><td>人工</td><td class="mono">active 28 → 32</td><td>只接新会话，0 迁移</td><td><span class="badge b-warm">4 个已就绪</span></td></tr>
+        <tr><td class="mono">11:15</td><td>低负载 20m</td><td class="mono">active 30 → 28</td><td>退出 2 个无绑定身份</td><td><span class="badge b-warm">完成</span></td></tr>
+        <tr><td class="mono">10:02</td><td>Pod 内存 84%</td><td class="mono">Pod 3 → 3，申请未通过</td><td>无</td><td><span class="badge b-frozen">等待集群资源</span></td></tr>
+      </table>
+      <div class="note">每次记录触发指标、前后值、步长、操作人或策略版本。自动执行也要能回放原因。</div>
+    </div>
   </div>
 </section>
 
@@ -1026,7 +1124,7 @@ Base URL: https://assistant-adapter.corp.example/v1
 </main>
 
 <footer>
-  页面原型对应关系——总览：§6.3 运行形态与 §8.3 槽位模型 · 坐席池：§6.2 状态机 · 调度策略：§6.3 两策略与三叠加判据 · 通道与模型：§3/§4/§7.1 · 台账：§12.2 与 §4.1 落点五 · 请求监控：§4.1 请求级明细 · 告警：§6.2 403 分类与 §12.3 · 接入方与 APIKey：§4.2 职责边界、§4.3 多实例鉴权。
+  页面原型对应关系——总览：§6.3 运行形态与 §8.3 槽位模型 · 坐席池：§6.2 状态机 · 调度策略：§6.3 两策略与三叠加判据 · 容量与弹性：§8.3 槽位管理、§12.1 连续性 SLO · 通道与模型：§3/§4/§7.1 · 台账：§12.2 与 §4.1 落点五 · 请求监控：§4.1 请求级明细 · 告警：§6.2 403 分类与 §12.3 · 接入方与 APIKey：§4.2 职责边界、§4.3 多实例鉴权。
   所有数字为演示假数据；seat-router / seat-agent / 台账落库尚未开发（M4），本原型用于在开发前对齐功能理解。
 </footer>
 
