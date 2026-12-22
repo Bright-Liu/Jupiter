@@ -222,6 +222,22 @@ describe('POST /ledger/v1/snapshots forbidden payload fields', () => {
     // 拒绝的请求一律未落库
     expect(await countSnapshots()).toBe(0);
   });
+
+  it('rejects forbidden keys nested inside objects and arrays (deep recursion)', async () => {
+    // 递归拒键覆盖非顶层形态：嵌套对象、数组元素、双重嵌套。
+    const nested = {
+      usage: { detail: { employee_email: 'employee-b@example.com' } },
+      items: [{ note: 'ok' }, { employee_amount: '0.9526' }],
+      deep: { list: [{ inner: { new_api_token: 'sk-nested-value' } }] },
+    };
+    const response = await post(snapshotBody({ identity_id: 'snap-forbidden-nested', payload: nested }));
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.code).toBe('invalid_parameter');
+    expect(response.body).not.toContain('employee-b@example.com');
+    expect(response.body).not.toContain('0.9526');
+    expect(response.body).not.toContain('sk-nested-value');
+    expect(await countSnapshots()).toBe(0);
+  });
 });
 
 describe('GET /ledger/v1/snapshots role boundary', () => {
