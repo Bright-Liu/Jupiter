@@ -28,7 +28,7 @@ try {
   const config = loadConfig(process.env);
   const logger = createPinoLogger();
   const metrics = new ServiceMetrics();
-  const pool = await createDb({ databaseUrl: config.databaseUrl });
+  const pool = await createDb({ databaseUrl: config.databaseUrl }, logger);
   const audit = new AuditRepository(pool);
   const callerService = new CallerService({
     pool,

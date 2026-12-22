@@ -26,13 +26,34 @@ export interface MigrationStatus {
 }
 
 /**
+ * Pool 事件日志的最小结构面（pino.Logger 结构性满足，测试可注入桩）。
+ * 只需要 warn：pool 层的连接错误是环境故障信号，不升级为 error。
+ */
+export interface PoolEventLogger {
+  warn: (fields: Record<string, unknown>, message: string) => void;
+}
+
+/**
  * 创建平台连接池并完成一次连通性验证。
  * search_path 由 onConnect 在每个新连接上固定，业务查询无需再写 schema 前缀。
+ *
+ * C1（Task 10 演练第 5 项）：pg 约定「空闲」客户端的连接错误以 'error' 事件冒泡到
+ * Pool（查询中的客户端错误沿该查询的 Promise 拒绝，不经此事件，故不会在这里被吞）。
+ * 无监听者时 Node 按未处理 'error' 事件直接崩溃退出——PG 维护重启、故障转移、网络闪断
+ * 都会触发。监听器把事件降级为结构化 warn（经调用方日志管道脱敏，不含连接串），
+ * 死连接由 pg-pool 移出，后续查询按需新建连接；PG 不可达时查询失败沿 Promise 拒绝，
+ * 由准入层转 503 fail closed（既有路径），进程不再需要重启。
  */
-export async function createDb(config: Pick<AppConfig, 'databaseUrl'>): Promise<Pool> {
+export async function createDb(
+  config: Pick<AppConfig, 'databaseUrl'>,
+  logger?: PoolEventLogger
+): Promise<Pool> {
   const pool = new Pool({
     connectionString: config.databaseUrl,
     onConnect: (client) => client.query(SEARCH_PATH_SQL),
+  });
+  pool.on('error', (error) => {
+    logger?.warn({ err: error }, 'postgres pool client error');
   });
   // 立即建立第一条连接：验证数据库可达，同时让 onConnect 的 search_path 设置生效。
   await pool.query('SELECT 1');

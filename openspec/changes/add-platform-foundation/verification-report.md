@@ -5,7 +5,7 @@
 - 镜像：`seat-router:test`（本 change 构建，非 root、Node v22.24.0、含三个准入 lua 脚本）
 - 拓扑：实例 A（镜像，宿主端口 3100）、实例 B（镜像，宿主端口 3102）、实例 C（演练 harness：导入 `services/seat-router/dist` 编译产物组装，推理 handler 改为永久悬挂，宿主端口 3103）。三者共享同一 PostgreSQL 16 与 Redis 7（`services/seat-router/compose.yaml` 容器）。
 - C 实例说明：生产镜像的推理路由是 501 即时返回，无法长时间持有并发租约；按 brief「可用镜像跑或 tsx 直起」的口径，用 dist 产物加悬挂 handler 造一个可持有租约的副本，仅作演练工具，不入库、不改任何 src/ 代码。
-- 总结论：五项中四项通过；**PG 故障 fail closed 一项发现 Critical 缺陷**——已建立的 PG 连接被服务端终止（如 `docker stop`、PG 维护重启、故障转移）时进程整体崩溃退出（详见第 6 节），规格「依赖恢复后就绪检查自动恢复、无需重启服务」在该故障形态下不成立。该缺陷未修（任务纪律：不动业务代码，原样上报），需 fix round 处理。
+- 总结论：五项中四项通过；PG 故障 fail closed 一项初跑发现 Critical 缺陷 C1（已建立的 PG 连接被服务端终止时进程崩溃，见第 6 节）。**C1 已由 fix round 1 修复（`fix: pg Pool 挂 error 监听防连接错误炸进程`）：pg Pool 挂 error 监听降级为结构化 warn，回归测试与镜像复跑均通过，第 5 项现判「通过」**（修复后证据见第 5 节复跑记录）。
 
 ## 1. RPM 竞争（限额跨实例生效）— 通过
 
@@ -46,14 +46,27 @@
 | 实际 | ① 两响应头均为 `drill-fixed-req-id-2026`；② 两响应头与 body.request_id 均为 `req_f8e0977c-6d62-4fa9-b46a-cefe33344818`；③ 响应头为生成的 `req_ccac40ad-…`，未回显非法值 |
 | 结论 | 通过。多实例下关联 ID 行为一致，满足「错误响应也带关联 ID」（演练各步 429/401/503 响应体均含 request_id，与请求日志 correlation_id 可互查） |
 
-## 5. PG 故障 fail closed — **未通过（Critical 缺陷 C1）**
+## 5. PG 故障 fail closed — 初跑未通过（C1），fix round 1 修复后复跑通过
 
 | 项 | 内容 |
 | :--- | :--- |
 | 命令 | `docker stop seat-router-postgres` → 观察 A/B 实例 → `docker start seat-router-postgres` → 重启容器 |
 | 预期（spec「PostgreSQL 不可用」+「健康检查与就绪状态」） | 进程存活：`/health/live` 200、`/health/ready` 503（postgres=unavailable）；模型请求 503 `admission_store_unavailable` 带 `Retry-After`；PG 恢复后同一进程 ready 自动回 200，无需重启 |
 | 实际 | **两个实例（A、B）在 PG 连接被终止后数秒内进程崩溃退出（exit code 1）**，全部端口不可达（curl `http_code=000`），既没有 503 响应也没有 live 200 |
-| 结论 | **未通过**。fail closed 的「不默默放行」方向未被打穿（进程死了不可能放行），但规格承诺的 503 响应语义与「无需重启」的自愈均不成立。详见第 6 节根因 |
+| 结论 | **初跑未通过**（缺陷 C1，详见第 6 节）。fail closed 的「不默默放行」方向未被打穿（进程死了不可能放行），但规格承诺的 503 响应语义与「无需重启」的自愈均不成立 |
+
+### 复跑记录（fix round 1 修复后，判「通过」）
+
+修复镜像重建后用单实例（`seat-router-c1fix`，宿主端口 3104）复跑同一序列，命令、预期、实际逐项如下：
+
+| 步骤 | 命令 | 预期 | 实际 |
+| :--- | :--- | :--- | :--- |
+| 基线 | `docker run` 修复镜像 + 真实 caller/key 发模型请求 | ready 200、请求 501 | `baseline_ready=200`、`model_baseline=501` |
+| 停 PG | `docker stop seat-router-postgres` | live 200、ready 503、模型请求 503 + Retry-After、容器不退出 | `ready=503 live=200`；响应体 `code: admission_store_unavailable`、`HTTP/1.1 503`、`retry-after: 5`；容器 `Up (healthy)` 全程未重启 |
+| 恢复 PG | `docker start seat-router-postgres` | 同一进程 ready 回 200、请求回 501，无需重启 | `ready_recovered=200`、`model_recovered=501`，容器无重启 |
+| 日志 | `docker logs` | pool 连接错误落结构化 warn、无连接串泄漏 | 2 条 `postgres pool client error` warn（`err.message: terminating connection due to administrator command`，即 FATAL 57P01）；日志全文无 `postgres://` 命中 |
+
+自动化回归：`test/integration/pg-pool-resilience.test.ts` 2 用例（TCP 代理切断三段流：崩溃点存活 → 503 fail closed → 同端口恢复后同进程自愈；`pg_terminate_backend` FATAL 57P01 精确路径存活并立即恢复），TDD 先 RED（2 用例失败、2 个未处理 'error' 事件，序列化错误 `severity: FATAL, code: 57P01` 与演练崩溃同源）后 GREEN。
 
 补强证据（fail closed 其余路径均正常）：
 
@@ -61,14 +74,13 @@
 - **启动期 fail closed（PG 不可达）**：PG 地址不可达时新起实例，进程拒绝启动：exit code 1，日志 `seat-router 启动失败 Error: connect ECONNREFUSED …:5499`。
 - **编排器拉起恢复**：PG 恢复 + 容器重启后 ready 200、有效 key 请求恢复 501。崩溃场景下恢复依赖容器重启（HEALTHCHECK 会转 unhealthy，配合编排器 restart 策略可自动拉起），但这是缺陷兜底而非规格行为。
 
-## 6. 缺陷 C1：已建立的 PG 连接被终止时进程崩溃（Critical，未修）
+## 6. 缺陷 C1：已建立的 PG 连接被终止时进程崩溃（Critical）— fix round 1 已修复
 
 - **现象**：`docker stop seat-router-postgres`（向 PG 发 SIGTERM，PG 以 FATAL 57P01 `terminating connection due to administrator command` 断开所有客户端连接）后约 1 秒，所有 seat-router 实例进程崩溃退出。
 - **根因（崩溃堆栈实证）**：`node:events` 抛 `throw er; // Unhandled 'error' event`，`Emitted 'error' event on BoundPool instance`，来源 `pg-pool/index.js idleListener`。`src/db/client.ts` 的 `createDb` 创建 Pool 后没有挂 `pool.on('error', …)` 监听；pg 约定空闲客户端的连接错误会以 'error' 事件形式冒泡到 Pool，无监听者即进程崩溃。
 - **为什么集成测试没拦住**：现有 PG 故障用例注入的是查询级失败（让 `pool.query` 抛错，走 503 转换路径）；「已建立的空闲连接被服务端杀掉」这条 TCP 级路径没有用例。Redis 侧同类问题在 Task 6 已用 no-op 监听防住（`createAdmissionRedis` 必挂 error 监听），PG 侧漏配。
-- **规格影响**：`specs/platform-operations`「健康检查与就绪状态」场景「依赖恢复」（不需要重启服务）不成立；`specs/caller-access`「PostgreSQL 不可用」场景的 503 响应语义（错误体 + Retry-After）在该故障形态下无法送达。真实生产中 PG 维护重启、故障转移、网络闪断都会触发此路径。
-- **修复方向（供 fix round 参考，本席未改代码）**：`createDb` 给 Pool 挂 `pool.on('error', (err) => logger.warn(...))`（与 Redis 的 no-op/结构化日志监听同构），并补一条真实杀连的回归测试（如集成测试里 `SELECT pg_terminate_backend(...)` 杀掉空闲连接后断言进程存活、ready 503、恢复后 200）。
-- **演练期间该缺陷共复现两次**（第二次为取启动期证据再次停 PG），行为一致，确定性缺陷而非偶发。
+- **规格影响（初跑时）**：`specs/platform-operations`「健康检查与就绪状态」场景「依赖恢复」（不需要重启服务）不成立；`specs/caller-access`「PostgreSQL 不可用」场景的 503 响应语义（错误体 + Retry-After）在该故障形态下无法送达。真实生产中 PG 维护重启、故障转移、网络闪断都会触发此路径。
+- **fix round 1 修复（2026-12-22）**：`createDb` 增加可选 `PoolEventLogger` 并挂 `pool.on('error')`，事件降级为结构化 warn（走 pino 脱敏管道，实测日志无连接串）；`server.ts` 注入 logger。只兜底空闲客户端错误——查询中的错误沿该查询的 Promise 拒绝进入既有 503 路径，不会被此监听吞掉。TDD：`test/integration/pg-pool-resilience.test.ts` 2 用例先 RED（2 个未处理 'error' 事件、FATAL 57P01 与演练崩溃同源）后 GREEN；全量回归 unit 176/176、integration 169/169（+1 文件 +2 用例）、typecheck 零错误。镜像重建后按第 5 节复跑记录通过，第 5 项改判通过。
 
 ## 7. 演练环境清理
 

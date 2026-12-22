@@ -3,7 +3,7 @@
 - 日期：2026-12-22
 - 覆盖范围：`specs/caller-access/spec.md` 与 `specs/platform-operations/spec.md` 的全部 Requirement 与 Scenario，逐条对应自动化测试（精确到文件与用例名）或标注外部验收。
 - 复核方式：在 `services/seat-router/` 执行 `npm test`（单元 176 通过）与 `DATABASE_URL=… REDIS_URL=… npm run test:integration`（集成 167 通过）；多副本演练见同目录 `verification-report.md`。
-- 标记约定：「通过」= 自动化测试覆盖且全量检查通过；「E6 外部验收」= 需要真实 New API 现场环境，属实施计划 Task 11 / tasks 第 8 组，尚未执行，未标通过；「C1 缺陷」= 演练发现的已知缺陷，详见 verification-report.md 第 6 节。
+- 标记约定：「通过」= 自动化测试覆盖且全量检查通过；「E6 外部验收」= 需要真实 New API 现场环境，属实施计划 Task 11 / tasks 第 8 组，尚未执行，未标通过。「C1 缺陷」（演练发现的 PG Pool 无 error 监听导致连接被杀时进程崩溃）已由 fix round 1 修复并补回归测试，相关行已按修复后结论标注，缺陷细节见 verification-report.md 第 6 节。
 
 ## caller-access spec
 
@@ -83,7 +83,7 @@
 | Scenario | 追踪 | 结果 |
 | :--- | :--- | :--- |
 | Redis 不可用 | `rpm-limiter.test.ts`「存储抛错：503 admission_store_unavailable + Retry-After: 5，不调用下游」；`concurrency-limiter.test.ts`「真实 Redis 不可达：acquire 快速失败」；`admission-pipeline.test.ts`「Redis 断开 → 503；同一进程重连 → 恢复」；`verification-report.md` §5（镜像实例实测 503 + 自愈） | 通过 |
-| PostgreSQL 不可用 | `caller-auth.test.ts`「503 admission_store_unavailable：鉴权库不可达时拒绝并携带 Retry-After」；`admission-pipeline.test.ts`「PG 查询失败（注入）→ 503…恢复后无需重启」「PG 真实不可达 → 503 快速返回」 | 通过（查询级/启动期）；**C1 缺陷**：已建立连接被服务端终止（PG 维护重启）时进程崩溃，见 `verification-report.md` §6，待 fix round |
+| PostgreSQL 不可用 | `caller-auth.test.ts`「503 admission_store_unavailable：鉴权库不可达时拒绝并携带 Retry-After」；`admission-pipeline.test.ts`「PG 查询失败（注入）→ 503…恢复后无需重启」「PG 真实不可达 → 503 快速返回」；`pg-pool-resilience.test.ts` 2 用例（连接被杀不崩溃 → 503 fail closed → 同进程自愈） | 通过（含 fix round 1 补的 TCP 级回归；镜像复跑见 verification-report.md §5） |
 
 ## platform-operations spec
 
@@ -123,8 +123,8 @@
 
 | Scenario | 追踪 | 结果 |
 | :--- | :--- | :--- |
-| 进程存活但依赖故障 | `test/integration/health.test.ts`「Redis 故障注入：live 仍 200、ready 503」「PG 故障注入」「PG 与 Redis 同时故障：ready 503，live 不受影响」；`verification-report.md` §5 实测 | 通过（PG TCP 级断连受 C1 缺陷影响，见下） |
-| 依赖恢复 | `health.test.ts`「恢复后同一进程 ready 回 200，无需重启」（注入式）；Redis 真实断连恢复实测同结论 | 通过（Redis 路径实测；PG 连接被杀场景受 C1 缺陷影响） |
+| 进程存活但依赖故障 | `test/integration/health.test.ts`「Redis 故障注入：live 仍 200、ready 503」「PG 故障注入」「PG 与 Redis 同时故障：ready 503，live 不受影响」；`pg-pool-resilience.test.ts`（PG TCP 级断连进程存活）；`verification-report.md` §5 复跑实测 | 通过 |
+| 依赖恢复 | `health.test.ts`「恢复后同一进程 ready 回 200，无需重启」（注入式）；Redis 真实断连恢复实测同结论；`pg-pool-resilience.test.ts` 同进程自愈用例 | 通过（Redis 与 PG 两条路径均有实测） |
 | （MUST）503 响应不含连接串/密码/堆栈 | `health.test.ts`「就绪检查 503 响应体不含连接串、密码、错误消息或堆栈」 | 通过 |
 
 ### Requirement: 可观测与敏感信息保护
