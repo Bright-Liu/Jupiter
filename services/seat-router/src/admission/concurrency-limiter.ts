@@ -36,17 +36,29 @@ export interface ConcurrencyLimiterLike {
 }
 
 /**
+ * 限制器事件日志的最小面：只声明用到的 warn（结构化对象 + 事件名）。
+ * pino Logger 满足该结构；测试注入捕获桩。缺省时吞错路径退回静默（仅 TTL 兜底），
+ * 生产装配（server.ts）必须传入，满足 Task 7 评审 M3「release/renew 吞错补 warn」交接项。
+ */
+export interface LimiterEventLogger {
+  warn(obj: object, msg: string): void;
+}
+
+/**
  * 基于 Redis hash 租约的并发限制器。
  *
  * leaseId 由本类内部生成（不可预测的随机 UUID），绝不接受调用方传入：
  * correlationId 等客户端可控 ID 可被重放，若当 field，同一 ID 反复准入只会重写同一 field，
  * HLEN 恒小，接入方即可整窗绕过并发上限（Task 6 评审 C1 的同型漏洞）。
  * TTL 与心跳间隔可注入，仅为测试验证崩溃回收与续期；生产使用默认值。
+ * logger 可注入（Task 8）：release 与续期的失败路径补 warn 级结构化日志
+ * （含 caller_id 与 lease_id，均为非秘密标识），消除「静默吞错只能靠 429 症状反推」。
  */
 export class ConcurrencyLimiter implements ConcurrencyLimiterLike {
   private readonly redis: Pick<AdmissionRedis, 'concurrencyAcquire' | 'concurrencyRenew' | 'hdel'>;
   private readonly leaseTtlMs: number;
   private readonly renewIntervalMs: number;
+  private readonly logger?: LimiterEventLogger;
 
   constructor(deps: {
     redis: Pick<AdmissionRedis, 'concurrencyAcquire' | 'concurrencyRenew' | 'hdel'>;
@@ -54,10 +66,13 @@ export class ConcurrencyLimiter implements ConcurrencyLimiterLike {
     leaseTtlMs?: number;
     /** 心跳续期间隔（毫秒），默认 60 秒。 */
     renewIntervalMs?: number;
+    /** 结构化事件日志（脱敏管道由 redact.ts 统一负责）。 */
+    logger?: LimiterEventLogger;
   }) {
     this.redis = deps.redis;
     this.leaseTtlMs = deps.leaseTtlMs ?? CONCURRENCY_LEASE_TTL_MS;
     this.renewIntervalMs = deps.renewIntervalMs ?? CONCURRENCY_RENEW_INTERVAL_MS;
+    this.logger = deps.logger;
   }
 
   private key(callerId: string): string {
@@ -102,14 +117,28 @@ export class ConcurrencyLimiter implements ConcurrencyLimiterLike {
 
   /**
    * 释放租约（幂等：HDEL 不存在的 field 返回 0，不报错）。
-   * 失败不向调用方抛错——快速重试一次后放弃，漏释放的租约由 TTL 兜底回收。
+   * 失败不向调用方抛错——快速重试一次后放弃并记录 warn（Task 7 评审 M3 交接项），
+   * 漏释放的租约由 TTL 兜底回收；日志只含 caller_id/lease_id 等非秘密标识。
    */
   async release(callerId: string, leaseId: string): Promise<void> {
     const key = this.key(callerId);
     try {
       await this.redis.hdel(key, leaseId);
-    } catch {
-      await this.redis.hdel(key, leaseId).catch(() => undefined);
+    } catch (firstError) {
+      try {
+        await this.redis.hdel(key, leaseId);
+      } catch (retryError) {
+        // 重试后仍失败：登记 warn 后放弃（漏释放由 TTL 兜底），不反向引爆已结束的响应。
+        this.logger?.warn(
+          {
+            caller_id: callerId,
+            lease_id: leaseId,
+            err: retryError,
+            first_error: firstError instanceof Error ? firstError.message : String(firstError),
+          },
+          'concurrency lease release failed after retry; lease will be reclaimed by TTL'
+        );
+      }
     }
   }
 
@@ -130,7 +159,15 @@ export class ConcurrencyLimiter implements ConcurrencyLimiterLike {
         .then((renewed) => {
           if (renewed !== 1) stop();
         })
-        .catch(() => stop());
+        .catch((error: unknown) => {
+          // 续期命令失败：design §6「续期失败让请求尽快终止」——停心跳，租约最迟在 TTL 内
+          // 过期，不会留下无主租约被复用；warn 结构化登记（Task 7 评审 M3 交接项）。
+          stop();
+          this.logger?.warn(
+            { caller_id: callerId, lease_id: leaseId, err: error },
+            'concurrency lease renew failed; heartbeat stopped, lease expires via TTL'
+          );
+        });
     }, this.renewIntervalMs);
     // 心跳不能阻止进程退出（测试与优雅关停都不该被残留定时器拖住）。
     timer.unref();

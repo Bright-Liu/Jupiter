@@ -1,16 +1,28 @@
 import Fastify from 'fastify';
 
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import type { AdmissionHook } from './admission/pipeline.js';
 import { correlationHook, generateCorrelationId } from './correlation.js';
+import { registerHealthRoutes, type HealthCheckers } from './health/routes.js';
 import { AppError } from './errors.js';
+import { attachRequestObservability, registerMetricsRoute, type ServiceMetrics } from './observability/metrics.js';
 
 /**
  * 统一错误响应体：OpenAI 兼容的 error 对象，含稳定错误码、可读消息与关联 ID。
  * 非计划内错误统一按 500 `internal_error` 返回，绝不透出堆栈或内部细节。
+/**
  * 服务端框架自身错误（如 404）的一期处理同样走这里；细分留给后续任务。
+ * 稳定错误码同时写入请求上下文（rejectionCode），供请求可观测钩子在日志中记录失败原因
+ * （specs/platform-operations「鉴权失败日志」场景：关联 ID、来源 IP、失败原因与时间）。
  */
+declare module 'fastify' {
+  interface FastifyRequest {
+    /** 本次请求被拒的稳定错误码；仅在错误处理器接管过时存在。 */
+    rejectionCode?: string;
+  }
+}
+
 export function errorHandler(error: unknown, request: FastifyRequest, reply: FastifyReply): void {
   const requestId = request.correlationId ?? generateCorrelationId();
   const appError = error instanceof AppError ? error : undefined;
@@ -44,6 +56,8 @@ export function errorHandler(error: unknown, request: FastifyRequest, reply: Fas
       request_id: requestId,
     },
   };
+  // 拒绝归因：请求可观测钩子据此在请求日志中记录失败原因（错误码不含任何请求内容）。
+  request.rejectionCode = code;
 
   if (appError?.retryAfter !== undefined) {
     reply.header('retry-after', String(Math.trunc(appError.retryAfter)));
@@ -55,12 +69,31 @@ export function errorHandler(error: unknown, request: FastifyRequest, reply: Fas
   void reply.status(statusCode).send(body);
 }
 
-/** 组装 Fastify 应用：先挂关联 ID 钩子，再挂错误处理器与路由。 */
-export function buildApp(): FastifyInstance {
-  const app = Fastify({ logger: false });
+/** buildApp 装配选项：全部缺省时行为与既有单测预期一致（无日志输出、ready fail closed）。 */
+export interface BuildAppOptions {
+  /** pino 日志实例（redact.ts 工厂产出，脱敏管道内置）；缺省保持静默（logger:false）。 */
+  logger?: FastifyBaseLogger;
+  /** 健康检查依赖探针；缺省时 /health/ready 恒 503（fail closed，见 health/routes.ts）。 */
+  health?: HealthCheckers;
+  /** 指标注册表；提供时注册 /metrics 与请求可观测钩子（请求日志 + 指标埋点）。 */
+  metrics?: ServiceMetrics;
+}
+
+/** 组装 Fastify 应用：先挂关联 ID 钩子，再挂错误处理器、健康检查与路由。 */
+export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
+  const app = Fastify({
+    // 一期默认静默；注入 logger 时关闭 Fastify 自带的 req/res 逐请求日志，
+    // 请求日志由 attachRequestObservability 的 onResponse 钩子统一输出（带 caller_id 与关联 ID）。
+    loggerInstance: options.logger,
+    disableRequestLogging: options.logger !== undefined,
+  });
   app.addHook('onRequest', correlationHook);
   app.setErrorHandler(errorHandler);
-  app.get('/health/live', async () => ({ status: 'ok' }));
+  registerHealthRoutes(app, options.health);
+  if (options.metrics) {
+    registerMetricsRoute(app, options.metrics);
+    attachRequestObservability(app, { metrics: options.metrics, logger: options.logger });
+  }
   return app;
 }
 

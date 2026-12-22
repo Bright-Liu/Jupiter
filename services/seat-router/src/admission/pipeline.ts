@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { assertModelAllowed } from './model-access.js';
 import type { ConcurrencyLimiterLike } from './concurrency-limiter.js';
 import { AppError } from '../errors.js';
+import type { ServiceMetrics } from '../observability/metrics.js';
 import type { CallerAuthHook } from '../auth/caller-auth.js';
 import type { RpmConsumer } from './rpm-limiter.js';
 import { createRpmGuardHook } from './rpm-limiter.js';
@@ -31,6 +32,8 @@ declare module 'fastify' {
     concurrencyLease?: { callerId: string; leaseId: string };
     /** 心跳停止函数；响应结束时与释放一并调用。 */
     concurrencyHeartbeatStop?: () => void;
+    /** 通过模型授权的模型名；请求可观测钩子据此计入模型请求指标（未过准入时缺省）。 */
+    admittedModel?: string;
   }
 }
 
@@ -41,6 +44,8 @@ export interface AdmissionDeps {
   rpmLimiter: RpmConsumer;
   /** 并发租约限制器（Task 7，共享 Redis hash 租约）。 */
   concurrency: ConcurrencyLimiterLike;
+  /** 指标注册表（Task 8）：并发租约建立/释放时维护 caller 并发仪表；缺省不埋点。 */
+  metrics?: Pick<ServiceMetrics, 'concurrencyUp' | 'concurrencyDown'>;
 }
 
 /** 完整准入 preHandler 的形态；推理路由以 `{ preHandler: admission }` 挂载。 */
@@ -68,10 +73,15 @@ async function modelAuthGuard(request: FastifyRequest, _reply: FastifyReply): Pr
     throw new AppError('request model is not authorized for this caller', { code: 'model_not_allowed' });
   }
   assertModelAllowed(model, request.callerModelPatterns ?? []);
+  // 授权通过即记录模型名：请求可观测钩子据此在响应结束时计入模型请求指标。
+  request.admittedModel = model;
 }
 
-/** 创建租约释放器（幂等）：停止心跳 → HDEL → 清空请求上下文。 */
-function createLeaseReleaser(concurrency: ConcurrencyLimiterLike) {
+/** 创建租约释放器（幂等）：停止心跳 → HDEL → 清空请求上下文 → 并发仪表减一。 */
+function createLeaseReleaser(
+  concurrency: ConcurrencyLimiterLike,
+  metrics?: Pick<ServiceMetrics, 'concurrencyDown'>
+) {
   return async function releaseRequestLease(request: FastifyRequest): Promise<void> {
     // 先停心跳再释放，缩小「续期与释放竞争」的时间窗；续期脚本自身的 HEXISTS 校验兜底。
     request.concurrencyHeartbeatStop?.();
@@ -80,14 +90,16 @@ function createLeaseReleaser(concurrency: ConcurrencyLimiterLike) {
     request.concurrencyLease = undefined;
     if (!lease) return;
     await concurrency.release(lease.callerId, lease.leaseId);
+    // 只有确认本请求持有租约才减一：释放器的幂等保证仪表不会因多钩子触发而重复扣减。
+    metrics?.concurrencyDown(lease.callerId);
   };
 }
 
 /** 创建完整准入钩子：caller auth → model auth → RPM → concurrency，顺序即拒绝优先级。 */
 export function createAdmissionHook(deps: AdmissionDeps): AdmissionHook {
-  const { callerAuth, concurrency } = deps;
+  const { callerAuth, concurrency, metrics } = deps;
   const rpmGuard = createRpmGuardHook({ consumer: deps.rpmLimiter });
-  const releaseRequestLease = createLeaseReleaser(concurrency);
+  const releaseRequestLease = createLeaseReleaser(concurrency, metrics);
 
   return async function admissionHook(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     // 1. caller auth（Bearer 鉴权、key/caller 状态、来源 IP）。错误语义由 callerAuthHook 负责。
@@ -114,6 +126,8 @@ export function createAdmissionHook(deps: AdmissionDeps): AdmissionHook {
       }
       request.concurrencyLease = { callerId: caller.callerId, leaseId: result.leaseId };
       request.concurrencyHeartbeatStop = concurrency.startHeartbeat(caller.callerId, result.leaseId);
+      // 并发仪表加一：本进程视角的在途回合数（多副本部署时各副本各自累计，Prometheus 侧求和）。
+      metrics?.concurrencyUp(caller.callerId);
     } catch (error) {
       if (error instanceof AppError) throw error;
       // Redis 不可达/超时等基础设施故障：拒绝新请求（503），绝不降级放行。
@@ -131,6 +145,8 @@ export function createAdmissionHook(deps: AdmissionDeps): AdmissionHook {
 /**
  * 挂载并发租约的生命周期钩子（实例级，闭包持有并发限制器）：对没有租约的请求
  * （健康检查、被拒请求、管理 API）是一次 O(1) 的空检查，不产生 Redis 调用。
+ * 传入 metrics 时在确认租约存在的释放路径上维护 caller 并发仪表（与 admissionHook
+ * 共用同一个幂等释放器，重复触发不会重复扣减）。
  *
  * - onResponse：正常响应结束（含 501 占位、错误响应已发送的情形）。
  * - onError：handler 或下游钩子抛错；错误响应随后仍会触发 onResponse，release 幂等。
@@ -138,8 +154,12 @@ export function createAdmissionHook(deps: AdmissionDeps): AdmissionHook {
  *   请求体已读完的断开由 admissionHook 里挂在 reply.raw 上的 close 监听兜住；
  *   两条路径都收敛到同一个幂等释放器，重复调用无副作用。
  */
-export function attachLeaseReleaseHooks(app: FastifyInstance, concurrency: ConcurrencyLimiterLike): void {
-  const releaseRequestLease = createLeaseReleaser(concurrency);
+export function attachLeaseReleaseHooks(
+  app: FastifyInstance,
+  concurrency: ConcurrencyLimiterLike,
+  metrics?: Pick<ServiceMetrics, 'concurrencyDown'>
+): void {
+  const releaseRequestLease = createLeaseReleaser(concurrency, metrics);
 
   app.addHook('onResponse', releaseRequestLease);
   app.addHook('onError', releaseRequestLease);

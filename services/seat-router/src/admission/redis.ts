@@ -10,7 +10,7 @@ import { Redis } from 'ioredis';
  *   保证存储故障时 fail closed 快速返回 503，而不是把请求压在队列里。
  * - 断线按退避自动重连：存储恢复后同一进程无需重启即可继续处理请求（spec 场景）。
  * - 连接层 error 事件由工厂兜底：连接错误经由命令拒绝向上传递（由准入层转 503），
- *   不允许无人监听的 error 事件击穿进程；结构化日志随 Task 8 的可观测性任务接入。
+ *   不允许无人监听的 error 事件击穿进程；结构化日志经可选 logger 接入（Task 8）。
  */
 
 /** RPM 滑动窗口脚本内容；脚本本体是 src/admission/scripts/rpm.lua（评审与运维查看的唯一来源）。
@@ -43,8 +43,15 @@ export interface AdmissionRedis extends Redis {
   concurrencyRenew(key: string, ...args: (string | number)[]): Promise<number>;
 }
 
-/** 创建准入 Redis 客户端并注册 Lua 脚本命令。 */
-export function createAdmissionRedis(url: string): AdmissionRedis {
+/**
+ * 创建准入 Redis 客户端并注册 Lua 脚本命令。
+ *
+ * logger（Task 8 交接项）：连接层 error 事件以 warn 级结构化日志登记（事件对象经
+ * redact 管道脱敏），消除 Task 6 的 no-op 吞错监听。未传 logger 时保留 no-op 监听——
+ * ioredis 约定 error 事件必须有监听者，否则击穿进程；测试环境多为故意断连注入，
+ * 静默即可，生产装配（server.ts）必须传入 logger。
+ */
+export function createAdmissionRedis(url: string, logger?: { warn(obj: object, msg: string): void }): AdmissionRedis {
   const redis = new Redis(url, {
     commandTimeout: 200,
     enableOfflineQueue: false,
@@ -54,7 +61,10 @@ export function createAdmissionRedis(url: string): AdmissionRedis {
   redis.defineCommand('rpmConsume', { numberOfKeys: 1, lua: RPM_LUA });
   redis.defineCommand('concurrencyAcquire', { numberOfKeys: 1, lua: CONCURRENCY_LUA });
   redis.defineCommand('concurrencyRenew', { numberOfKeys: 1, lua: CONCURRENCY_RENEW_LUA });
-  redis.on('error', () => undefined);
+  // error 事件必须有监听者（ioredis 契约）；有 logger 时结构化登记，无 logger 时保持静默。
+  redis.on('error', (error: Error) => {
+    logger?.warn({ err: error }, 'redis connection error');
+  });
   return redis as AdmissionRedis;
 }
 

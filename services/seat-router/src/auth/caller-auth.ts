@@ -32,7 +32,11 @@ import { AppError } from '../errors.js';
 /** 成功后写入请求上下文的接入方身份。 */
 declare module 'fastify' {
   interface FastifyRequest {
-    /** 命中的接入方记录（状态已校验为 enabled）。 */
+    /**
+     * 命中的接入方记录。callerAuth 成功返回时状态已校验为 enabled；
+     * 校验失败而抛错的路径（key 过期、停用、来源拒绝）也可能携带身份，仅供
+     * 可观测归因（拒绝指标按 caller_id 分类），下游准入钩子在抛错后不会运行。
+     */
     caller?: CallerRecord;
     /** 命中的 APIKey 的 key_id（UUID，非秘密）。 */
     apiKeyId?: string;
@@ -96,6 +100,11 @@ export function createCallerAuthHook(deps: CallerAuthDeps): CallerAuthHook {
       const caller = await callers.findById(record.callerId);
       // key 必有所属 caller（外键保证）；查不到属于数据异常，同样 fail closed 按 401 处理。
       if (!caller) throw invalidKey();
+      // 身份命中即挂载（早于状态/来源校验）：401 过期、403 停用、403 来源拒绝等拒绝路径
+      // 也需要按 caller_id 归因（spec「按接入方查看拒绝指标」）。这些路径随抛错终止，
+      // 下游钩子不会运行；能消费 caller 的生产路径都在全部校验通过之后。
+      request.caller = caller;
+      request.apiKeyId = record.keyId;
       if (caller.status !== 'enabled') {
         throw new AppError('caller is disabled', { code: 'caller_disabled' });
       }
@@ -110,8 +119,7 @@ export function createCallerAuthHook(deps: CallerAuthDeps): CallerAuthHook {
       // 最近使用时间：每 key 每分钟最多一次（仓库内节流）。统计性质的写入，失败不阻断模型流量。
       await keys.touchLastUsed(record.keyId, new Date()).catch(() => undefined);
 
-      request.caller = caller;
-      request.apiKeyId = record.keyId;
+      request.callerModelPatterns = modelPatterns;
       request.callerModelPatterns = modelPatterns;
     } catch (error) {
       if (error instanceof AppError) throw error;

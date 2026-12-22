@@ -184,23 +184,46 @@ describe('ConcurrencyLimiter.startHeartbeat（Step 2：续期与停止）', () =
     await closeAdmissionRedis(redis);
   });
 
-  it('心跳续期让租约跨多个 TTL 存活；stop 之后的 TTL 内名额释放', async () => {
-    const limiter = new ConcurrencyLimiter({ redis, leaseTtlMs: 200, renewIntervalMs: 60 });
+  it('心跳续期让租约跨多个 TTL 存活；stop 之后的 TTL 内名额释放（余量 5 倍，Task 7 评审 M5）', async () => {
+    // TTL 500ms / 间隔 100ms：事件循环停顿 500ms 内不误报（评审 M5：原 200/60 余量 3.3 倍偏薄）。
+    const limiter = new ConcurrencyLimiter({ redis, leaseTtlMs: 500, renewIntervalMs: 100 });
     const acquired = await limiter.acquire('conc-hb', 1);
     if (!acquired.allowed) throw new Error('acquire should be allowed');
 
     const stop = limiter.startHeartbeat('conc-hb', acquired.leaseId);
-    // 600ms ≈ 3 个 TTL：没有续期的话租约早已过期清理；有心跳则名额始终被占用。
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    // 1500ms ≈ 3 个 TTL：没有续期的话租约早已过期清理；有心跳则名额始终被占用。
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
     await expect(limiter.acquire('conc-hb', 1)).resolves.toEqual({
       allowed: false,
       retryAfter: expect.any(Number),
     });
 
     stop();
-    // 停止心跳后，最后一次续期写入的 TTL（200ms）到期，名额释放。
+    // 停止心跳后，最后一次续期写入的 TTL（500ms）到期，名额释放。
     await waitFor(async () => (await redis.hlen('seat:conc:conc-hb')) === 0, { timeoutMs: 3_000 });
     await expect(limiter.acquire('conc-hb', 1)).resolves.toEqual({ allowed: true, leaseId: expect.any(String) });
+  });
+
+  it('混合场景：崩溃租约与存活租约同键共存，字段级过期清理回收崩溃名额（Task 7 评审 M2）', async () => {
+    // limiter A：短 TTL 且无心跳（模拟持有租约的进程崩溃，键级 TTL 不会到期，因为 limiter B
+    // 的心跳持续刷新整个键的 TTL）；limiter B：正常心跳。验收的是 concurrency.lua 的
+    // 字段级过期清理分支：崩溃租约的 field 被下一次准入脚本 HDEL，名额被回收。
+    const crashed = new ConcurrencyLimiter({ redis, leaseTtlMs: 300, renewIntervalMs: 60_000 });
+    const alive = new ConcurrencyLimiter({ redis, leaseTtlMs: 5_000, renewIntervalMs: 100 });
+
+    const crashedLease = await crashed.acquire('conc-mixed', 2);
+    if (!crashedLease.allowed) throw new Error('crashed lease should be allowed');
+    const aliveLease = await alive.acquire('conc-mixed', 2);
+    if (!aliveLease.allowed) throw new Error('alive lease should be allowed');
+    const aliveStop = alive.startHeartbeat('conc-mixed', aliveLease.leaseId);
+
+    // 跨过崩溃租约的 TTL（键因心跳续期而存活，字段级清理必须接手）。
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await expect(crashed.acquire('conc-mixed', 2)).resolves.toEqual({
+      allowed: true,
+      leaseId: expect.any(String),
+    });
+    aliveStop();
   });
 
   it('release 之后心跳不得复活租约（续期脚本原子校验 field 存在）；停止后新请求通过', async () => {
@@ -325,6 +348,115 @@ describe('ConcurrencyLimiter 故障语义（design §6：超时 200ms、最多�
       const limiter = new ConcurrencyLimiter({ redis: deadRedis });
       // 漏释放的租约由 TTL（15 分钟）兜底回收；release 的失败只影响回收及时性。
       await expect(limiter.release('dead-caller', 'lease-1')).resolves.toBeUndefined();
+    } finally {
+      await closeAdmissionRedis(deadRedis);
+    }
+  });
+});
+
+describe('ConcurrencyLimiter 与 Redis 连接的结构化事件日志（Task 7 评审 M3 + Task 6 交接项）', () => {
+  /** 捕获桩 logger：记录全部 warn 调用供断言。 */
+  function createStubLogger(): {
+    warn(obj: object, msg: string): void;
+    calls: () => { obj: Record<string, unknown>; msg: string }[];
+  } {
+    const calls: { obj: Record<string, unknown>; msg: string }[] = [];
+    return {
+      warn(obj: object, msg: string): void {
+        calls.push({ obj: obj as Record<string, unknown>, msg });
+      },
+      calls: () => calls,
+    };
+  }
+
+  it('release 重试后仍失败：warn 一条，含 caller_id 与 lease_id，不含密钥', async () => {
+    const failingRedis: Pick<AdmissionRedis, 'concurrencyAcquire' | 'concurrencyRenew' | 'hdel'> = {
+      async concurrencyAcquire(): Promise<[number, number]> {
+        return [1, 0];
+      },
+      async concurrencyRenew(): Promise<number> {
+        return 1;
+      },
+      async hdel(): Promise<number> {
+        throw new Error('hdel failed');
+      },
+    };
+    const logger = createStubLogger();
+    const limiter = new ConcurrencyLimiter({ redis: failingRedis, logger });
+    await expect(limiter.release('new-api-1', 'lease-abc')).resolves.toBeUndefined();
+    expect(logger.calls()).toHaveLength(1);
+    const { obj, msg } = logger.calls()[0]!;
+    expect(obj.caller_id).toBe('new-api-1');
+    expect(obj.lease_id).toBe('lease-abc');
+    expect(msg).toContain('release');
+    expect(JSON.stringify(logger.calls())).not.toContain('sk-seat-');
+  });
+
+  it('release 首次失败但重试成功：不产生 warn（只有最终失败才登记）', async () => {
+    let hdelCalls = 0;
+    const flakyRedis: Pick<AdmissionRedis, 'concurrencyAcquire' | 'concurrencyRenew' | 'hdel'> = {
+      async concurrencyAcquire(): Promise<[number, number]> {
+        return [1, 0];
+      },
+      async concurrencyRenew(): Promise<number> {
+        return 1;
+      },
+      async hdel(): Promise<number> {
+        hdelCalls += 1;
+        if (hdelCalls === 1) throw new Error('transient hdel failure');
+        return 1;
+      },
+    };
+    const logger = createStubLogger();
+    const limiter = new ConcurrencyLimiter({ redis: flakyRedis, logger });
+    await expect(limiter.release('new-api-1', 'lease-abc')).resolves.toBeUndefined();
+    expect(logger.calls()).toHaveLength(0);
+  });
+
+  it('续期命令失败：warn 一条并停心跳（不再发出后续续期，租约由 TTL 兜底）', async () => {
+    const failingRenewRedis: Pick<AdmissionRedis, 'concurrencyAcquire' | 'concurrencyRenew' | 'hdel'> = {
+      async concurrencyAcquire(): Promise<[number, number]> {
+        return [1, 0];
+      },
+      async concurrencyRenew(): Promise<number> {
+        throw new Error('renew failed');
+      },
+      async hdel(): Promise<number> {
+        return 1;
+      },
+    };
+    const logger = createStubLogger();
+    const limiter = new ConcurrencyLimiter({
+      redis: failingRenewRedis,
+      logger,
+      renewIntervalMs: 30,
+      leaseTtlMs: 60_000,
+    });
+    const stop = limiter.startHeartbeat('new-api-1', 'lease-abc');
+    // 等首个续期周期触发失败。
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    stop();
+    expect(logger.calls()).toHaveLength(1);
+    const { obj, msg } = logger.calls()[0]!;
+    expect(obj.caller_id).toBe('new-api-1');
+    expect(obj.lease_id).toBe('lease-abc');
+    expect(msg).toContain('renew');
+    // 心跳已停：再等两个周期，不会出现第二条 warn（design §6：续期失败让请求尽快终止）。
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(logger.calls()).toHaveLength(1);
+  });
+
+  it('Redis 连接 error 事件经 logger 结构化登记（Task 6 no-op 吞错监听的替换验证）', async () => {
+    const logger = createStubLogger();
+    const deadRedis = createAdmissionRedis('redis://127.0.0.1:1/0', logger);
+    try {
+      // 连接不可达：ioredis 会在退避重连中反复发出 error 事件。
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(logger.calls().length).toBeGreaterThanOrEqual(1);
+      const { obj, msg } = logger.calls()[0]!;
+      expect(msg).toContain('redis connection error');
+      const err = obj.err as { message?: string };
+      expect(err.message).toContain('ECONNREFUSED');
     } finally {
       await closeAdmissionRedis(deadRedis);
     }
