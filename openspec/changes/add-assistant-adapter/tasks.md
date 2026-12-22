@@ -1,17 +1,17 @@
 ## 1. 协议核心（可与准入解耦并行）
 
-- [ ] 1.1 创建 `services/assistant-adapter/` 工程与分层目录，接入 contracts，预期 typecheck、空测试与配置校验通过，缺失必需环境变量时启动失败且不泄露秘密。
-- [ ] 1.2 实现 OpenAI 请求到 v1 streamAssist 的转换（`query.text`、模型与会话参数白名单），预期单元测试覆盖普通文本、多消息、流式选项与不支持参数的明确拒绝。
-- [ ] 1.3 实现上游 HTTP 客户端、Bearer 凭证提供与 `X-Goog-User-Project`，预期请求头测试通过且错误不回显令牌；实弹 Node 探测单列为外部验证。
-- [ ] 1.4 实现 SSE/JSON 响应解析与 OpenAI 分片转换，预期正常流、非流式 JSON、空响应、异常 JSON 和 HTML 错误页夹具测试通过。
-- [ ] 1.5 实现稳定会话键，预期显式会话 ID、规范化摘要、caller 隔离与冗余字段不敏感测试通过，且不保存提示词正文。
+- [x] 1.1 创建 `services/assistant-adapter/` 工程与分层目录，接入 contracts，预期 typecheck、空测试与配置校验通过，缺失必需环境变量时启动失败且不泄露秘密。
+- [x] 1.2 实现 OpenAI 请求到 v1 streamAssist 的转换（`query.text`、模型与会话参数白名单），预期单元测试覆盖普通文本、多消息、流式选项与不支持参数的明确拒绝。
+- [x] 1.3 实现上游 HTTP 客户端、Bearer 凭证提供与 `X-Goog-User-Project`，预期请求头测试通过且错误不回显令牌；实弹 Node 探测单列为外部验证。
+- [x] 1.4 实现 SSE/JSON 响应解析与 OpenAI 分片转换，预期正常流、非流式 JSON、空响应、异常 JSON 和 HTML 错误页夹具测试通过。
+- [x] 1.5 实现稳定会话键，预期显式会话 ID、规范化摘要、caller 隔离与冗余字段不敏感测试通过，且不保存提示词正文。
 
 ## 2. 执行、取消与计量
 
-- [ ] 2.1 定义 IdentitySelector 端口、IdentityLease 与 single-identity 实现，预期 fake selector 测试覆盖选择、释放、无身份与释放幂等。
-- [ ] 2.2 实现取消、客户端断开、输出前有限重试与输出后禁止重放，预期取消和断流测试验证上游 abort、attempt 结束与不重放。
-- [ ] 2.3 实现通道一 LedgerSink、query_count=1 事件与指标，预期成功、失败、重试各产生正确 attempt，token 字段不被伪造。
-- [ ] 2.4 实现日志与错误响应脱敏，预期 Authorization、Bearer、完整 key、提示词正文和堆栈泄露断言通过。
+- [x] 2.1 定义 IdentitySelector 端口、IdentityLease 与 single-identity 实现，预期 fake selector 测试覆盖选择、释放、无身份与释放幂等。
+- [x] 2.2 实现取消、客户端断开、输出前有限重试与输出后禁止重放，预期取消和断流测试验证上游 abort、attempt 结束与不重放。
+- [x] 2.3 实现通道一 LedgerSink、query_count=1 事件与指标，预期成功、失败、重试各产生正确 attempt，token 字段不被伪造。
+- [x] 2.4 实现日志与错误响应脱敏，预期 Authorization、Bearer、完整 key、提示词正文和堆栈泄露断言通过。
 
 ## 3. 准入集成（依赖 foundation）
 
