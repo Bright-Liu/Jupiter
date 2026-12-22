@@ -4,6 +4,8 @@ import { type Client, type Pool } from 'pg';
 
 import { buildApp } from '../../src/app.js';
 import { assertModelAllowed } from '../../src/admission/model-access.js';
+import { closeAdmissionRedis, createAdmissionRedis, waitForAdmissionReady } from '../../src/admission/redis.js';
+import { RpmLimiter } from '../../src/admission/rpm-limiter.js';
 import { createCallerAuthHook } from '../../src/auth/caller-auth.js';
 import { MODEL_CATALOG, registerModelsRoutes } from '../../src/routes/models.js';
 import { AuditRepository } from '../../src/audit/audit-repository.js';
@@ -12,7 +14,14 @@ import { ApiKeyRepository } from '../../src/callers/key-repository.js';
 import { CallerService } from '../../src/callers/service.js';
 import { closeDb, createDb } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
-import { createAdminClient, dropSeatControlSchema, integrationDatabaseUrl, truncateBusinessTables } from './support.js';
+import {
+  createAdminClient,
+  deleteRpmKeys,
+  dropSeatControlSchema,
+  integrationDatabaseUrl,
+  integrationRedisUrl,
+  truncateBusinessTables,
+} from './support.js';
 
 /** 断言抛出模型拒绝错误：AppError + code model_not_allowed + HTTP 403。 */
 function expectModelRejected(fn: () => unknown): void {
@@ -62,6 +71,7 @@ describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
   let pool: Pool;
   let app: FastifyInstance;
   let service: CallerService;
+  let redis: ReturnType<typeof createAdmissionRedis>;
 
   const CALLER_BASE = {
     displayName: 'New API 实例',
@@ -81,25 +91,36 @@ describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
     const keys = new ApiKeyRepository(pool);
     service = new CallerService({ pool, callers, keys, audit: new AuditRepository(pool) });
 
+    redis = createAdmissionRedis(integrationRedisUrl());
+    await waitForAdmissionReady(redis);
+    const rpmLimiter = new RpmLimiter({ redis });
+
     app = buildApp();
-    registerModelsRoutes(app, { callerAuth: createCallerAuthHook({ keys, callers, trustedProxyCidrs: [] }) });
+    registerModelsRoutes(app, { callerAuth: createCallerAuthHook({ keys, callers, trustedProxyCidrs: [] }), rpmLimiter });
     await app.ready();
   });
 
   beforeEach(async () => {
     await truncateBusinessTables(admin);
+    // RPM 计数在 Redis：PG 清表不会清窗口，限流用例需要空窗口起步。
+    await deleteRpmKeys(redis);
   });
 
   afterAll(async () => {
     await app.close();
     await closeDb(pool);
     await admin.end();
+    await closeAdmissionRedis(redis);
   });
 
-  async function seedWithPatterns(callerId: string, modelPatterns: string[]): Promise<string> {
+  async function seedWithPatterns(
+    callerId: string,
+    modelPatterns: string[],
+    overrides: { rpmLimit?: number } = {}
+  ): Promise<string> {
     const caller = await service.createCaller(
       { actor: 'seed', actorRole: 'admin' },
-      { ...CALLER_BASE, callerId, modelPatterns }
+      { ...CALLER_BASE, callerId, modelPatterns, ...overrides }
     );
     const key = await service.createKey({ actor: 'seed', actorRole: 'admin' }, caller.callerId);
     return key.secret;
@@ -137,12 +158,21 @@ describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
     expect(JSON.stringify(response.json())).not.toContain('exact-caller');
   });
 
-  // TODO(Task 6)：RPM 限制接入后取消本 skip —— GET /v1/models 不要求并发租约，但仍经过 RPM
-  // （brief Step 4 / design §4 第 6 步：对 /v1/* 模型 API 执行 RPM 限制）。
-  // 挂载点：registerModelsRoutes 的 preHandler 链中 callerAuth 之后追加 rpmLimiter 钩子；
-  // Task 7 的模型转发管线复用同一钩子顺序。
-  it.skip('GET /v1/models 受接入方 RPM 限制（Task 6 接入共享限流后启用）', async () => {
-    // Task 6 提供跨副本共享的 Redis 滑动窗口后：把 caller 的 rpm_limit 压到 1，
-    // 连续两次请求断言第二次 429 caller_rpm_limit_exceeded 且携带秒级 Retry-After。
+  // GET /v1/models 不要求并发租约，但经过 RPM（design §4 第 6 步：对 /v1/* 模型 API 执行 RPM 限制）。
+  // 计数走共享 Redis 滑动窗口（Task 6），同一个 caller 连续第二次请求被拒。
+  it('GET /v1/models 受接入方 RPM 限制（共享 Redis 滑动窗口）', async () => {
+    const secret = await seedWithPatterns('rpm-caller', ['agy-gemini-4-carbon'], { rpmLimit: 1 });
+    const headers = { authorization: `Bearer ${secret}` };
+
+    const first = await app.inject({ method: 'GET', url: '/v1/models', headers });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toEqual({ models: ['agy-gemini-4-carbon'] });
+
+    const second = await app.inject({ method: 'GET', url: '/v1/models', headers });
+    expect(second.statusCode).toBe(429);
+    expect(second.json().error.code).toBe('caller_rpm_limit_exceeded');
+    const retryAfter = Number(second.headers['retry-after']);
+    expect(Number.isInteger(retryAfter)).toBe(true);
+    expect(retryAfter).toBeGreaterThanOrEqual(1);
   });
 });

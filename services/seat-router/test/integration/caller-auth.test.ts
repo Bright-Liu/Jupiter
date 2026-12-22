@@ -3,6 +3,8 @@ import type { FastifyInstance } from 'fastify';
 import { Pool, type Client } from 'pg';
 
 import { buildApp } from '../../src/app.js';
+import { closeAdmissionRedis, createAdmissionRedis, waitForAdmissionReady } from '../../src/admission/redis.js';
+import { RpmLimiter } from '../../src/admission/rpm-limiter.js';
 import { createCallerAuthHook } from '../../src/auth/caller-auth.js';
 import { registerModelsRoutes } from '../../src/routes/models.js';
 import { AuditRepository } from '../../src/audit/audit-repository.js';
@@ -12,7 +14,14 @@ import { CallerService } from '../../src/callers/service.js';
 import { createApiKeyMaterial } from '../../src/callers/api-keys.js';
 import { closeDb, createDb } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
-import { createAdminClient, dropSeatControlSchema, integrationDatabaseUrl, truncateBusinessTables } from './support.js';
+import {
+  createAdminClient,
+  deleteRpmKeys,
+  dropSeatControlSchema,
+  integrationDatabaseUrl,
+  integrationRedisUrl,
+  truncateBusinessTables,
+} from './support.js';
 
 const ADMIN_TOKEN = 'admin-test-token-0123456789abcdef';
 
@@ -34,6 +43,7 @@ describe('caller APIKey 鉴权（preHandler 契约）', () => {
   let keys: ApiKeyRepository;
   let callers: CallerRepository;
   let callerAuth: ReturnType<typeof createCallerAuthHook>;
+  let redis: ReturnType<typeof createAdmissionRedis>;
 
   beforeAll(async () => {
     admin = await createAdminClient(integrationDatabaseUrl());
@@ -46,9 +56,12 @@ describe('caller APIKey 鉴权（preHandler 契约）', () => {
     const audit = new AuditRepository(pool);
     service = new CallerService({ pool, callers, keys, audit });
 
+    redis = createAdmissionRedis(integrationRedisUrl());
+    await waitForAdmissionReady(redis);
+
     app = buildApp();
     callerAuth = createCallerAuthHook({ keys, callers, trustedProxyCidrs: ['10.0.0.0/8'] });
-    registerModelsRoutes(app, { callerAuth });
+    registerModelsRoutes(app, { callerAuth, rpmLimiter: new RpmLimiter({ redis }) });
     // 测试下游探针：与 /v1/models 挂同一个 preHandler，用于断言「拒绝时不调用下游 handler」
     // 以及成功路径写入 request.caller / request.apiKeyId / request.callerModelPatterns。
     app.get(
@@ -66,12 +79,15 @@ describe('caller APIKey 鉴权（preHandler 契约）', () => {
 
   beforeEach(async () => {
     await truncateBusinessTables(admin);
+    // 清空 RPM 窗口：成功路径会消耗限额，保证用例从确定状态起步。
+    await deleteRpmKeys(redis);
   });
 
   afterAll(async () => {
     await app.close();
     await closeDb(pool);
     await admin.end();
+    await closeAdmissionRedis(redis);
   });
 
   const injectProbe = (headers: Record<string, string> = {}, remoteAddress?: string) =>
@@ -280,6 +296,8 @@ describe('caller APIKey 鉴权（preHandler 契约）', () => {
             callers: new CallerRepository(deadPool),
             trustedProxyCidrs: [],
           }),
+          // 本用例在鉴权层已 503，不会触达 RPM；limit 依赖注入复用真实限制器。
+          rpmLimiter: new RpmLimiter({ redis }),
         });
         await deadApp.ready();
 

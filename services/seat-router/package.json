@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "fastify": "^5.12.10",
+    "ioredis": "^5.11.1",
     "ipaddr.js": "^2.5.0",
     "node-pg-migrate": "^9.0.1",
     "pg": "^8.23.1",

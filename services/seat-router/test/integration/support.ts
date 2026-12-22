@@ -1,3 +1,4 @@
+import type { Redis } from 'ioredis';
 import { type Client, Client as PgClient } from 'pg';
 
 /**
@@ -40,4 +41,36 @@ export async function truncateBusinessTables(client: Client): Promise<void> {
     'TRUNCATE seat_control.callers, seat_control.caller_models, seat_control.api_keys RESTART IDENTITY CASCADE'
   );
   await client.query('TRUNCATE seat_control.admin_audit');
+}
+
+/** 本地开发默认 Redis 连接串，与 services/seat-router/compose.yaml 中的凭据一致。 */
+export const DEFAULT_REDIS_URL = 'redis://localhost:6379/0';
+
+/**
+ * 集成测试需要真实 Redis。未设置 REDIS_URL 时直接失败，
+ * 提示开发者先 `docker compose up -d` 再以默认连接串运行（口径与 integrationDatabaseUrl 一致）。
+ */
+export function integrationRedisUrl(): string {
+  const url = process.env.REDIS_URL?.trim();
+  if (!url) {
+    throw new Error(
+      'REDIS_URL is not set. seat-router integration tests need a local Redis: ' +
+        'run `docker compose up -d` in services/seat-router, then re-run with ' +
+        `REDIS_URL=${DEFAULT_REDIS_URL}.`
+    );
+  }
+  return url;
+}
+
+/** RPM 相关测试共用的键前缀（src/admission/rpm-limiter.ts 的键约定：seat:rpm:{callerId}）。 */
+const RPM_KEY_PATTERN = 'seat:rpm:*';
+
+/** 删除全部 RPM 计数键，让限流用例从空窗口开始，不受上一轮测试影响。 */
+export async function deleteRpmKeys(redis: Pick<Redis, 'scan' | 'del'>): Promise<void> {
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', RPM_KEY_PATTERN, 'COUNT', 100);
+    cursor = next;
+    if (keys.length > 0) await redis.del(...keys);
+  } while (cursor !== '0');
 }

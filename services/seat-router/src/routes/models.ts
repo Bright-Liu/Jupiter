@@ -1,5 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 
+import { createRpmGuardHook } from '../admission/rpm-limiter.js';
+import type { RpmConsumer } from '../admission/rpm-limiter.js';
 import type { CallerAuthHook } from '../auth/caller-auth.js';
 import { matchModelPattern } from '../callers/validation.js';
 
@@ -9,8 +11,9 @@ import { matchModelPattern } from '../callers/validation.js';
  * - 必须通过接入方鉴权（callerAuthHook）；不要求并发租约（design §4 第 5 步）。
  * - 只返回本接入方被授权的模型：精确 pattern 直接对目录匹配，`foo-*` 族 pattern
  *   收录目录中所有 `foo-` 前缀条目；不返回其他接入方的授权信息。
- * - RPM：design §4 第 6 步要求 `/v1/*` 模型 API 经过 RPM。RPM 限制器在 Task 6 交付，
- *   本路由当前未接入（见 registerModelsRoutes 内 TODO）；不提供假限流。
+ * - RPM：preHandler 链在 callerAuth 之后追加 RPM 限制器钩子（design §4 第 6 步），
+ *   `GET /v1/models` 与其他 `/v1/*` 模型 API 一致地受接入方 RPM 约束；
+ *   计数在共享 Redis 的滑动窗口内，超限返回 429 并携带秒级 Retry-After。
  */
 
 /**
@@ -28,13 +31,13 @@ export function authorizedModels(patterns: readonly string[]): string[] {
 export interface ModelsRouteDeps {
   /** 接入方鉴权 preHandler（Task 5）。 */
   callerAuth: CallerAuthHook;
+  /** 接入方 RPM 限制器（Task 6，共享 Redis 滑动窗口）。 */
+  rpmLimiter: RpmConsumer;
 }
 
 export function registerModelsRoutes(app: FastifyInstance, deps: ModelsRouteDeps): void {
-  // TODO(Task 6): 在 preHandler 链 callerAuth 之后追加 RPM 限制器钩子（跨副本共享滑动窗口），
-  // 使 GET /v1/models 与其他 /v1/* 模型 API 一致地受接入方 RPM 约束（design §4 第 6 步）。
-  // 对应的跳过用例见 test/integration/model-access.test.ts 的 it.skip('GET /v1/models 受接入方 RPM 限制…')。
-  app.get('/v1/models', { preHandler: deps.callerAuth }, async (request) => {
+  const rpmGuard = createRpmGuardHook({ consumer: deps.rpmLimiter });
+  app.get('/v1/models', { preHandler: [deps.callerAuth, rpmGuard] }, async (request) => {
     const patterns = request.callerModelPatterns ?? [];
     return { models: authorizedModels(patterns) };
   });
