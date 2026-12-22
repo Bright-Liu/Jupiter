@@ -1,0 +1,48 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  CALLER_LABEL,
+  METRIC_CATALOG,
+  REJECTION_REASON_LABEL,
+  REJECTION_REASONS,
+  findMetricDefinition,
+  identityStateLabelSchema,
+  metricDefinitionSchema,
+  metricNameSchema,
+  rejectionReasonSchema,
+} from '../src/metrics.js';
+
+describe('指标注册表', () => {
+  it('全部条目符合 metricDefinitionSchema', () => {
+    for (const metric of METRIC_CATALOG) {
+      expect(metricDefinitionSchema.safeParse(metric).success, metric.name).toBe(true);
+    }
+  });
+
+  it('已登记名通过校验，未登记名与不合形态名被拒绝', () => {
+    expect(metricNameSchema.safeParse('jupiter_request_rejections_total').success).toBe(true);
+    expect(metricNameSchema.safeParse('jupiter_unknown_metric').success).toBe(false);
+    expect(metricNameSchema.safeParse('requests_total').success).toBe(false);
+    expect(metricNameSchema.safeParse('jupiter_CamelCase').success).toBe(false);
+  });
+
+  it('按接入方区分拒绝：rejections 指标带 caller_id 与 reason 标签', () => {
+    const rejections = findMetricDefinition('jupiter_request_rejections_total');
+    expect(rejections).toBeDefined();
+    expect(rejections?.labels).toContain(CALLER_LABEL);
+    expect(rejections?.labels).toContain(REJECTION_REASON_LABEL);
+  });
+
+  it('拒绝原因只接受 401、403、429、503', () => {
+    for (const reason of REJECTION_REASONS) {
+      expect(rejectionReasonSchema.safeParse(reason).success).toBe(true);
+    }
+    expect(rejectionReasonSchema.safeParse('500').success).toBe(false);
+    expect(rejectionReasonSchema.safeParse('throttled').success).toBe(false);
+  });
+
+  it('state 标签取值即七态枚举，未知状态被拒绝', () => {
+    expect(identityStateLabelSchema.safeParse('warm_idle').success).toBe(true);
+    expect(identityStateLabelSchema.safeParse('dead').success).toBe(false);
+  });
+});

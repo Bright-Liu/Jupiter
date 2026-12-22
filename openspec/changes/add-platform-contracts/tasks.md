@@ -6,8 +6,8 @@
 ## 2. 契约条目
 
 - [x] 2.1 实现错误码目录 schema（错误码、HTTP 状态、重试语义、通道归属、draft 标记），预期与 seat-router 已实现错误类型的一致性校验测试通过，draft 码不在可用集合内。
-- [ ] 2.2 实现台账事件 schema（五字段组、六个 token 字段与 quotatype），预期禁存字段（员工邮箱、New API 令牌、提示词正文、员工金额）拒绝测试通过，通道一事件形态（无 token 数值、按次计数）可构造。
-- [ ] 2.3 实现关联 ID 契约类型与常量（`X-Request-Id`、`X-Oneapi-Request-Id`、`attempt_id`、New API 请求标识），预期与 caller-access spec 语义一致并标注 E6 结论引用。
+- [x] 2.2 实现台账事件 schema（五字段组、六个 token 字段与 quotatype），预期禁存字段（员工邮箱、New API 令牌、提示词正文、员工金额）拒绝测试通过，通道一事件形态（无 token 数值、按次计数）可构造。
+- [x] 2.3 实现关联 ID 契约类型与常量（`X-Request-Id`、`X-Oneapi-Request-Id`、`attempt_id`、New API 请求标识），预期与 caller-access spec 语义一致并标注 E6 结论引用。
 - [ ] 2.4 实现指标命名约定（统一前缀、snake_case、`caller_id` 标签、401/403/429/503 拒绝分类常量），预期按约定构造示例指标通过、未登记指标名校验失败。
 - [ ] 2.5 实现会话缓存键编解码（caller_id、会话标识、身份标识编码规则）与七态枚举，预期编解码往返测试通过、非法字段构造失败、未知状态值校验失败。
 - [ ] 2.6 编写管理 API OpenAPI 文档（依赖 add-platform-foundation 管理 API 就绪，未就绪时标 blocked 并记入验证报告），预期 OpenAPI 路径清单与 seat-router 注册的管理路由一致性校验通过。

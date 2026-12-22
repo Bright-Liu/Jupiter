@@ -1,0 +1,182 @@
+/**
+ * 指标命名约定（跨服务契约）。
+ *
+ * 来源（design.md D3）：
+ * - 生产设计篇 §12.2「指标与坐席台账」指标表；
+ * - add-platform-foundation specs/platform-operations「可观测性」需求与实施计划任务 5.2
+ *   （按 caller_id 区分 401、403、429、503 拒绝）。
+ *
+ * 约定：
+ * - 统一前缀 `jupiter_`，其余全小写 snake_case；
+ * - 计数器以 `_total` 结尾，直方图以量纲后缀结尾（`_ms`）；
+ * - 接入方维度指标 MUST 携带 `caller_id` 标签（CALLER_LABEL）；
+ * - 拒绝分类用 `reason` 标签（REJECTION_REASON_LABEL），取值限 401/403/429/503（REJECTION_REASONS）；
+ * - 未登记的指标名无法通过 metricNameSchema 校验；新条目按需经 OpenSpec 变更评审后增补。
+ *
+ * 注册表只冻结 Wave 1 必需条目：准入层（foundation）与身份/容量核心（调度与容量 change 的先行组）。
+ * §12.2 的均衡、连续性、告警类指标随 add-seat-pool-scheduling、add-capacity-control 增补。
+ */
+
+import { z } from 'zod';
+
+import { IDENTITY_STATE_VALUES } from './identity-state.js';
+
+/** 统一指标前缀。 */
+export const METRIC_NAME_PREFIX = 'jupiter_';
+
+/** 指标名形态：前缀加全小写 snake_case。 */
+export const METRIC_NAME_PATTERN = /^jupiter_[a-z][a-z0-9_]*$/;
+
+/** 接入方维度标签名（caller-access spec：指标 MUST 带 caller_id）。 */
+export const CALLER_LABEL = 'caller_id';
+
+/** 拒绝原因标签名。 */
+export const REJECTION_REASON_LABEL = 'reason';
+
+/** 拒绝原因分类：caller-access spec 要求可按 caller 分别查看的四种拒绝。 */
+export const REJECTION_REASONS = ['401', '403', '429', '503'] as const;
+export type RejectionReason = (typeof REJECTION_REASONS)[number];
+
+/** 拒绝原因取值校验。 */
+export const rejectionReasonSchema = z.enum(REJECTION_REASONS);
+
+/** 身份维度指标 state 标签取值：直接引用七态枚举（src/identity-state.ts）。 */
+export const identityStateLabelSchema = z.enum(IDENTITY_STATE_VALUES);
+
+const labelNameSchema = z.string().regex(/^[a-z][a-z0-9_]*$/);
+
+export const METRIC_TYPE_VALUES = ['counter', 'gauge', 'histogram'] as const;
+export type MetricType = (typeof METRIC_TYPE_VALUES)[number];
+
+/** 单条指标定义。source 写来源章节或任务号，可按来源复核。 */
+export const metricDefinitionSchema = z.object({
+  name: z.string().regex(METRIC_NAME_PATTERN, '指标名必须以 jupiter_ 开头且为全小写 snake_case'),
+  type: z.enum(METRIC_TYPE_VALUES),
+  labels: z.array(labelNameSchema),
+  description: z.string().min(1),
+  source: z.string().min(1),
+});
+export type MetricDefinition = z.infer<typeof metricDefinitionSchema>;
+
+/**
+ * 指标注册表。与错误码目录同纪律：非注册名不可用，条目增补走 OpenSpec 变更评审。
+ */
+export const METRIC_CATALOG: readonly MetricDefinition[] = [
+  {
+    name: 'jupiter_model_requests_total',
+    type: 'counter',
+    labels: [CALLER_LABEL, 'model', 'channel', 'status'],
+    description: '准入通过后的模型请求计数，status 为 HTTP 状态码字符串',
+    source: 'foundation 实施计划任务 5.2',
+  },
+  {
+    name: 'jupiter_request_rejections_total',
+    type: 'counter',
+    labels: [CALLER_LABEL, REJECTION_REASON_LABEL],
+    description: '按 caller_id 与拒绝原因（401/403/429/503）分类的拒绝计数',
+    source: 'foundation 实施计划任务 5.2；platform-operations「可观测性」',
+  },
+  {
+    name: 'jupiter_caller_concurrent_rounds',
+    type: 'gauge',
+    labels: [CALLER_LABEL],
+    description: '接入方在途回合数（并发占用）',
+    source: 'caller-access spec「并发回合限制」',
+  },
+  {
+    name: 'jupiter_request_duration_ms',
+    type: 'histogram',
+    labels: [CALLER_LABEL, 'channel'],
+    description: '请求端到端延迟',
+    source: '生产设计篇 §12.2 性能行',
+  },
+  {
+    name: 'jupiter_request_first_chunk_ms',
+    type: 'histogram',
+    labels: [CALLER_LABEL, 'channel'],
+    description: '首分片延迟',
+    source: '生产设计篇 §12.2 性能行',
+  },
+  {
+    name: 'jupiter_identity_state_count',
+    type: 'gauge',
+    labels: ['state'],
+    description: '各状态身份数，state 取七态枚举值',
+    source: '生产设计篇 §12.2 身份行；§6.2 七态',
+  },
+  {
+    name: 'jupiter_identity_rejections_total',
+    type: 'counter',
+    labels: ['identity_id', REJECTION_REASON_LABEL],
+    description: '按身份统计的 403 与 429 次数，reason 取 403/429 子集',
+    source: '生产设计篇 §12.2 稳定行',
+  },
+  {
+    name: 'jupiter_slot_capacity',
+    type: 'gauge',
+    labels: ['pod'],
+    description: '各 Pod 物理槽位容量',
+    source: '生产设计篇 §12.2 容量行；§8.3',
+  },
+  {
+    name: 'jupiter_active_target',
+    type: 'gauge',
+    labels: [],
+    description: '实际激活身份数（与物理槽位分离，ADR-009）',
+    source: '生产设计篇 §12.2 容量行',
+  },
+  {
+    name: 'jupiter_queue_depth',
+    type: 'gauge',
+    labels: [],
+    description: '调度排队深度',
+    source: '生产设计篇 §12.2 容量行',
+  },
+  {
+    name: 'jupiter_dispatch_wait_ms',
+    type: 'histogram',
+    labels: [],
+    description: '派发等待时长',
+    source: '生产设计篇 §12.2 容量行',
+  },
+  {
+    name: 'jupiter_slot_utilization',
+    type: 'gauge',
+    labels: [],
+    description: '槽位利用率',
+    source: '生产设计篇 §12.2 容量行',
+  },
+];
+
+const registeredMetricNames: ReadonlySet<string> = new Set(METRIC_CATALOG.map((m) => m.name));
+
+/** 指标名校验：未登记名不通过（spec「未登记的指标名 MUST 无法通过约定校验」）。 */
+export const metricNameSchema = z.string().refine(
+  (name) => registeredMetricNames.has(name),
+  { message: `指标名未登记，登记表：${[...registeredMetricNames].join(', ')}` },
+);
+
+/** 按名查指标定义；未登记返回 undefined。 */
+export function findMetricDefinition(name: string): MetricDefinition | undefined {
+  return METRIC_CATALOG.find((m) => m.name === name);
+}
+
+/** 注册表自检：指标名唯一，且拒绝分类指标必须带 caller_id 与 reason 标签。导入即校验。 */
+function assertCatalogInvariants(catalog: readonly MetricDefinition[]): void {
+  const seen = new Set<string>();
+  for (const metric of catalog) {
+    if (seen.has(metric.name)) {
+      throw new Error(`指标注册表存在重复 name：${metric.name}`);
+    }
+    seen.add(metric.name);
+  }
+  const rejections = catalog.find((m) => m.name === 'jupiter_request_rejections_total');
+  if (rejections !== undefined) {
+    for (const label of [CALLER_LABEL, REJECTION_REASON_LABEL]) {
+      if (!rejections.labels.includes(label)) {
+        throw new Error(`jupiter_request_rejections_total 缺少 ${label} 标签，无法按接入方与 401/403/429/503 分类`);
+      }
+    }
+  }
+}
+assertCatalogInvariants(METRIC_CATALOG);
