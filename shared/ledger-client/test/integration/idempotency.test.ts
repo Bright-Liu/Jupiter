@@ -160,6 +160,7 @@ describe('LedgerClient 幂等 upsert 不变量（单仲裁键）', () => {
     const client = new LedgerClient(pool, { flushIntervalMs: 0 });
     const record = client.startAttempt({ ...START_INPUT, attempt_no: 1 });
     await client.flush();
+    expect(client.getCounters().writeFailure).toBe(0);
 
     // startAttempt 每次生成新 attempt_id，公开 API 无法重放同一条 start 记录；
     // 生产中同 attempt_id 的重复投递等价于同一 StartRecord 再次入队，这里
@@ -168,7 +169,10 @@ describe('LedgerClient 幂等 upsert 不变量（单仲裁键）', () => {
       kind: 'start',
       record,
     });
-    await expect(client.flush()).resolves.toBeUndefined();
+    await client.flush();
+    // 仲裁键被删时重复 INSERT 会报唯一冲突，被 flush 吞进 writeFailure 而行数断言照常通过：
+    // 计数必须为 0。
+    expect(client.getCounters().writeFailure).toBe(0);
 
     const { rows } = await pool.query('SELECT attempt_id, status FROM seat_ledger.attempts');
     expect(rows).toHaveLength(1);
@@ -182,9 +186,13 @@ describe('LedgerClient 幂等 upsert 不变量（单仲裁键）', () => {
     const client = new LedgerClient(pool, { flushIntervalMs: 0 });
     const first = client.startAttempt({ ...START_INPUT, attempt_no: 1 });
     await client.flush();
+    expect(client.getCounters().writeFailure).toBe(0);
     // 第二次投递带新 attempt_id、同仲裁键：DO NOTHING 保住先到 attempt_id。
     client.startAttempt({ ...START_INPUT, attempt_no: 1 });
-    await expect(client.flush()).resolves.toBeUndefined();
+    await client.flush();
+    // 仲裁键被删时重复 INSERT 会报唯一冲突，被 flush 吞进 writeFailure 而行数断言照常通过：
+    // 计数必须为 0。
+    expect(client.getCounters().writeFailure).toBe(0);
 
     const { rows } = await pool.query('SELECT attempt_id, status FROM seat_ledger.attempts');
     expect(rows).toHaveLength(1);
