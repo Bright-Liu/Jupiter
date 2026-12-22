@@ -144,7 +144,7 @@
   .pager .pgs { display: flex; gap: 4px; }
   .pager select { font: inherit; font-size: 12px; border: 1px solid var(--line); border-radius: 6px;
                   padding: 2px 4px; background: var(--card); color: var(--ink); }
-  .pager .info { margin-left: auto; }
+  .pager .info { margin-right: auto; }
 </style>
 </head>
 <body>
@@ -153,7 +153,7 @@
   <span class="pill warn">页面原型 · 全部为假数据</span>
   <span class="pill">轮换策略 · 试点</span>
   <span class="pill">3 Pod × 12 槽位</span>
-  <span class="right">对照文档：seat_pool_production_design.md 0.5</span>
+  <span class="right">对照文档：seat_pool_production_design.md 0.9</span>
 </header>
 
 <nav id="nav">
@@ -186,8 +186,16 @@
         <div class="farrow" style="min-width:auto;flex:1;text-align:right;padding-right:12px"><span class="lbl">↺ 冷却截止 + 预热验证通过 → 回储备</span></div>
         <div class="fnode" style="flex:0 0 220px;border-color:#fca5a5;background:#fef2f2"><b>冻结 <span class="mono">1</span></b><span class="d">条款 403 / 管理员锁定，需人工介入</span></div>
       </div>
+      <div style="border-top:1px dashed var(--line);margin:4px 0"></div>
+      <div class="frow">
+        <div class="fnode external" style="flex:0 0 150px"><b>通道一 · 日池</b><span class="d">按日计次 · 不占槽位</span></div>
+        <div class="farrow"><span class="lbl">新会话取身份</span></div>
+        <div class="fnode" style="flex:1.6;border-color:#0d9488;background:#f0fdfa"><b>日池活跃 <span class="mono">24</span></b><span class="d">assistant-adapter 按当日余量选身份，活跃集合随需求伸缩</span></div>
+        <div class="farrow"><span class="lbl">当日累计达 daily_cap</span></div>
+        <div class="fnode" style="flex:1.2;border-color:#fca5a5;background:#fef2f2"><b>当日耗尽 <span class="mono">6</span></b><span class="d">停派新会话，次日窗口重置自动恢复，无冷却态</span></div>
+      </div>
     </div>
-    <div class="note">身份是流转单元，Pod 是固定检票口。4000 个坐席任一时刻只有 36 个在岗，每个坐席每个 7 天周期被用满一次。冻结不占槽位，任一状态都可进入。</div>
+    <div class="note">上两行是通道二周池的槽位调度（轮换/常驻），末行是通道一的日池轮换。通道一不占槽位，当日耗尽次日自动恢复。两个通道从<b>同一个储备队列</b>取新身份，按跨账（日池次数 + 周池美元）近期使用率<b>均衡出票</b>，防止少数身份被两本账同时打满。冻结不占槽位，任一状态都可进入。</div>
   </div>
 
   <h2>关键数字</h2>
@@ -281,7 +289,8 @@
   </div>
 
   <div class="subnav" id="pool-sub">
-    <button data-v="active" class="active">在岗 <span class="n">36</span></button>
+    <button data-v="active" class="active">在岗（周池） <span class="n">36</span></button>
+    <button data-v="dailypool">通道一日池 <span class="n">24</span></button>
     <button data-v="reserve">储备 <span class="n">3,842</span></button>
     <button data-v="cooldown">冷却中 <span class="n">118</span></button>
     <button data-v="frozen">冻结 <span class="n">1</span></button>
@@ -344,8 +353,33 @@
         </tr>
       </table>
       <div class="note">
-        演示 6 行，全量 36。<b>判定</b>列是三叠加判据的当前状态：A = 官方余量判用完，B = 自算预算预警（停派新会话，在途回合跑完），冷却 = 限速冷却中。
+        本视图仅适用通道二周池；通道一日池见「通道一日池」。演示 6 行，全量 36。<b>判定</b>列是三叠加判据的当前状态：A = 官方余量判用完，B = 自算预算预警（停派新会话，在途回合跑完），冷却 = 限速冷却中。
         <b>5 小时桶</b>列留空：GE 坐席是否有 5 小时桶待 E3 确认，页面按多 bucket 结构预留。
+      </div>
+    </div>
+  </div>
+
+  <!-- 通道一日池 -->
+  <div class="pool-view" id="pv-dailypool" style="display:none">
+    <h2 style="margin-top:0">通道一 · 日池活跃集合 <span class="ref">生产设计篇 §6.3 · 不占槽位，按日计次轮换</span></h2>
+    <div class="toolbar">
+      <span class="chip on">全部 24</span><span class="chip">可用 18</span><span class="chip">当日耗尽 6</span>
+      <span style="color:var(--muted)">单身份日上限</span><span class="chip on">120 次（均衡目标）</span>
+      <span class="sp"></span><span class="note" style="margin:0">口径可切换：上游硬限 200 / 均衡目标，E8 定案后切换</span>
+    </div>
+    <div class="card">
+      <table data-paginate>
+        <tr><th>身份</th><th>今日次数</th><th>日上限</th><th>会话</th><th>429</th><th>状态</th><th>恢复</th></tr>
+        <tr><td class="mono">seat-u011</td><td class="mono">87 / 120</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:90px"><i class="ok" style="width:72%"></i></div> 72%</td><td class="mono">3</td><td class="mono">0</td><td><span class="badge b-warm">可用</span></td><td class="mono">—</td></tr>
+        <tr><td class="mono">seat-u014</td><td class="mono">54 / 120</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:90px"><i class="ok" style="width:45%"></i></div> 45%</td><td class="mono">2</td><td class="mono">0</td><td><span class="badge b-warm">可用</span></td><td class="mono">—</td></tr>
+        <tr><td class="mono">seat-u019</td><td class="mono">96 / 120</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:90px"><i class="warn" style="width:80%"></i></div> 80%</td><td class="mono">2</td><td class="mono">0</td><td><span class="badge b-warm">可用</span></td><td class="mono">—</td></tr>
+        <tr><td class="mono">seat-u023</td><td class="mono">120 / 120</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:90px"><i class="bad" style="width:100%"></i></div> 100%</td><td class="mono">1</td><td class="mono">0</td><td><span class="badge b-frozen">当日耗尽</span></td><td class="mono">次日 00:00</td></tr>
+        <tr><td class="mono">seat-u027</td><td class="mono">120 / 120</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:90px"><i class="bad" style="width:100%"></i></div> 100%</td><td class="mono">0</td><td class="mono">0</td><td><span class="badge b-frozen">当日耗尽</span></td><td class="mono">次日 00:00</td></tr>
+        <tr><td class="mono">seat-u031</td><td class="mono">33 / 120</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:90px"><i class="ok" style="width:28%"></i></div> 28%</td><td class="mono">1</td><td class="mono">1</td><td><span class="badge b-cool">限速冷却 6m</span></td><td class="mono">约 4m 后</td></tr>
+      </table>
+      <div class="note">
+        活跃身份下限 = 需求 ÷（daily_cap × 目标使用率 r），随当日需求伸缩，低谷回收回共享储备。当日耗尽只停派新会话，已开始会话跑完；次日窗口重置自动恢复，无冷却态、无预热验证。
+        上游若整池计费，「耗尽」是平台自设的均衡闸；若按身份硬限则 daily_cap 取上游口径，待 E8。
       </div>
     </div>
   </div>
@@ -368,7 +402,7 @@
         <tr><td><input type="checkbox"></td><td class="mono">seat-0088</td><td>专用服务账号</td><td>平台组</td><td class="mono" style="color:#b91c1c">2027-01-02</td><td class="mono">12-21 14:00</td><td class="mono">3</td><td><span class="badge b-frozen">失败：许可</span></td><td><span class="chip">许可将到期</span></td></tr>
       </table>
       <div class="note">
-        演示 5 行，全量 3,842。储备身份按「许可将到期」与「预热验证失败」优先暴露：这两类登入也会立刻退出，不该占槽位。
+        演示 5 行，全量 3,842。储备队列<b>两通道共享</b>：通道二登入与通道一活跃集合补员都从这里取，出票按跨账（日池次数 + 周池美元）近期使用率均衡取用。储备身份按「许可将到期」与「预热验证失败」优先暴露：这两类登入也会立刻退出，不该占槽位。
         <b>历史用满次数</b>是轮换策略的核心指标：试点 1 个月后每个身份应接近 4。
       </div>
     </div>
@@ -390,7 +424,7 @@
         <tr><td class="mono">seat-0067</td><td class="mono">12-15 11:20</td><td><span class="badge b-frozen">用完 A</span></td><td class="mono">$7.50</td><td class="mono">12-22 11:20</td><td class="mono">已到期</td><td class="mono">官方</td><td><span class="badge b-warm">预热通过 → 储备</span></td></tr>
       </table>
       <div class="note">
-        演示 5 行，全量 118。<b>CD 来源</b>为「兜底」的身份说明 <span class="mono">agy -p /usage</span> 当时没返回 <span class="mono">reset_time</span>，E3 要查这类情况的比例。
+        演示 5 行，全量 118。本视图仅适用通道二周池；通道一日池耗尽次日自动恢复，不进本视图。<b>CD 来源</b>为「兜底」的身份说明 <span class="mono">agy -p /usage</span> 当时没返回 <span class="mono">reset_time</span>，E3 要查这类情况的比例。
         冷却截止后先经一次 <span class="mono">agy -p</span> 预热请求验证额度确已恢复，再回储备。
       </div>
     </div>
@@ -477,6 +511,34 @@
           <tr><td>登入频次</td><td>少，登一次用长期</td></tr>
         </table>
       </div>
+    </div>
+  </div>
+
+  <h2>通道一与两通道统一规划 <span class="ref">生产设计篇 §6.3 · ADR-010</span></h2>
+  <div class="card">
+    <div class="grid g2">
+      <div class="card" style="background:#f0fdfa;border-color:#99f6e4">
+        <h3 style="color:#0f766e">通道一 · 日池轮换</h3>
+        <table>
+          <tr><td>额度窗口</td><td>每天 200 次/席，次日清零</td></tr>
+          <tr><td>单身份日上限</td><td class="mono">daily_cap = 120（均衡目标，可切上游硬限 200）</td></tr>
+          <tr><td>耗尽处理</td><td>停派新会话，已开始会话跑完；次日自动恢复，无冷却态</td></tr>
+          <tr><td>活跃集合</td><td class="mono">≥ 需求 ÷（daily_cap × 目标使用率 r），随需求伸缩</td></tr>
+          <tr><td>占用槽位</td><td>不占，官方 HTTP 接口无本地进程</td></tr>
+        </table>
+      </div>
+      <div class="card" style="background:#eff6ff;border-color:#bfdbfe">
+        <h3 style="color:#1d4ed8">统一规划 · 共享储备与均衡出票</h3>
+        <table>
+          <tr><td>储备队列</td><td>两通道共享一个储备队列</td></tr>
+          <tr><td>出票顺序</td><td>近 7 天跨账使用率（日池次数 + 周池美元）百分位最低者优先</td></tr>
+          <tr><td>打分归属</td><td>均衡分只定「下一个新身份是谁」；通道内在岗打分不变</td></tr>
+          <tr><td>缺口预测</td><td>储备可撑天数按两账合计判断</td></tr>
+        </table>
+      </div>
+    </div>
+    <div class="note" style="margin-top:10px">
+      目的：坐席号充足时先用未使用的身份，防止少数身份被两本账同时打到上限、其余长期闲置。均衡指标（使用分布 P50/P90、近 7 天零使用身份数）见容量页与告警页。
     </div>
   </div>
 
@@ -616,6 +678,23 @@
     <div class="card stat"><div class="num">76%</div><div class="sub">缓存 token 占比 · 基线 78%，下降 2pp</div></div>
     <div class="card stat"><div class="num">0.6%</div><div class="sub">会话重建率 · 基线待 E7 建立</div></div>
     <div class="card stat"><div class="num">5.8<span style="font-size:13px"> 次/槽位/日</span></div><div class="sub">身份周转率 · 平均在岗 2.4h</div></div>
+  </div>
+
+  <h2>通道一 · 日池活跃集合 <span class="ref">不占槽位 · 与通道二共享储备 · ADR-010</span></h2>
+  <div class="grid g4">
+    <div class="card stat"><div class="num">24</div><div class="sub">日池活跃身份 · 今日需求 2,160 次</div></div>
+    <div class="card stat"><div class="num">90<span style="font-size:13px"> 次/身份</span></div><div class="sub">今日均值 · 上限 120（均衡目标）</div></div>
+    <div class="card stat"><div class="num" style="color:#b45309">25%</div><div class="sub">当日耗尽占比 6/24 · 次日自动恢复</div></div>
+    <div class="card stat"><div class="num">1.8</div><div class="sub">跨账使用分布 P90 / P50 · 均衡目标 ≤ 2.0</div></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <div class="toolbar" style="margin-bottom:4px">
+      <span style="color:var(--muted)">单身份日上限口径</span>
+      <div class="seg"><button class="active">均衡目标 120</button><button>上游硬限 200</button></div>
+      <span style="color:var(--muted)">目标使用率 r</span><input class="chip" style="padding:4px 10px;width:70px" value="60%">
+      <span class="sp"></span><span class="note" style="margin:0">口径切换待 E8 定案；变更记录操作人与审计</span>
+    </div>
+    <div class="note">活跃身份下限 = 需求 ÷（daily_cap × r）。低谷时把闲置身份回收回共享储备，出票按跨账使用率均衡取用。日池耗尽异常与均衡度偏离进告警。</div>
   </div>
 
   <h2>调整判定表 <span class="ref">阈值为初始值，E4 / E7 后校准 · 生产设计篇 §8.3</span></h2>
@@ -1189,13 +1268,13 @@ Base URL: https://assistant-adapter.corp.example/v1
           nums += '<button data-p="' + p + '"' + (p === page ? ' class="cur"' : '') + '>' + p + '</button>';
         }
         pager.innerHTML =
+          '<span class="info">第 ' + from + '–' + to + ' 条 · 共 ' + total + ' 条（演示数据）</span>' +
           '<button data-p="prev"' + (page === 1 ? ' disabled' : '') + '>‹ 上一页</button>' +
           '<span class="pgs">' + nums + '</span>' +
           '<button data-p="next"' + (page === pages ? ' disabled' : '') + '>下一页 ›</button>' +
           '<span>每页 <select>' + [5, 10, 20].map(n =>
             '<option' + (n === size ? ' selected' : '') + '>' + n + '</option>').join('') +
-          '</select> 条</span>' +
-          '<span class="info">第 ' + from + '–' + to + ' 条 · 共 ' + total + ' 条（演示数据）</span>';
+          '</select> 条</span>';
       }
       pager.addEventListener('click', (e) => {
         const btn = e.target.closest('button[data-p]');
