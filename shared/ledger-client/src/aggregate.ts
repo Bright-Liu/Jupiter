@@ -102,6 +102,9 @@ export async function recomputeAggregates(
   keys: AffectedKey[],
 ): Promise<void> {
   for (const key of keys) {
+    // 已知边界：跨窗口尝试（如 23:59 开始、次日 0:01 结束）结束时只重算结束窗口
+    // 的键，起始窗口的旧聚合行暂态保留开始时的计数，直至该键下次被触碰才自愈
+    // （keyed recompute 固有行为，与简报窗口归属规则一致；对账走 reconciliation）。
     const isWeekly = key.ledger_kind === 'weekly';
     const table = isWeekly ? 'identity_usage_weekly' : 'identity_usage_daily';
     const channel = isWeekly ? 'channel2' : 'channel1';
@@ -110,6 +113,8 @@ export async function recomputeAggregates(
       `DELETE FROM ${table} WHERE identity_id = $1 AND ledger_kind = $2 AND window_start = $3::timestamptz AND model = $4`,
       [key.identity_id, key.ledger_kind, key.window_start, key.model],
     );
+    // 直连调用（不经 writer）传无匹配尝试的键会插入一条全 0 计数行；
+    // writer 路径的 keys 必来自真实事件，不会出现该形态。
     await runner.query(
       `INSERT INTO ${table} (${USAGE_COLUMNS})
        SELECT $1::text, $2::text, $3::timestamptz, $4::text,
@@ -160,6 +165,8 @@ export async function queryIdentityUsage(
   if (filter.identity_id !== undefined) {
     addCondition('identity_id = ', filter.identity_id);
   }
+  // models 语义与 kinds 不同：空数组视为不过滤返回全量；kinds 空数组映射
+  // 两表都不选、返回空集（两行为均为有意设计，勿「统一」掉任何一侧）。
   if (filter.models !== undefined && filter.models.length > 0) {
     addCondition('model = ANY(', filter.models);
   }
