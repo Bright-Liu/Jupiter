@@ -1,0 +1,27 @@
+# seat-router 本地开发依赖。凭据仅供本地开发（postgres/postgres），不得用于生产部署。
+# 启动：docker compose up -d；集成测试默认连接 postgres://postgres:postgres@localhost:5432/seat_router
+services:
+  postgres:
+    image: postgres:16
+    container_name: seat-router-postgres
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: seat_router
+    ports:
+      - '5432:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d seat_router']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    container_name: seat-router-redis
+    ports:
+      - '6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
