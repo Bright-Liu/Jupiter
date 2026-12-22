@@ -1,0 +1,26 @@
+{
+  "name": "agy-shell",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jupiter agy-runtime agy-shell 服务：OpenAI 兼容协议层，封装 agy ACP 上游（POC 03 协议执行层迁入）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-attachment": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
+    "@jupiter/contracts": "file:../../shared/contracts",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
