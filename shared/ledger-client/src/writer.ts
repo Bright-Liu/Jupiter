@@ -90,6 +90,8 @@ export class LedgerClient {
   private processing = false;
   private retries = 0;
   private closed = false;
+  /** 已挂过 error 监听的借出连接（pg Pool 复用同一 client 对象，防监听累积）。 */
+  private readonly errorHookedClients = new WeakSet<object>();
 
   constructor(pool: Pool, options: LedgerClientOptions = {}) {
     this.pool = pool;
@@ -211,6 +213,8 @@ export class LedgerClient {
       this.retryTimer = null;
       void this.flush();
     }, delay);
+    // 与 interval 一致：退避重试是后台职责，不阻止进程自然退出。
+    this.retryTimer.unref?.();
   }
 
   /** 重试预算耗尽：从队头优先牺牲最旧 end 项（全是 start 时牺牲最旧 start）。 */
@@ -235,7 +239,11 @@ export class LedgerClient {
     const client = (await this.pool.connect()) as PoolClientLike;
     // 借出期间连接被对端杀掉时 pg 会在 client 上发 'error'：吞掉即可，
     // 在途查询已以异常收场，错误经 flush 的 catch 进入计数与退避。
-    client.on('error', () => {});
+    // 每个连接对象只挂一次（pg 会复用连接对象，重复挂会让监听无上限累积）。
+    if (!this.errorHookedClients.has(client)) {
+      client.on('error', () => {});
+      this.errorHookedClients.add(client);
+    }
     try {
       await client.query('BEGIN');
       const starts = batch.filter((item) => item.kind === 'start').map((item) => item.record as StartRecord);

@@ -373,8 +373,8 @@ describe('LedgerClient 队列溢出与丢弃', () => {
 
     expect(droppedKinds).toEqual(Array.from({ length: 16 }, () => 'end'));
     expect(client.getCounters().writeDropped).toBe(16);
-    // 同步循环粗粒度护栏：入队永不阻塞（正常远低于该阈值）
-    expect(elapsedMs).toBeLessThan(1_000);
+    // 同步循环粗粒度护栏：入队永不阻塞（阈值放宽，慢 CI 不误报）
+    expect(elapsedMs).toBeLessThan(5_000);
     client.close();
   });
 

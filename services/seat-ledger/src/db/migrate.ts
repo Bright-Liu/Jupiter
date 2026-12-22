@@ -7,8 +7,8 @@ import { Client } from 'pg';
  * 台账专用 schema（design.md D1）：所有台账表都住在这里，
  * 绝不读写 seat_control（seat-router 平台表）与 New API 的 public 表。
  *
- * 与 shared/ledger-client/src/db.ts 的 LEDGER_SCHEMA 同值：该包出口尚未 re-export
- * db 模块（Task 5 补），服务侧先本地定义同一常量；Task 5 出口后应切换为包导入。
+ * 与 @jupiter/ledger-client 的 LEDGER_SCHEMA 同值（包出口已 re-export db 模块）。
+ * 服务侧保留本地常量：迁移 SQL 组装属于服务职责，避免为单个常量引整包。
  */
 export const LEDGER_SCHEMA = 'seat_ledger';
 

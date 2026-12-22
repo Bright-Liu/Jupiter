@@ -158,9 +158,9 @@ describe('LedgerClient 端到端写入', () => {
 
 describe('LedgerClient 数据库故障注入', () => {
   it('停库时连发 50 个事件全部同步返回，起库后队列余量恢复写入', async () => {
-    docker(['stop', 'jupiter-ledger-postgres']);
     const enqueuedAt = Date.now();
     try {
+      docker(['stop', 'jupiter-ledger-postgres']);
       const client = new LedgerClient(pool, { baseBackoffMs: 50, maxRetries: 3, flushIntervalMs: 0 });
       for (let i = 0; i < 50; i += 1) {
         client.startAttempt({ ...START_INPUT, correlation_id: `req_stop_${String(i).padStart(2, '0')}`, attempt_no: i + 1 });
@@ -173,15 +173,18 @@ describe('LedgerClient 数据库故障注入', () => {
 
       docker(['start', 'jupiter-ledger-postgres']);
       await waitForPostgres(pool);
-      // 恢复后的落库由退避计时器与手动 flush 竞争完成：轮询等待队列清空，
-      // 容忍停库期间重试预算耗尽牺牲的极少数 start（每 4 次失败牺牲 1 个）。
+      // 恢复后的落库由退避计时器与手动 flush 竞争完成。停库期间重试预算
+      // 耗尽会牺牲 start（约 750ms 一轮、每轮 1 个），不是「极少数」——
+      // 断言用精确不变量：落库数 + 丢弃数 = 50，对慢 CI 完全鲁棒。
       const deadline = Date.now() + 15_000;
       for (;;) {
         await client.flush();
         const { rows } = await pool.query('SELECT count(*)::int AS n FROM seat_ledger.attempts');
-        if ((rows[0] as { n: number }).n >= 40) break;
+        const persisted = (rows[0] as { n: number }).n;
+        const dropped = client.getCounters().writeDropped;
+        if (persisted + dropped >= 50) break;
         if (Date.now() > deadline) {
-          throw new Error(`recovery flush did not drain queue: attempts=${(rows[0] as { n: number }).n}`);
+          throw new Error(`recovery flush did not drain queue: attempts=${persisted} dropped=${dropped}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
