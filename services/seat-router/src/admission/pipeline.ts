@@ -72,9 +72,9 @@ async function modelAuthGuard(request: FastifyRequest, _reply: FastifyReply): Pr
   if (typeof model !== 'string' || model.length === 0) {
     throw new AppError('request model is not authorized for this caller', { code: 'model_not_allowed' });
   }
-  assertModelAllowed(model, request.callerModelPatterns ?? []);
-  // 授权通过即记录模型名：请求可观测钩子据此在响应结束时计入模型请求指标。
-  request.admittedModel = model;
+  // 授权通过即记录命中的授权 pattern（评审 I1）：指标 model 标签值取 pattern 而非
+  // 客户端原始模型串，基数上界 = 每 caller 授权 pattern 数 × caller 数。
+  request.admittedModel = assertModelAllowed(model, request.callerModelPatterns ?? []);
 }
 
 /** 创建租约释放器（幂等）：停止心跳 → HDEL → 清空请求上下文 → 并发仪表减一。 */

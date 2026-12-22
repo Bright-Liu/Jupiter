@@ -11,7 +11,6 @@ import { attachRequestObservability, registerMetricsRoute, type ServiceMetrics }
 /**
  * 统一错误响应体：OpenAI 兼容的 error 对象，含稳定错误码、可读消息与关联 ID。
  * 非计划内错误统一按 500 `internal_error` 返回，绝不透出堆栈或内部细节。
-/**
  * 服务端框架自身错误（如 404）的一期处理同样走这里；细分留给后续任务。
  * 稳定错误码同时写入请求上下文（rejectionCode），供请求可观测钩子在日志中记录失败原因
  * （specs/platform-operations「鉴权失败日志」场景：关联 ID、来源 IP、失败原因与时间）。

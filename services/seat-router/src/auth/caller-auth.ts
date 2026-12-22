@@ -120,7 +120,6 @@ export function createCallerAuthHook(deps: CallerAuthDeps): CallerAuthHook {
       await keys.touchLastUsed(record.keyId, new Date()).catch(() => undefined);
 
       request.callerModelPatterns = modelPatterns;
-      request.callerModelPatterns = modelPatterns;
     } catch (error) {
       if (error instanceof AppError) throw error;
       // 数据库不可达等基础设施故障：拒绝新请求（503），绝不降级放行（spec「准入基础设施故障」）。

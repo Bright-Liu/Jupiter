@@ -18,8 +18,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
  * OpenSpec 变更评审），按 caller_id、路由、状态码的明细由结构化请求日志承担（见
  * attachRequestObservability，规格「至少包含 caller_id、关联 ID、路由、状态码…」）。
  *
- * 指标标签值安全边界：caller_id 来自数据库记录（或匿名占位），model 来自已授权模型名，
- * 绝不含 APIKey、密钥哈希、提示词正文或连接串。
+ * 指标标签值安全边界：caller_id 来自数据库记录（或匿名占位），model 取命中的授权
+ * pattern（基数有界，评审 I1），绝不含 APIKey、密钥哈希、提示词正文或连接串。
  */
 
 /** 三个注册指标的常量名；构造时对照契约注册表校验。 */
@@ -49,7 +49,11 @@ export interface ResponseObservation {
   statusCode: number;
   /** 接入方 ID；缺省（未鉴权）按匿名占位计数。 */
   callerId?: string;
-  /** 通过完整准入链的模型名；缺省表示请求未过准入（被拒或非推理路由）。 */
+  /**
+   * 通过完整准入的授权 pattern（如 `agy-gemini-*` 或精确名）；缺省表示请求未过准入。
+   * 值由 pipeline 的 modelAuthGuard 从 assertModelAllowed 取得，绝不使用客户端原始
+   * 模型串——model 标签基数上界 = 每 caller 授权 pattern 数 × caller 数（评审 I1）。
+   */
   admittedModel?: string;
 }
 

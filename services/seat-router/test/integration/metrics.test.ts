@@ -227,18 +227,37 @@ describe('指标埋点与请求日志（真实 PG + Redis 完整准入链）', (
     ).resolves.toBe(1);
   });
 
-  it('准入通过 501：模型请求计数按 caller/model/channel/status 记录', async () => {
+  it('准入通过 501：模型请求计数按 caller/model/channel/status 记录（model 标签为授权 pattern，评审 I1）', async () => {
     const callerSecret = await seedKey();
     const response = await inference(callerSecret);
     expect(response.statusCode).toBe(501);
     await expect(
       seriesValue(metrics, 'jupiter_model_requests_total', {
         caller_id: CALLER_BASE.callerId,
-        model: AUTHORIZED_MODEL,
+        model: 'agy-gemini-*',
         channel: 'unrouted',
         status: '501',
       })
     ).resolves.toBe(1);
+  });
+
+  it('model 标签归一化为授权 pattern：glob 下 50 个互异模型名只产生 pattern 集合内的标签值（Task 8 评审 I1）', async () => {
+    const callerSecret = await seedKey();
+    // 已注册接入方在 RPM 配额内蓄意用互异模型名打爆基数：全部命中 agy-gemini-* 授权。
+    for (let i = 0; i < 50; i += 1) {
+      const response = await inference(callerSecret, `agy-gemini-variant-${i}`);
+      expect(response.statusCode).toBe(501);
+    }
+    const metric = metrics.registry.getSingleMetric('jupiter_model_requests_total');
+    const values = metric ? (await metric.get()).values : [];
+    const callerSeries = values.filter((v) => v.labels.caller_id === CALLER_BASE.callerId);
+    const modelValues = callerSeries.map((v) => v.labels.model);
+    // 标签值集合必须恒等于授权 pattern 集合（基数上界 = pattern 数 × caller 数），
+    // 而不是客户端可控的 50 个互异原始模型串。
+    expect(new Set(modelValues)).toEqual(new Set(['agy-gemini-*']));
+    // 50 次准入全部计数到同一条序列：序列数 1，计数值 50，一个不丢。
+    expect(callerSeries).toHaveLength(1);
+    expect(callerSeries[0]?.value).toBe(50);
   });
 
   it('并发仪表：在途请求期间为 1，释放后归零（真实服务端 + 真实悬挂）', async () => {

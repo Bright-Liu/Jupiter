@@ -64,6 +64,12 @@ describe('assertModelAllowed（纯逻辑契约）', () => {
   it('rejects malformed model names instead of matching them', () => {
     expectModelRejected(() => assertModelAllowed('', ['agy-gemini-*']));
   });
+
+  it('returns the matched authorization pattern（Task 8 评审 I1：指标 model 标签归一化的数据源）', () => {
+    expect(assertModelAllowed('agy-gemini-4-carbon', ['agy-gemini-*'])).toBe('agy-gemini-*');
+    expect(assertModelAllowed('gpt-4o', ['glm-5', 'gpt-4o'])).toBe('gpt-4o');
+    expect(assertModelAllowed('foo-bar', ['exact-a', 'foo-*'])).toBe('foo-*');
+  });
 });
 
 describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
