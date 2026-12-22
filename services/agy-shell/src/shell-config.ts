@@ -1,3 +1,13 @@
+/**
+ * POC 形态配置（Task 2 起从生产配置派生）。
+ *
+ * loadShellConfig 现在内部走 loadProductionConfig（zod fail-fast）：身份配置缺失或
+ * 成对校验不过时直接抛 ConfigError，满足 tasks.md 1.2「缺失必需配置时启动失败且
+ * 不输出秘密值」。直接构造 ShellConfig 的旧路径保留为 shellConfigFromProduction，
+ * 供测试与后续任务注入派生值。
+ */
+import path from 'node:path';
+import { loadProductionConfig, type ProductionConfig } from './config.js';
 import type { ResolvedAgyAcpConfig } from './vendor/types.js';
 
 /** Server-side configuration resolved from environment variables (no schema library in the POC). */
@@ -6,6 +16,10 @@ export interface ShellConfig {
   port: number;
   /** When set, /v1/* requires `Authorization: Bearer <token>`. Fixes POC 01 defect V1. */
   authToken?: string;
+  /** Serving identity (Task 2 起)：透传给台账事件与 /healthz 观测面。 */
+  identityId?: string;
+  /** Identity directory root；存在时 agy.extraAgyArgs 注入目录隔离参数。 */
+  identityRoot?: string;
   breaker: {
     /** Rolling window (ms) for counting upstream 429s. Default 10 min per production design 6.2. */
     windowMs: number;
@@ -16,37 +30,39 @@ export interface ShellConfig {
   };
 }
 
-function num(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === '') return fallback;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
-}
-
-export function loadShellConfig(env: NodeJS.ProcessEnv = process.env): ShellConfig {
-  const idleMinutes = num('AGY_SHELL_IDLE_MINUTES', 15);
+/** 从生产配置派生 POC ShellConfig；identityRoot 存在时注入 agy 目录隔离参数。 */
+export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
   const agy: ResolvedAgyAcpConfig = {
     providerId: 'agy-shell',
     providerName: 'Agy Shell (POC 03)',
-    agyPath: env.AGY_BIN?.trim() || undefined,
+    agyPath: cfg.agyPath,
     workingDirectory: undefined,
-    idleTtlMs: Math.round(idleMinutes * 60_000),
+    idleTtlMs: cfg.idleTtlMs,
     batchWindowMs: 25,
-    startupTimeoutMs: num('AGY_SHELL_STARTUP_TIMEOUT_MS', 30_000),
+    startupTimeoutMs: cfg.startupTimeoutMs,
     requestTimeoutMs: 0,
     maxToolOutputBytes: 0,
     maxContextWindow: 500_000,
     resumeSessions: true,
+    ...(cfg.identityRoot !== undefined
+      ? { extraAgyArgs: ['--gemini-dir', path.join(cfg.identityRoot, 'gemini'), '--app-data-dir', path.join(cfg.identityRoot, 'app-data')] }
+      : {}),
   };
-  const token = env.AGY_SHELL_TOKEN?.trim();
   return {
     agy,
-    port: Math.round(num('AGY_SHELL_PORT', 8787)),
-    authToken: token ? token : undefined,
+    port: cfg.port,
+    ...(cfg.authToken !== undefined ? { authToken: cfg.authToken } : {}),
+    ...(cfg.identityId !== undefined ? { identityId: cfg.identityId } : {}),
+    ...(cfg.identityRoot !== undefined ? { identityRoot: cfg.identityRoot } : {}),
     breaker: {
-      windowMs: num('AGY_SHELL_WINDOW_MS', 600_000),
-      rateLimitThreshold: Math.max(1, Math.round(num('AGY_SHELL_429_THRESHOLD', 2))),
-      cooldownMs: num('AGY_SHELL_COOLDOWN_MS', 600_000),
+      windowMs: cfg.breaker.windowMs,
+      rateLimitThreshold: cfg.breaker.rateLimitThreshold,
+      cooldownMs: cfg.breaker.cooldownMs,
     },
   };
+}
+
+/** 解析环境变量为 POC ShellConfig；内部经 loadProductionConfig 做 fail-fast 校验。 */
+export function loadShellConfig(env: NodeJS.ProcessEnv = process.env): ShellConfig {
+  return shellConfigFromProduction(loadProductionConfig(env));
 }

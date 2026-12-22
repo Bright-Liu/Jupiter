@@ -1,5 +1,7 @@
 // Vendor 来源：dsh-agy-native @ a93fb2b，经 pocs/03-agy-shell 迁入本服务。
-// 本 change 内的修改清单：（当前为空，文件保持 POC 原样）。
+// 本 change 内的修改清单：
+// - 2026-12-22（Task 2）：#open() 拼接 cfg.extraAgyArgs（多身份目录隔离参数，置于
+//   --process-per-session 探测之前）；其余逻辑保持 POC 原样。
 import fs from 'node:fs';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type {
@@ -499,7 +501,10 @@ class SharedTransport {
       agyPath,
       cwd: cfg.workingDirectory,
       startupTimeoutMs: cfg.startupTimeoutMs,
-      extraArgs: await supportsProcessPerSession(agyPath) ? ['--process-per-session'] : [],
+      extraArgs: [
+        ...(cfg.extraAgyArgs ?? []),
+        ...(await supportsProcessPerSession(agyPath) ? ['--process-per-session'] : []),
+      ],
     });
     this.#client = client;
     try {

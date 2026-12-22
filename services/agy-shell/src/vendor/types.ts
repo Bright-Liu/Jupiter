@@ -1,5 +1,7 @@
 // Vendor 来源：dsh-agy-native @ a93fb2b，经 pocs/03-agy-shell 迁入本服务。
-// 本 change 内的修改清单：（当前为空，文件保持 POC 原样）。
+// 本 change 内的修改清单：
+// - 2026-12-22（Task 2）：ResolvedAgyAcpConfig 新增可选字段 extraAgyArgs（多身份目录隔离的
+//   agy CLI 参数注入），由 shell-config 填充、worker-pool 拼接；其余逻辑保持 POC 原样。
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 
 /** Recognized reasoning effort levels in ascending order of compute effort. */
@@ -139,6 +141,12 @@ export interface ResolvedAgyAcpConfig {
   maxContextWindow: number;
   resumeSessions: boolean;
   cacheDir?: string;
+  /**
+   * Extra CLI args prepended when spawning `agy acp` (Jupiter addition, 2026-12-22):
+   * identity-directory isolation (`--gemini-dir` / `--app-data-dir`), composed in
+   * `AgyWorkerPool` before the `--process-per-session` probe.
+   */
+  extraAgyArgs?: readonly string[];
 }
 
 /** Diagnostic report produced by `runDoctor()`. */

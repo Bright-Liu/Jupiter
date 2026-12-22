@@ -1,0 +1,204 @@
+/**
+ * agy-shell 生产配置（tasks.md 1.2）：zod fail-fast 解析环境变量。
+ *
+ * 纪律（tasks.md 1.2）：缺失必需配置时启动失败，且任何错误信息不得输出秘密值——
+ * ConfigError.message 只含字段名与缺失事实，末尾拼接 redactEnv() 的变量名清单防意外。
+ *
+ * 环境变量（缺省值）：
+ * - AGY_SHELL_IDENTITY_ID / AGY_SHELL_IDENTITY_ROOT：必需，必须成对给出；ROOT 下派生
+ *   geminiDir=<root>/gemini、appDataDir=<root>/app-data（Task 6 双身份隔离的基础）。
+ * - AGY_SHELL_PORT（8787）、AGY_SHELL_IDLE_MINUTES（15）、AGY_SHELL_ROUND_TIMEOUT_MS（300000）、
+ *   AGY_SHELL_STARTUP_TIMEOUT_MS（30000）、AGY_SHELL_WINDOW_MS（600000）、
+ *   AGY_SHELL_429_THRESHOLD（2）、AGY_SHELL_COOLDOWN_MS（600000）。
+ * - AGY_SHELL_TOKEN：可选，设置后 /v1/* 要求 Bearer 鉴权（POC 01 缺陷 V1 修复的延续）。
+ * - AGY_SHELL_QUOTATYPE（'arjuna'）：用量归一口径标识，Task 4 消费。
+ * - AGY_BIN：可选，agy 可执行文件路径。
+ */
+import path from 'node:path';
+import { z } from 'zod';
+
+/** 配置解析失败。message 只含字段名与缺失事实，绝不回显环境变量值。 */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
+/** 本服务消费的环境变量名（redactEnv 与文档清单同源，避免漂移）。 */
+export const KNOWN_ENV_NAMES: readonly string[] = [
+  'AGY_SHELL_IDENTITY_ID',
+  'AGY_SHELL_IDENTITY_ROOT',
+  'AGY_SHELL_PORT',
+  'AGY_SHELL_IDLE_MINUTES',
+  'AGY_SHELL_ROUND_TIMEOUT_MS',
+  'AGY_SHELL_STARTUP_TIMEOUT_MS',
+  'AGY_SHELL_WINDOW_MS',
+  'AGY_SHELL_429_THRESHOLD',
+  'AGY_SHELL_COOLDOWN_MS',
+  'AGY_SHELL_TOKEN',
+  'AGY_SHELL_QUOTATYPE',
+  'AGY_SHELL_READY_FILE',
+  'AGY_BIN',
+  'AGY_STATE_DIR',
+];
+
+/**
+ * 环境变量摘要：只列变量名与 [REDACTED]/(unset) 占位符，永不输出值。
+ * 用于拼进 ConfigError.message，让运维能看到哪些变量已设置而不泄漏内容。
+ */
+export function redactEnv(env: NodeJS.ProcessEnv): string {
+  return KNOWN_ENV_NAMES.map((name) => `${name}=${env[name] !== undefined && env[name] !== '' ? '[REDACTED]' : '(unset)'}`).join(' ');
+}
+
+/** 数字字段：trim 后空串按未设置处理（回落默认值），非数字报字段名不报值。 */
+function numberField(name: string, defaultValue: number, refine?: { test: (n: number) => boolean; fact: string }) {
+  const base = z
+    .number({ message: `${name} 必须是数字` })
+    .refine((n) => refine === undefined || refine.test(n), {
+      message: refine === undefined ? `${name} 数值不合法` : `${name} ${refine.fact}`,
+    })
+    .default(defaultValue);
+  return z.preprocess((raw) => {
+    if (raw === undefined) return undefined;
+    const s = String(raw).trim();
+    if (s === '') return undefined;
+    const n = Number(s);
+    return Number.isNaN(n) ? raw : n;
+  }, base);
+}
+
+/** 可选字符串字段：trim 后空串按未设置处理。 */
+function optionalString(name: string) {
+  return z.preprocess((raw) => {
+    if (raw === undefined) return undefined;
+    const s = String(raw).trim();
+    return s === '' ? undefined : s;
+  }, z.string().min(1, { message: `${name} 不能为空` }).optional());
+}
+
+const envSchema = z
+  .object({
+    AGY_SHELL_IDENTITY_ID: optionalString('AGY_SHELL_IDENTITY_ID'),
+    AGY_SHELL_IDENTITY_ROOT: optionalString('AGY_SHELL_IDENTITY_ROOT'),
+    AGY_SHELL_PORT: numberField('AGY_SHELL_PORT', 8787, {
+      test: (n) => Number.isInteger(n) && n >= 0 && n <= 65535,
+      fact: '必须是 0-65535 的整数',
+    }),
+    AGY_SHELL_IDLE_MINUTES: numberField('AGY_SHELL_IDLE_MINUTES', 15, {
+      test: (n) => Number.isFinite(n) && n > 0,
+      fact: '必须大于 0',
+    }),
+    AGY_SHELL_ROUND_TIMEOUT_MS: numberField('AGY_SHELL_ROUND_TIMEOUT_MS', 300_000, {
+      test: (n) => Number.isFinite(n) && n > 0,
+      fact: '必须大于 0',
+    }),
+    AGY_SHELL_STARTUP_TIMEOUT_MS: numberField('AGY_SHELL_STARTUP_TIMEOUT_MS', 30_000, {
+      test: (n) => Number.isFinite(n) && n > 0,
+      fact: '必须大于 0',
+    }),
+    AGY_SHELL_WINDOW_MS: numberField('AGY_SHELL_WINDOW_MS', 600_000, {
+      test: (n) => Number.isFinite(n) && n > 0,
+      fact: '必须大于 0',
+    }),
+    AGY_SHELL_429_THRESHOLD: numberField('AGY_SHELL_429_THRESHOLD', 2, {
+      test: (n) => Number.isInteger(n) && n >= 1,
+      fact: '必须是大于等于 1 的整数',
+    }),
+    AGY_SHELL_COOLDOWN_MS: numberField('AGY_SHELL_COOLDOWN_MS', 600_000, {
+      test: (n) => Number.isFinite(n) && n > 0,
+      fact: '必须大于 0',
+    }),
+    AGY_SHELL_TOKEN: optionalString('AGY_SHELL_TOKEN'),
+    AGY_SHELL_QUOTATYPE: optionalString('AGY_SHELL_QUOTATYPE'),
+    AGY_BIN: optionalString('AGY_BIN'),
+  })
+  .superRefine((val, ctx) => {
+    const idGiven = val.AGY_SHELL_IDENTITY_ID !== undefined;
+    const rootGiven = val.AGY_SHELL_IDENTITY_ROOT !== undefined;
+    if (idGiven && !rootGiven) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'AGY_SHELL_IDENTITY_ID 与 AGY_SHELL_IDENTITY_ROOT 必须成对配置：当前仅配置了 AGY_SHELL_IDENTITY_ID，缺少 AGY_SHELL_IDENTITY_ROOT',
+      });
+      return;
+    }
+    if (!idGiven && rootGiven) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'AGY_SHELL_IDENTITY_ID 与 AGY_SHELL_IDENTITY_ROOT 必须成对配置：当前仅配置了 AGY_SHELL_IDENTITY_ROOT，缺少 AGY_SHELL_IDENTITY_ID',
+      });
+      return;
+    }
+    if (!idGiven && !rootGiven) {
+      ctx.addIssue({
+        code: 'custom',
+        message: '缺少必需配置：AGY_SHELL_IDENTITY_ID 与 AGY_SHELL_IDENTITY_ROOT 必须成对给出',
+      });
+    }
+  });
+
+/** 生产配置解析结果。geminiDir/appDataDir/extraAgyArgs 由 identityRoot 派生。 */
+export interface ProductionConfig {
+  identityId: string;
+  identityRoot: string;
+  /** agy 会话状态目录：<identityRoot>/gemini。 */
+  geminiDir: string;
+  /** agy 应用数据目录：<identityRoot>/app-data。 */
+  appDataDir: string;
+  /** 注入 agy 的隔离参数（worker-pool 拼在 --process-per-session 之前）。 */
+  extraAgyArgs: readonly string[];
+  agyPath?: string;
+  port: number;
+  idleMinutes: number;
+  idleTtlMs: number;
+  /** 单回合超时（毫秒），0 之外的正数；Task 3 的回合超时取消消费。 */
+  roundTimeoutMs: number;
+  startupTimeoutMs: number;
+  authToken?: string;
+  /** 用量归一口径标识（Task 4 normalizeUsage 消费）。 */
+  quotatype: string;
+  breaker: {
+    windowMs: number;
+    rateLimitThreshold: number;
+    cooldownMs: number;
+  };
+}
+
+/** 解析生产配置；任何失败抛 ConfigError，message 不含环境变量值。 */
+export function loadProductionConfig(env: NodeJS.ProcessEnv = process.env): ProductionConfig {
+  const parsed = envSchema.safeParse(env);
+  if (!parsed.success) {
+    const facts = parsed.error.issues.map((issue) => issue.message).join('; ');
+    throw new ConfigError(`agy-shell 配置解析失败：${facts}\n[env] ${redactEnv(env)}`);
+  }
+  const v = parsed.data;
+  // superRefine 已保证成对；这里做类型收窄。
+  const identityId = v.AGY_SHELL_IDENTITY_ID;
+  const identityRoot = v.AGY_SHELL_IDENTITY_ROOT;
+  if (identityId === undefined || identityRoot === undefined) {
+    throw new ConfigError(`agy-shell 配置解析失败：身份配置缺失\n[env] ${redactEnv(env)}`);
+  }
+  const geminiDir = path.join(identityRoot, 'gemini');
+  const appDataDir = path.join(identityRoot, 'app-data');
+  return {
+    identityId,
+    identityRoot,
+    geminiDir,
+    appDataDir,
+    extraAgyArgs: ['--gemini-dir', geminiDir, '--app-data-dir', appDataDir],
+    ...(v.AGY_BIN !== undefined ? { agyPath: v.AGY_BIN } : {}),
+    port: v.AGY_SHELL_PORT,
+    idleMinutes: v.AGY_SHELL_IDLE_MINUTES,
+    idleTtlMs: Math.round(v.AGY_SHELL_IDLE_MINUTES * 60_000),
+    roundTimeoutMs: v.AGY_SHELL_ROUND_TIMEOUT_MS,
+    startupTimeoutMs: v.AGY_SHELL_STARTUP_TIMEOUT_MS,
+    ...(v.AGY_SHELL_TOKEN !== undefined ? { authToken: v.AGY_SHELL_TOKEN } : {}),
+    quotatype: v.AGY_SHELL_QUOTATYPE ?? 'arjuna',
+    breaker: {
+      windowMs: v.AGY_SHELL_WINDOW_MS,
+      rateLimitThreshold: v.AGY_SHELL_429_THRESHOLD,
+      cooldownMs: v.AGY_SHELL_COOLDOWN_MS,
+    },
+  };
+}
