@@ -16,11 +16,17 @@
  * 就绪文件内容不合法）在 throw 前先终止已 spawn 的子进程，防进程泄漏。
  * 终止语义（修复轮 1）：先 SIGTERM，等满宽限期（opts.killGraceMs，缺省 5000）
  * 未退出再升级 SIGKILL，SIGKILL 后确认退出才返回。
+ *
+ * 版本固定（tasks.md 3.2）：opts.verify 提供时，spawn 前先对 agy 发布物做 SHA-256
+ * 收据/期望值校验（src/version-pin.ts）；不 ok 不 spawn，直接 throw ShaMismatchError
+ * （实例转 unhealthy 由 Task 9 实例包装层负责），同时累计启动失败计数（本地临时
+ * 计数器，指标名 jupiter_agy_process_start_failures_total 待 contracts 注册后迁移）。
  */
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { createLogger } from './logger.js';
+import { ShaMismatchError, verifyAgyBinary } from './version-pin.js';
 
 /** 就绪文件内容契约。 */
 export interface ReadyPayload {
@@ -41,10 +47,24 @@ export interface ShellProcess {
   kill(): Promise<void>;
 }
 
+export interface SpawnVerifyOptions {
+  /** 要校验的 agy 发布物路径（通常即 env.AGY_BIN 指向的发布物）。 */
+  binaryPath: string;
+  /** 显式期望摘要（十六进制）；与 receiptPath 二选一或同给。 */
+  expectedSha256?: string;
+  /** 安装收据路径（writeReceipt 产物）；缺失/损坏按 receipt-unreadable 拒绝。 */
+  receiptPath?: string;
+}
+
 export interface SpawnShellProcessOptions {
   /** agy-shell 可执行入口（services/agy-shell/dist/main.js 绝对路径）。 */
   entryPath: string;
-  /** 子进程环境变量；必须含 AGY_SHELL_READY_FILE，其余按环境契约注入。 */
+  /**
+   * 子进程环境变量；必须含 AGY_SHELL_READY_FILE，其余按环境契约注入。
+   * 生产组装必须先过 sanitizeShellEnv：整体透传 seat-agent 自身进程环境会把
+   * AGY_STATE_DIR 带进子进程，agy-shell/夹具据此重定向状态目录，静默绕过身份
+   * 目录隔离。直传 AGY_STATE_DIR 仅限测试夹具（见 test/process/two-identities.test.ts）。
+   */
   env: NodeJS.ProcessEnv;
   /** 就绪等待上限（毫秒），超时抛错并终止子进程。 */
   readyTimeoutMs: number;
@@ -53,6 +73,11 @@ export interface SpawnShellProcessOptions {
    * 缺省 5000，非法值回落默认。测试可调短以快速验证升级路径。
    */
   killGraceMs?: number;
+  /**
+   * spawn 前的发布物摘要校验（tasks.md 3.2）；未提供则跳过。生产接入（Task 9
+   * 实例层）必须提供——版本固定是 spec 硬约束，跳过仅适用于尚无收据来源的测试。
+   */
+  verify?: SpawnVerifyOptions;
 }
 
 /** 就绪文件轮询间隔（毫秒）。 */
@@ -64,6 +89,38 @@ const SIGKILL_CONFIRM_MS = 2_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 进程启动失败临时计数器（本地待注册指标 jupiter_agy_process_start_failures_total，
+ * 按 reason 标签分组；与 agy-shell src/metrics.ts 的「待注册指标」注释同口径）。
+ * Task 9 建 src/metrics.ts（同 agy-shell 精简模式）时把本计数器迁移过去，
+ * 读数口与快照面统一，届时删除本模块级 Map。
+ */
+const startFailureCounts = new Map<string, number>();
+
+/** 累计一次启动失败。 */
+function countStartFailure(reason: string): void {
+  startFailureCounts.set(reason, (startFailureCounts.get(reason) ?? 0) + 1);
+}
+
+/** 读某 reason 的启动失败计数（测试与 Task 9 迁移前观测用）。 */
+export function readStartFailureCount(reason: string): number {
+  return startFailureCounts.get(reason) ?? 0;
+}
+
+/**
+ * 生产 env 组装清洗：剔除 AGY_STATE_DIR，返回副本不改入参。
+ * agy-shell 进程与其测试夹具都读该变量决定状态目录，若从 seat-agent 自身进程
+ * 环境整体透传，会静默绕过身份目录隔离。Task 9 实例层组装 spawnShellProcess
+ * 的 env 时必须先过本函数；直传 AGY_STATE_DIR 仅限测试夹具。
+ */
+export const SHELL_ENV_FORBIDDEN_KEYS: readonly string[] = ['AGY_STATE_DIR'];
+
+export function sanitizeShellEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = { ...env };
+  for (const key of SHELL_ENV_FORBIDDEN_KEYS) delete cleaned[key];
+  return cleaned;
 }
 
 function alive(child: ChildProcess): boolean {
@@ -107,7 +164,32 @@ export async function spawnShellProcess(opts: SpawnShellProcessOptions): Promise
   }
 
   const log = createLogger();
-  // 契约注入：端口交给内核分配；运行期禁 CLI 自动更新。其余键原样透传给调用方控制。
+
+  // 版本固定（tasks.md 3.2）：spawn 前校验发布物摘要。不 ok 不 spawn——此处尚无
+  // 子进程，直接 throw，无 terminateChild 需求；unhealthy 转换由 Task 9 包装层负责。
+  if (opts.verify !== undefined) {
+    const verdict = await verifyAgyBinary({
+      binaryPath: opts.verify.binaryPath,
+      expectedSha256: opts.verify.expectedSha256,
+      receiptPath: opts.verify.receiptPath,
+    });
+    if (!verdict.ok) {
+      countStartFailure('sha_mismatch');
+      // 日志纪律（spec）：只记版本与摘要不匹配事实（摘要/版本/发布物路径），
+      // 不含环境变量等其他环境信息。
+      log.error('agy_binary_sha_mismatch', {
+        binary: opts.verify.binaryPath,
+        reason: verdict.reason,
+        actual_sha256: verdict.actualSha256,
+        ...(verdict.expectedSha256 !== undefined ? { expected_sha256: verdict.expectedSha256 } : {}),
+        ...(verdict.version !== undefined ? { version: verdict.version } : {}),
+      });
+      throw new ShaMismatchError(verdict);
+    }
+  }
+
+  // 契约注入：端口交给内核分配；运行期禁 CLI 自动更新。其余键原样透传给调用方控制
+  // （生产调用方须先过 sanitizeShellEnv，见 SpawnShellProcessOptions.env 注释）。
   const env: NodeJS.ProcessEnv = {
     ...opts.env,
     AGY_SHELL_PORT: '0',

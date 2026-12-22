@@ -23,7 +23,8 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { afterAll, expect, test } from 'vitest';
 import { allocateIdentityDir, type IdentityDir } from '../../src/identity-dirs.ts';
-import { spawnShellProcess, type ShellProcess } from '../../src/shell-process.ts';
+import { readStartFailureCount, spawnShellProcess, type ShellProcess } from '../../src/shell-process.ts';
+import { ShaMismatchError, writeReceipt } from '../../src/version-pin.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVICES_ROOT = path.join(HERE, '..', '..', '..');
@@ -70,19 +71,27 @@ test('两身份并行：端口/身份互不串，目录与会话各自独立，k
   const idA = allocateIdentityDir(root, 'agy-a');
   const idB = allocateIdentityDir(root, 'agy-b');
   // AGY_STATE_DIR 落在身份 geminiDir 内：fake-agy 的日志与轨迹库随之进身份目录。
+  // （生产 env 组装必须先过 sanitizeShellEnv 剔除它；测试夹具直传属白名单用法。）
   const stateA = path.join(idA.geminiDir, 'antigravity-cli');
   const stateB = path.join(idB.geminiDir, 'antigravity-cli');
+
+  // Task 8：healthy 版本可正常启动——spawn 前对 AGY_BIN（fake-agy 发布物）做收据
+  // 校验，ok 路径走真实 spawn 链路（两实例共用同一份发布物收据）。
+  const receiptPath = path.join(root, 'agy-receipt.json');
+  await writeReceipt(FAKE_AGY, receiptPath);
 
   const shellA = await spawnShellProcess({
     entryPath: AGY_SHELL_ENTRY,
     env: shellEnv(idA, path.join(root, 'ready-a.json'), stateA),
     readyTimeoutMs: 20_000,
+    verify: { binaryPath: FAKE_AGY, receiptPath },
   });
   spawned.push(shellA);
   const shellB = await spawnShellProcess({
     entryPath: AGY_SHELL_ENTRY,
     env: shellEnv(idB, path.join(root, 'ready-b.json'), stateB),
     readyTimeoutMs: 20_000,
+    verify: { binaryPath: FAKE_AGY, receiptPath },
   });
   spawned.push(shellB);
 
@@ -205,5 +214,37 @@ test('忽略 SIGTERM 的子进程在宽限期后被 SIGKILL 升级终止（修�
   // 查进程表：对 SIGTERM 免疫的进程已被升级 SIGKILL 干掉。
   const leftover = spawnSync('pgrep', ['-f', 'seat-agent-sigkill-.*ignore-sigterm'], { encoding: 'utf8' });
   expect(leftover.status, `不应残留假入口进程：${leftover.stdout}`).toBe(1);
+});
+
+// Task 8 Step 4（tasks.md 3.2）：错误收据下 spawn 被拒且无新进程。
+// 收据是正确发布物的，被校验对象是篡改副本（复制 fake-agy 后追加一行）→
+// receipt-mismatch：不 spawn、抛 ShaMismatchError、sha_mismatch 失败计数 +1、
+// 进程表无任何挂本测试临时目录条目的进程。
+test('错误收据：spawn 被拒（ShaMismatchError）且无新进程', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-agent-sha-mismatch-'));
+  const receiptPath = path.join(root, 'receipt.json');
+  await writeReceipt(FAKE_AGY, receiptPath);
+  const tampered = path.join(root, 'tampered-agy.mjs');
+  fs.copyFileSync(FAKE_AGY, tampered);
+  fs.appendFileSync(tampered, '// tampered\n');
+  // 只睡不写的假入口：实现若错误地先 spawn 再校验，会以就绪超时失败，被 instanceof 拦下。
+  const sleeper = path.join(root, 'sleep-forever.mjs');
+  fs.writeFileSync(sleeper, 'setTimeout(() => {}, 1 << 30);\n');
+
+  const before = readStartFailureCount('sha_mismatch');
+  const err: unknown = await spawnShellProcess({
+    entryPath: sleeper,
+    env: { ...process.env, AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
+    readyTimeoutMs: 20_000,
+    verify: { binaryPath: tampered, receiptPath },
+  }).catch((e: unknown) => e);
+
+  expect(err).toBeInstanceOf(ShaMismatchError);
+  expect((err as ShaMismatchError).result.reason).toBe('receipt-mismatch');
+  expect(readStartFailureCount('sha_mismatch')).toBe(before + 1);
+
+  // 进程表断言：无任何命令行含本测试临时目录名的进程（没有任何子进程被拉起过）。
+  const leftover = spawnSync('pgrep', ['-f', 'seat-agent-sha-mismatch-'], { encoding: 'utf8' });
+  expect(leftover.status, `不应残留本场景子进程：${leftover.stdout}`).toBe(1);
 });
 

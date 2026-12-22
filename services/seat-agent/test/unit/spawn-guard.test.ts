@@ -1,0 +1,71 @@
+// Task 8 Step 3 的单测面：spawn 前守卫（shell-process.ts 接入 version-pin）。
+// a) sanitizeShellEnv 剔除 AGY_STATE_DIR、其余键原样保留且不改入参（ledger 提醒落地：
+//    生产 env 组装必须先过本函数，防身份目录隔离被静默绕过）。
+// b) verify 失败 → spawnShellProcess 直接 throw ShaMismatchError 且不 spawn：
+//    entryPath 指向只睡不写的假入口，若实现错误地先 spawn，会以就绪超时失败而非
+//    校验错误；sha_mismatch 失败计数恰 +1。
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, test } from 'vitest';
+import { readStartFailureCount, sanitizeShellEnv, spawnShellProcess } from '../../src/shell-process.ts';
+import { ShaMismatchError, writeReceipt } from '../../src/version-pin.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SERVICES_ROOT = path.join(HERE, '..', '..', '..');
+const FAKE_AGY = path.join(SERVICES_ROOT, 'agy-shell', 'fixtures', 'fake-agy.mjs');
+
+function makeTempRoot(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'seat-agent-spawn-guard-'));
+}
+
+function sha256Of(filePath: string): string {
+  return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+describe('sanitizeShellEnv', () => {
+  test('a) 剔除 AGY_STATE_DIR，其余键原样保留，不改入参', () => {
+    const input: NodeJS.ProcessEnv = {
+      AGY_STATE_DIR: '/somewhere/state',
+      AGY_BIN: '/bin/agy',
+      AGY_SHELL_READY_FILE: '/tmp/ready.json',
+      PATH: '/usr/bin',
+    };
+
+    const cleaned = sanitizeShellEnv(input);
+
+    expect(cleaned).toEqual({ AGY_BIN: '/bin/agy', AGY_SHELL_READY_FILE: '/tmp/ready.json', PATH: '/usr/bin' });
+    // 入参不被改动（组装方可以继续持有原始环境做别的用途）。
+    expect(input.AGY_STATE_DIR).toBe('/somewhere/state');
+  });
+});
+
+describe('spawnShellProcess 的 verify 接入', () => {
+  test('b) 错误收据：throw ShaMismatchError（reason=receipt-mismatch）且不 spawn，计数 +1', async () => {
+    const root = makeTempRoot();
+    const receiptPath = path.join(root, 'receipt.json');
+    await writeReceipt(FAKE_AGY, receiptPath);
+    const tampered = path.join(root, 'tampered-agy.mjs');
+    fs.copyFileSync(FAKE_AGY, tampered);
+    fs.appendFileSync(tampered, '// tampered\n');
+    // 只睡不写的假入口：实现若错误地先 spawn，将以就绪超时失败，被 instanceof 断言拦下。
+    const sleeper = path.join(root, 'sleep-forever.mjs');
+    fs.writeFileSync(sleeper, 'setTimeout(() => {}, 1 << 30);\n');
+
+    const before = readStartFailureCount('sha_mismatch');
+    const err: unknown = await spawnShellProcess({
+      entryPath: sleeper,
+      env: { AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
+      readyTimeoutMs: 5_000,
+      verify: { binaryPath: tampered, receiptPath },
+    }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ShaMismatchError);
+    const mismatch = err as ShaMismatchError;
+    expect(mismatch.result.reason).toBe('receipt-mismatch');
+    expect(mismatch.result.actualSha256).toBe(sha256Of(tampered));
+    expect(readStartFailureCount('sha_mismatch')).toBe(before + 1);
+  });
+});
