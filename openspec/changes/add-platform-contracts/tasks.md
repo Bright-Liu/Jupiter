@@ -1,6 +1,6 @@
 ## 1. 包骨架
 
-- [ ] 1.1 创建仓库根 package.json 与 npm workspaces（`shared/*`、`web/*`，不纳入 `services/*`），创建 `shared/contracts/` 工程（Node 22、TypeScript、Zod、Vitest、tsc 构建产物），预期 contracts 独立 `npm run typecheck` 与空测试通过，`services/` 下无任何文件改动。
+- [x] 1.1 创建仓库根 package.json 与 npm workspaces（`shared/*`、`web/*`，不纳入 `services/*`），创建 `shared/contracts/` 工程（Node 22、TypeScript、Zod、Vitest、tsc 构建产物），预期 contracts 独立 `npm run typecheck` 与空测试通过，`services/` 下无任何文件改动。
 - [ ] 1.2 建立契约来源映射（design.md D3 表落到各 schema 文件头部注释），预期每个契约文件标注来源章节或代码位置，可按来源复核。
 
 ## 2. 契约条目

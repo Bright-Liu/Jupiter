@@ -8,3 +8,5 @@
 
 /** 包版本，与 package.json 同步维护，仅供消费方诊断输出。 */
 export const CONTRACTS_VERSION = '0.1.0';
+
+export * from './error-codes.js';
