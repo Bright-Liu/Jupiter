@@ -136,6 +136,40 @@ describe('markBusy/markIdle 计数接口（busy 判定，Task 10 接线）', () 
   });
 });
 
+describe('markDraining 排空推态（busy→draining，Task 11 接线）', () => {
+  test('busy 推入 draining：activeRounds 保留，markIdle 只减计数不回 ready，终态归 stop', async () => {
+    const { inst } = makeInstanceWithFakeSpawn('agy-drain-state', makeTempRoot());
+    await inst.start();
+    inst.markBusy();
+    expect(inst.state).toBe('busy');
+
+    inst.markDraining();
+    expect(inst.state).toBe('draining');
+    expect(inst.health().activeRounds).toBe(1);
+
+    // 排空期间在途回合结算：计数归零但 draining 不回 ready（D5：排空后只能 stopped）。
+    inst.markIdle();
+    expect(inst.health().activeRounds).toBe(0);
+    expect(inst.state).toBe('draining');
+
+    // draining→stopped 合法：stop() 幂等收尾。
+    await expect(inst.stop()).resolves.toBeUndefined();
+    expect(inst.state).toBe('stopped');
+  });
+
+  test('非 busy 态无排空边：ready/idle 调用抛 IllegalTransitionError', async () => {
+    const { inst } = makeInstanceWithFakeSpawn('agy-drain-guard', makeTempRoot());
+    await inst.start();
+    expect(inst.state).toBe('ready');
+    expect(() => inst.markDraining()).toThrow(IllegalTransitionError);
+
+    inst.markIdleCandidate();
+    expect(inst.state).toBe('idle');
+    expect(() => inst.markDraining()).toThrow(IllegalTransitionError);
+    expect(inst.state).toBe('idle');
+  });
+});
+
 describe('health() 形态与 stop() 语义', () => {
   test('新实例：starting、无 pid、lastActivityAt null', () => {
     const inst = new IdentityInstance({ identityId: 'agy-fresh', config: configWithoutVerifySource(makeTempRoot()) });

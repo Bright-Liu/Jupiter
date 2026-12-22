@@ -11,7 +11,7 @@
  * - POST /v1/identities/:identityId/stop   → 202 {state}；在途回合 >0 → 409 附 activeRounds
  * - POST /v1/identities/:identityId/rounds → 透传 agy-shell /v1/chat/completions
  * - POST /v1/rounds/:roundId/cancel        → 透传 agy-shell cancel；roundId 未知 → 404
- * - POST /v1/drain                         → 排空占位（Task 11 换真实实现）
+ * - POST /v1/drain                         → 排空（drain.ts 实现经 opts.drain 注入）
  *
  * 本地错误码口径（{error:{code,message}} 统一包络）：
  * - identity_unavailable_local 带后缀 _local，是 pod 本地码，区别于 contracts 的 draft 码
@@ -31,14 +31,15 @@
  *   x-agy-session；转发体剥离关联字段，只剩 OpenAI 面（model/messages/stream）。
  * - SSE 直通：上游 content-type 为 text/event-stream 时分片原样透传；客户端断开
  *   （响应 close 且未写完）→ abort 上游 fetch（断开即断上游）。分片透传由契约测试
- *   钉住；断开传播的全链路进程测试在 Task 11 随 drain 测试覆盖。
+ *   钉住；断开传播的全链路进程测试在 test/process/drain.test.ts 场景 d 覆盖。
  * - roundId 登记：转发前登记 attempt_id → identityId（cancel 路由的寻址面，也是
  *   Task 11 drain 未完成清单的数据源），结算注销。
  *
- * drain 占位（预检裁决）：进入 pod 级 draining 标记、重复 drain → 409、立即返回
- * {completed:true, unfinished:[]}。真实等待（等在途回合结束、超时输出 unfinished、
- * 完成后停实例）是 Task 11 的活——调用点收敛在 drainFn，届时在 main.ts 注入实现即可，
- * 本文件路由逻辑不变。排空执行器异常时复位标记允许重试；成功后标记保持（Pod 随退场）。
+ * drain（tasks.md 4.1）：进入 pod 级 draining 标记、重复 drain → 409；真实排空在
+ * drain.ts（等待在途回合、超时输出 {identityId, roundIds} 未完成清单、完成后停实例），
+ * 由 main.ts 经 opts.drain 注入，调用点收敛在 drainFn——路由逻辑不变。排空执行器异常
+ * 时复位标记允许重试；成功后标记保持（Pod 随退场）。未完成清单数据源是下方登记表，
+ * 经 DrainContext 只读视图交给 drain 实现。
  *
  * 认证与绑定：/v1 组路由统一挂 createAuthHook（token 配置且 Bearer 不符 → 401，
  * 不进入处理器，故 start/stop/drain 等变更操作不执行）；/healthz 是 k8s 探针面不挂。
@@ -84,10 +85,19 @@ export interface DrainOptions {
 }
 
 /**
- * 排空实现（可替换注入面）：Task 11 的真实排空在 main.ts 注入；缺省占位立即完成。
- * 本文件只定义调用点（路由 → drainFn），替换实现不改路由。
+ * 排空执行器的在途回合只读视图（Task 11）：roundId 清单的数据源（下方登记表）归属
+ * 本文件，drain 实现经此快照读取，登记表归属与写入点不变。
  */
-export type DrainFn = (opts: DrainOptions) => Promise<DrainResult>;
+export interface DrainContext {
+  listInFlight(): Array<{ identityId: string; roundId: string }>;
+}
+
+/**
+ * 排空实现（可替换注入面）：main.ts 注入 drain.ts 的真实排空（等待在途回合、超时输出
+ * 未完成清单、完成后停实例）；缺省占位立即完成，供未注入的测试场景使用。
+ * 本文件只定义调用点（路由 → drainFn）与在途回合视图，替换实现不改路由。
+ */
+export type DrainFn = (opts: DrainOptions, ctx: DrainContext) => Promise<DrainResult>;
 
 /** drain 缺省超时（毫秒）；body.timeout_ms 与 opts.drainTimeoutMs 都未给时使用。 */
 const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
@@ -164,19 +174,22 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
   // pod 级排空标记：drain 进入即置位（成功后保持——Pod 随之退场；执行器异常复位允许重试）。
   // 置位期间 rounds 路由 503 identity_unavailable_local（排空中不接新回合）。
   let draining = false;
-  // drain 执行器：Task 11 前为立即完成占位（预检裁决，不做真实等待）。
+  // drain 执行器：缺省为立即完成占位；main.ts 注入 drain.ts 的真实排空（Task 11）。
   const drainFn: DrainFn =
     opts.drain ??
     (async (): Promise<DrainResult> => {
-      // 占位实现：completed 恒 true、unfinished 恒空。Task 11 替换为：等待在途回合结束
-      //（超时输出 {identityId, roundIds} 未完成清单，数据源即下方 rounds 登记表），
-      // 完成后停止实例。替换时在 main.ts 传 opts.drain，本文件路由逻辑不动。
+      // 占位实现：completed 恒 true、unfinished 恒空（未注入 drain 时的测试缺省）。
       return { completed: true, unfinished: [] };
     });
 
   // 在途回合登记表：attempt_id（= agy-shell roundId）→ identityId。
   // 写入点：rounds 转发前；注销点：回合结算（应答完成/上游失败/客户端断开/cancel 透传后）。
   const inFlightRounds = new Map<string, { identityId: string }>();
+
+  // drain 执行器的只读视图：登记表快照投影（Task 11 未完成清单的数据源）。
+  const drainCtx: DrainContext = {
+    listInFlight: () => [...inFlightRounds].map(([roundId, tracked]) => ({ roundId, identityId: tracked.identityId })),
+  };
 
   // 新身份拉起的并发去重：同一未知身份的并发 start 共享同一次工厂调用（防双 spawn）。
   const startInFlight = new Map<string, Promise<InstanceLike>>();
@@ -453,9 +466,9 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
           ? body.timeout_ms
           : (opts.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
       try {
-        // 调用点收敛在 drainFn：占位立即返回 {completed:true, unfinished:[]}；
-        // Task 11 注入真实排空（等待在途回合、超时回未完成清单、完成后停实例）。
-        const result = await drainFn({ timeoutMs });
+        // 调用点收敛在 drainFn：main.ts 注入的真实排空（drain.ts）等待在途回合、
+        // 超时回未完成清单、完成后停实例；路由逻辑（标记/409/200/500）不变。
+        const result = await drainFn({ timeoutMs }, drainCtx);
         // spec：completed:false 也回 200（超时 MUST 返回未完成清单，非错误响应）。
         await reply.code(200).send(result);
       } catch (err) {

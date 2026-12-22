@@ -187,9 +187,11 @@ draft 码 `identity_unavailable` 不是同一个码。后者是通道调度语�
 - 排空成功后 draining 标记保持（Pod 随之退场）；重复 drain → 409。
 - 排空执行器异常时返回 500 `internal_error` 并复位标记，允许重试。
 
-**当前实现状态（占位）**：等待在途回合、超时输出未完成清单、完成后停实例是 add-agy-runtime
-Task 11 的实现内容；本冻结文档钉住的是上述请求/响应契约形态。占位期实现立即返回
-`{completed:true, unfinished:[]}`。seat-router 按冻结契约编程即可，Task 11 不改契约面。
+**当前实现状态**：真实排空已随 add-agy-runtime Task 11 落地（`src/drain.ts`，经
+`opts.drain` 注入）——等待在途回合结束（轮询登记表）、超时返回未完成清单并保持子进程
+运行（不强杀，实例停在 draining，清场归调用方：再等完成或显式 stop）、完成后逐实例
+stop。busy 实例进入排空时推入 draining 态；上述请求/响应契约形态不变，seat-router 按
+冻结契约编程即可。
 
 ---
 
@@ -206,7 +208,8 @@ Task 11 的实现内容；本冻结文档钉住的是上述请求/响应契约�
   （回合登记注销、activeRounds 归位）。调用方断开后不应期待收到任何后续数据。
 - 上游断流（agy-shell 提前结束）同理：分片流提前收尾，回合按失败结算。
 - 分片透传由契约测试钉住（`test/unit/api-contract.test.ts`）；「客户端断开 → agy-shell
-  回合终止」的全链路进程测试随 Task 11 的 drain 测试覆盖（需要真实 agy-shell 进程参与）。
+  回合终止」的全链路进程测试在 `test/process/drain.test.ts` 场景 d 覆盖（真实 agy-shell
+  进程参与）。
 
 非流式（`stream` 缺省或 false）时，seat-agent 缓冲 agy-shell 的完整响应后按上游状态码与
 content-type 原样返回；上游错误响应（agy-shell 的 OpenAI 形态错误体）也原样透传，不转

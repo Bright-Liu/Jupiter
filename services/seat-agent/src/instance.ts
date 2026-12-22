@@ -78,6 +78,8 @@ export interface InstanceLike {
   markBusy?(): void;
   /** 回合结束计数（server.ts 转发结算后调用）：归零且 busy 时回 ready；桩实例可不实现。 */
   markIdle?(): void;
+  /** 排空开始推态（busy→draining，drain 执行器消费）；桩实例可不实现。 */
+  markDraining?(): void;
 }
 
 /** verify 来源未配置：start() 在任何 spawn 之前失败闭合。 */
@@ -304,6 +306,15 @@ export class IdentityInstance implements InstanceLike {
     if (this.#activeRounds === 0 && this.#state === 'busy') {
       this.#setState('ready');
     }
+  }
+
+  /**
+   * 排空开始推态（Task 11 drain 执行器消费）：busy→draining（spec 优雅排空的唯一入口边）。
+   * 仅 busy 有此边：ready 等无在途回合实例不经 draining，由排空完成阶段直接 stop()；
+   * 推态后在途回合结算只减计数（markIdle 在 draining 态不回 ready），终态归 stop()。
+   */
+  markDraining(): void {
+    this.#setState('draining');
   }
 
   /**

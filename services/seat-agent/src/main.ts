@@ -5,10 +5,12 @@
  * 拉新身份：create IdentityInstance → await start()（收据/摘要守卫、目录分配、spawn、
  * 就绪等待都在实例层）。工厂失败即该次 start 请求 500，实例不进注册表（启动失败观测
  * 走 jupiter_agy_process_start_failures_total 指标与日志）。
- * drain 路由当前用 server.ts 内置占位（立即完成）；Task 11 在 createServer 的 opts.drain
- * 注入真实排空并在此接 SIGTERM 排空语义。
+ * drain 路由注入 drain.ts 的真实排空（tasks.md 4.1）：等待在途回合、超时返回未完成
+ * 清单（不强杀，实例停 draining）、完成后停实例；在途回合 roundId 视图由 server.ts
+ * 经 DrainContext 交给执行器。SIGTERM 的排空编排不在本任务面（见 server.ts 关停语义）。
  */
 import { loadConfig } from './config.js';
+import { drain as drainRegistry } from './drain.js';
 import { createLogger } from './logger.js';
 import { IdentityInstance, InstanceRegistry } from './instance.js';
 import { createReaper } from './reaper.js';
@@ -26,6 +28,7 @@ const app = createServer(registry, {
     await inst.start();
     return inst;
   },
+  drain: (drainOpts, drainCtx) => drainRegistry(registry, drainOpts, drainCtx),
 });
 
 const listenHost = resolveListenHost({ authToken: config.serviceToken, listenHost: config.listenHost });
