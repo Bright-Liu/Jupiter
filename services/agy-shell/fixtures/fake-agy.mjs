@@ -96,6 +96,21 @@ if (process.argv.includes('--version')) {
   process.exit(0);
 }
 
+// Task 7（seat-agent 目录隔离验证）：AGY_STATE_DIR 设置时，把本次启动 argv 追加写进
+// 该目录的 argv.log。放在 --help/--version 早退之后：只有真正 serving 的 `acp --stdio`
+// 调用会留痕，探针调用（agy --version、acp --help）不产生噪音行。
+// seat-agent 进程测试把 AGY_STATE_DIR 指到各自身份的 geminiDir 内，据此断言
+// 两实例的 --gemini-dir/--app-data-dir 注入值分属各自身份目录。
+const AGY_STATE_DIR = process.env.AGY_STATE_DIR?.trim() || '';
+if (AGY_STATE_DIR) {
+  try {
+    fs.mkdirSync(AGY_STATE_DIR, { recursive: true });
+    fs.appendFileSync(path.join(AGY_STATE_DIR, 'argv.log'), `${JSON.stringify(process.argv)}\n`);
+  } catch {
+    // 日志写不进去不应影响 serving（只读环境下的探针场景）。
+  }
+}
+
 const rl = createInterface({ input: process.stdin });
 const sessions = new Map();
 const createdInThisProcess = new Set();
@@ -155,8 +170,20 @@ rl.on('line', async (line) => {
     return;
   }
 
-  if (msg.method?.startsWith('session/') && fs.existsSync('catalog.json')) {
-    fs.appendFileSync('rpc.log', `${msg.method}:${msg.params?.modelId ?? ''}\n`);
+  if (msg.method?.startsWith('session/')) {
+    // 原 POC 行为保持不变：cwd 有 catalog.json 时记 cwd/rpc.log（供 agy-shell 离线测试断言）。
+    if (fs.existsSync('catalog.json')) {
+      fs.appendFileSync('rpc.log', `${msg.method}:${msg.params?.modelId ?? ''}\n`);
+    }
+    // Task 7：AGY_STATE_DIR 设置时同步记一份到该目录，seat-agent 进程测试据此断言
+    // 同名 sessionKey 在两实例各自产生独立会话（各记一次 session/new）且日志互不串目录。
+    if (AGY_STATE_DIR) {
+      try {
+        fs.appendFileSync(path.join(AGY_STATE_DIR, 'rpc.log'), `${msg.method}:${msg.params?.modelId ?? ''}\n`);
+      } catch {
+        // 同 argv.log：日志失败不影响 serving。
+      }
+    }
   }
   if (msg.method === 'session/new') {
     const meta = msg.params?._meta?.antigravity ?? {};
