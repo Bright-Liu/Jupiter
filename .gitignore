@@ -12,6 +12,12 @@ service-account*.json
 token*.json
 *-token.txt
 
+# Agent 工作流执行期产物，不入库；规格与计划在 openspec/ 和 docs/superpowers/
+# .superpowers/ 是 subagent-driven-development 的任务简报与进度，目录内自带 .gitignore（内容 *），根级再兜底
+.superpowers/
+# ZCode 本地会话配置，不入库
+.zcode/settings.local.json
+
 # 原始证据与运行产物：evidence/ 只收脱敏摘要
 logs/
 evidence-raw/
