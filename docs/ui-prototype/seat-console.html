@@ -154,7 +154,7 @@
   <button data-t="ledger">台账与对账</button>
   <button data-t="requests">请求监控</button>
   <button data-t="alerts">告警与熔断</button>
-  <button data-t="employee">员工自助</button>
+  <button data-t="callers">接入方与密钥</button>
 </nav>
 
 <main>
@@ -638,32 +638,32 @@
 <!-- ================= 台账与对账 ================= -->
 <section class="tab" id="tab-ledger">
   <div class="subnav" id="ledger-sub">
-    <button data-v="turns" class="active">回合台账</button>
+    <button data-v="turns" class="active">上游请求台账</button>
     <button data-v="bymodel">按模型</button>
-    <button data-v="byseat">按身份</button>
-    <button data-v="reconcile">对账</button>
-    <button data-v="pricing">折算系数</button>
+    <button data-v="byseat">按坐席身份</button>
+    <button data-v="reconcile">坐席额度核对</button>
+    <button data-v="pricing">坐席额度系数</button>
   </div>
 
   <div class="ledger-view" id="lv-turns">
-    <h2 style="margin-top:0">回合台账 <span class="ref">生产设计篇 §12.2：每条记录员工令牌、所用身份、五字段 token</span></h2>
+    <h2 style="margin-top:0">上游请求台账 <span class="ref">生产设计篇 §12.2：记录关联 ID、接入方、坐席身份与五字段 token，不存员工与员工令牌</span></h2>
     <div class="toolbar">
       <span class="chip on">今天</span><span class="chip">本周</span><span class="chip">本月</span>
       <span style="color:var(--muted)">通道</span><span class="chip on">全部</span><span class="chip">通道一</span><span class="chip">通道二</span>
-      <span style="color:var(--muted)">员工</span><input class="chip" style="padding:3px 10px" placeholder="邮箱">
+      <span style="color:var(--muted)">接入方</span><span class="chip on">全部</span><span class="chip">jiujiang</span><span class="chip">research</span>
       <span class="sp"></span><button class="btn">导出 CSV</button>
     </div>
     <div class="card">
       <table>
-        <tr><th>时间</th><th>员工</th><th>令牌</th><th>模型</th><th>身份</th><th>prompt</th><th>candidates</th><th>thoughts</th><th>cached</th><th>合计</th><th>quotatype</th></tr>
-        <tr><td class="mono">14:02:11</td><td>zhang.san@…</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">seat-0187</td><td class="mono">18,204</td><td class="mono">1,372</td><td class="mono">412</td><td class="mono">12,935</td><td class="mono">19,576</td><td><span class="badge b-warm">坐席内含</span></td></tr>
-        <tr><td class="mono">14:01:47</td><td>li.si@…</td><td class="mono">tok-dev-…2c</td><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">seat-0211</td><td class="mono">9,410</td><td class="mono">866</td><td class="mono">203</td><td class="mono">6,022</td><td class="mono">10,276</td><td><span class="badge b-warm">坐席内含</span></td></tr>
-        <tr><td class="mono">13:58:03</td><td>wang.wu@…</td><td class="mono">tok-qa-…a1</td><td class="mono">ge-assistant-carbon</td><td class="mono">通道一·用户身份池</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">1 次</td><td class="mono">—</td></tr>
-        <tr><td class="mono">13:55:29</td><td>zhang.san@…</td><td class="mono">tok-dev-…8f</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">seat-0203</td><td class="mono">42,880</td><td class="mono">3,204</td><td class="mono">1,105</td><td class="mono">35,590</td><td class="mono">46,084</td><td><span class="badge b-frozen">按量 PAYG</span></td></tr>
+        <tr><th>时间</th><th>关联 ID</th><th>接入方</th><th>模型</th><th>坐席身份</th><th>prompt</th><th>candidates</th><th>thoughts</th><th>cached</th><th>合计</th><th>quotatype</th></tr>
+        <tr><td class="mono">14:02:11</td><td class="mono">req-7f3a…</td><td class="mono">caller-jiujiang</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">seat-0187</td><td class="mono">18,204</td><td class="mono">1,372</td><td class="mono">412</td><td class="mono">12,935</td><td class="mono">19,576</td><td><span class="badge b-warm">坐席内含</span></td></tr>
+        <tr><td class="mono">14:01:47</td><td class="mono">req-2c91…</td><td class="mono">caller-research</td><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">seat-0211</td><td class="mono">9,410</td><td class="mono">866</td><td class="mono">203</td><td class="mono">6,022</td><td class="mono">10,276</td><td><span class="badge b-warm">坐席内含</span></td></tr>
+        <tr><td class="mono">13:58:03</td><td class="mono">req-a1b2…</td><td class="mono">caller-jiujiang</td><td class="mono">ge-assistant-carbon</td><td class="mono">通道一·用户身份池</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">—</td><td class="mono">1 次</td><td class="mono">—</td></tr>
+        <tr><td class="mono">13:55:29</td><td class="mono">req-9d4e…</td><td class="mono">caller-jiujiang</td><td class="mono">agy-gemini-4-carbon</td><td class="mono">seat-0203</td><td class="mono">42,880</td><td class="mono">3,204</td><td class="mono">1,105</td><td class="mono">35,590</td><td class="mono">46,084</td><td><span class="badge b-frozen">按量 PAYG</span></td></tr>
       </table>
       <div class="note">
-        显示 4 / 今日 1,183 条。五字段 token 口径来自 arjuna 实测 schema。<b>quotatype</b> 区分坐席内含与按量：出现「按量」是红线，说明该请求没扣坐席额度而是走了付费，要立即排查身份的登录模式。
-        通道一按次记「1 次」。工具回合含挂起与唤醒，一次 API 调用对应多个内部步骤，台账记回合级合计。
+        显示 4 / 今日 1,183 条。需要查员工时，拿关联 ID 到对应 New API 的请求日志按 <span class="mono">upstream_request_id</span> 查询。
+        <b>quotatype</b> 出现「按量」是红线，说明该请求没扣坐席额度，要立即排查身份登录模式。通道一按次记一次查询及结果状态。
       </div>
     </div>
   </div>
@@ -681,14 +681,13 @@
         <div class="note">carbon 占七成用量。它的单价最高，若氢档能满足，切模型是最直接的省额度手段。</div>
       </div>
       <div class="card">
-        <h3>模型效率洞察 <span class="ref">借鉴 agy-quota-config-dash</span></h3>
+        <h3>按接入方分布 <span class="ref">只看调用来源，不做员工排行</span></h3>
         <table>
-          <tr><th>员工</th><th>carbon 占比</th><th>建议</th></tr>
-          <tr><td class="mono">zhang.san@…</td><td class="mono">94%</td><td>编码主力，维持</td></tr>
-          <tr><td class="mono">li.si@…</td><td class="mono">88%</td><td>问答类任务可切 hydrogen，预计省 3x token</td></tr>
-          <tr><td class="mono">wang.wu@…</td><td class="mono">71%</td><td>同上</td></tr>
+          <tr><th>caller_id</th><th>回合</th><th>token</th><th>占比</th><th>请求量上限</th></tr>
+          <tr><td class="mono">caller-jiujiang</td><td class="mono">10,204</td><td class="mono">201.8M</td><td class="mono">79%</td><td class="mono">600 RPM / 40 并发</td></tr>
+          <tr><td class="mono">caller-research</td><td class="mono">3,901</td><td class="mono">55.4M</td><td class="mono">21%</td><td class="mono">120 RPM / 8 并发</td></tr>
         </table>
-        <div class="note">本篇只展示建议，不自动切模型。模型降级策略见通道与模型页。</div>
+        <div class="note">接入方维度用于容量分配与异常定位。员工维度的模型花费与效率排行归 New API。</div>
       </div>
     </div>
   </div>
@@ -710,34 +709,37 @@
   </div>
 
   <div class="ledger-view" id="lv-reconcile" style="display:none">
-    <h2 style="margin-top:0">周对账 <span class="ref">每周一次人工核对</span></h2>
+    <h2 style="margin-top:0">坐席额度核对 <span class="ref">本项目只核对坐席消耗，不生成员工账单</span></h2>
     <div class="grid g2">
       <div class="card">
+        <h3>坐席消耗与官方口径</h3>
         <table>
           <tr><th>口径</th><th>本周</th></tr>
-          <tr><td>台账合计（通道二折美元）</td><td class="mono">$96.40</td></tr>
+          <tr><td>坐席台账合计（通道二折额度）</td><td class="mono">$96.40</td></tr>
           <tr><td>Google 推理日志（Metadata logging）</td><td class="mono">$97.10</td></tr>
           <tr><td>官方 <span class="mono">agy -p /usage</span> 累计扣减</td><td class="mono">$96.85</td></tr>
           <tr><td>偏差</td><td class="mono" style="color:#15803d">0.7%（阈值内）</td></tr>
         </table>
-        <div class="note">企业侧日志前提：管理员打开 Metadata logging（默认关）。去重按 arjuna 的插入 ID 口径，防重复计数。</div>
+        <div class="note">企业侧日志前提：管理员打开 Metadata logging（默认关）。去重按插入 ID 口径，防重复计数。</div>
       </div>
       <div class="card">
-        <h3>员工周用量 Top <span class="ref">按人计量，供额度治理</span></h3>
+        <h3>与 New API 的请求量核对 <span class="ref">按时间、通道、模型聚合</span></h3>
         <table>
-          <tr><th>员工</th><th>部门</th><th>token</th><th>折美元</th><th>占个人额度</th></tr>
-          <tr><td class="mono">zhang.san@…</td><td>平台组</td><td class="mono">1.24M</td><td class="mono">$18.6</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="warn" style="width:78%"></i></div> 78%</td></tr>
-          <tr><td class="mono">li.si@…</td><td>数据组</td><td class="mono">0.87M</td><td class="mono">$13.0</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="ok" style="width:54%"></i></div> 54%</td></tr>
-          <tr><td class="mono">wang.wu@…</td><td>搜索组</td><td class="mono">0.42M</td><td class="mono">$6.3</td><td><div class="bar" style="display:inline-block;vertical-align:middle;width:80px"><i class="ok" style="width:26%"></i></div> 26%</td></tr>
+          <tr><th>接入方</th><th>New API 渠道请求</th><th>本项目接收</th><th>差异</th></tr>
+          <tr><td class="mono">caller-jiujiang</td><td class="mono">842</td><td class="mono">839</td><td class="mono">3（超时未达）</td></tr>
+          <tr><td class="mono">caller-research</td><td class="mono">301</td><td class="mono">301</td><td class="mono">0</td></tr>
         </table>
-        <div class="note">按人上限不在官方侧，超限治理由台账判定后动 New API 令牌额度。按部门分摊供月结，一期两层。</div>
+        <div class="note">
+          逐请求关联使用 <span class="mono">X-Oneapi-Request-Id</span> 回传并由 New API 写入 <span class="mono">upstream_request_id</span>。
+          内部换坐席产生的多个 <span class="mono">attempt_id</span> 共享同一关联 ID。员工扣费、部门分摊与月结在 New API 或财务系统完成。
+        </div>
       </div>
     </div>
   </div>
 
   <div class="ledger-view" id="lv-pricing" style="display:none">
-    <h2 style="margin-top:0">折算系数 <span class="ref">token 折美元 · E3 定值后的维护入口</span></h2>
-    <div class="warnbox">E3 子项 (d) 完成前，下表数值是占位，不作为结算口径。</div>
+    <h2 style="margin-top:0">坐席额度折算系数 <span class="ref">只用于坐席预算、预警与核对，不是 New API 的员工模型价格</span></h2>
+    <div class="warnbox">E3 子项 (d) 完成前，下表数值是占位，不作为结算依据。员工倍率、按次价格与扣费规则在 New API 管理。</div>
     <div class="card" style="margin-top:12px">
       <table>
         <tr><th>模型</th><th>prompt / 1M</th><th>candidates / 1M</th><th>thoughts / 1M</th><th>cached / 1M</th><th>来源</th><th>更新</th></tr>
@@ -763,36 +765,36 @@
   </div>
   <div class="card">
     <table class="req">
-      <tr><th>时间</th><th>请求 ID</th><th>员工</th><th>模型</th><th>尝试链</th><th>结果</th><th>失败分类</th><th>首分片</th><th>总耗时</th></tr>
+      <tr><th>时间</th><th>关联 ID</th><th>接入方</th><th>模型</th><th>尝试链</th><th>结果</th><th>失败分类</th><th>首分片</th><th>总耗时</th></tr>
       <tr>
-        <td class="mono">14:02:11</td><td class="mono">req-7f3a…</td><td>zhang.san@…</td><td class="mono">carbon</td>
+        <td class="mono">14:02:11</td><td class="mono">req-7f3a…</td><td class="mono">caller-jiujiang</td><td class="mono">carbon</td>
         <td><span class="mono">seat-0187</span> <span class="badge b-warm">200</span></td>
         <td><span class="badge b-warm">成功</span></td><td class="mono">—</td><td class="mono">1.8s</td><td class="mono">42s</td>
       </tr>
       <tr>
-        <td class="mono">14:01:47</td><td class="mono">req-2c91…</td><td>li.si@…</td><td class="mono">hydrogen</td>
+        <td class="mono">14:01:47</td><td class="mono">req-2c91…</td><td class="mono">caller-research</td><td class="mono">hydrogen</td>
         <td><span class="mono">seat-0234</span> <span class="badge b-cool">429 限速</span> → <span class="mono">seat-0211</span> <span class="badge b-warm">200</span></td>
         <td><span class="badge b-warm">成功</span></td><td class="mono">RATE_LIMIT_EXCEEDED</td><td class="mono">3.1s</td><td class="mono">38s</td>
       </tr>
       <tr>
-        <td class="mono">13:58:03</td><td class="mono">req-a1b2…</td><td>wang.wu@…</td><td class="mono">assistant-carbon</td>
+        <td class="mono">13:58:03</td><td class="mono">req-a1b2…</td><td class="mono">caller-jiujiang</td><td class="mono">assistant-carbon</td>
         <td><span class="mono">通道一·用户身份池</span> <span class="badge b-warm">200</span></td>
         <td><span class="badge b-warm">成功</span></td><td class="mono">—</td><td class="mono">0.9s</td><td class="mono">6s</td>
       </tr>
       <tr>
-        <td class="mono">13:55:29</td><td class="mono">req-9d4e…</td><td>zhang.san@…</td><td class="mono">carbon</td>
+        <td class="mono">13:55:29</td><td class="mono">req-9d4e…</td><td class="mono">caller-jiujiang</td><td class="mono">carbon</td>
         <td><span class="mono">seat-0203</span> <span class="badge b-frozen">429 配额</span></td>
         <td><span class="badge b-frozen">失败 · 已换身份</span></td><td class="mono">RESOURCE_EXHAUSTED<span class="att">→ 判用完 C，seat-0203 进冷却中</span></td>
         <td class="mono">—</td><td class="mono">0.4s</td>
       </tr>
       <tr>
-        <td class="mono">13:52:10</td><td class="mono">req-5c6d…</td><td>chen.liu@…</td><td class="mono">carbon</td>
+        <td class="mono">13:52:10</td><td class="mono">req-5c6d…</td><td class="mono">caller-research</td><td class="mono">carbon</td>
         <td><span class="mono">seat-0240</span> <span class="badge b-cold">503</span></td>
         <td><span class="badge b-cold">失败 · 未换身份</span></td><td class="mono">上游 5xx<span class="att">→ Google 侧故障，换身份无效，直接重试</span></td>
         <td class="mono">—</td><td class="mono">12s</td>
       </tr>
       <tr>
-        <td class="mono">13:49:33</td><td class="mono">req-3e8f…</td><td>li.si@…</td><td class="mono">carbon</td>
+        <td class="mono">13:49:33</td><td class="mono">req-3e8f…</td><td class="mono">caller-research</td><td class="mono">carbon</td>
         <td><span class="mono">seat-0219</span> <span class="badge b-cool">403 白名单</span></td>
         <td><span class="badge b-cool">失败 · 该模型对此身份禁用</span></td><td class="mono">model not allowed<span class="att">→ 不算健康问题，身份不冷却</span></td>
         <td class="mono">—</td><td class="mono">0.2s</td>
@@ -852,6 +854,7 @@
     <table>
       <tr><th>告警</th><th>条件</th><th>级别</th><th>动作</th><th>模式</th></tr>
       <tr><td>条款类 403</td><td>任一身份出现一次</td><td><span class="lvl lv-crit">最高</span></td><td>整池熔断，呼叫值班</td><td><span class="badge b-frozen">强制</span></td></tr>
+      <tr><td>接入方鉴权失败</td><td>同一 caller 5 分钟内 401 或 403 超阈值</td><td><span class="lvl lv-high">高</span></td><td>检查轮换遗漏或授权变更，必要时只停用该 caller</td><td><span class="badge b-frozen">强制</span></td></tr>
       <tr><td>人机验证连发</td><td>24 小时内两个身份触发</td><td><span class="lvl lv-crit">最高</span></td><td>整池熔断</td><td><span class="badge b-frozen">强制</span></td></tr>
       <tr><td><b>储备不足</b></td><td>储备可撑天数 &lt; 3 天</td><td><span class="lvl lv-high">高</span></td><td>告警，提示加快登记或切常驻</td><td><span class="badge b-frozen">强制</span></td></tr>
       <tr><td><b>CD 来源为兜底</b></td><td>当日退出身份中兜底占比 &gt; 20%</td><td><span class="lvl lv-warn">中</span></td><td>提示 <span class="mono">agy -p /usage</span> 可能不可用</td><td><span class="badge b-frozen">强制</span></td></tr>
@@ -892,114 +895,129 @@
   </div>
 </section>
 
-<!-- ================= 员工自助 ================= -->
-<section class="tab" id="tab-employee">
+<!-- ================= 接入方与 APIKey ================= -->
+<section class="tab" id="tab-callers">
   <div class="subnav" id="emp-sub">
-    <button data-v="me" class="active">我的用量</button>
-    <button data-v="request">申请额度</button>
-    <button data-v="onboard">接入指南</button>
+    <button data-v="me" class="active">接入方列表</button>
+    <button data-v="request">创建与轮换 APIKey</button>
+    <button data-v="onboard">New API 接入说明</button>
   </div>
 
   <div class="emp-view" id="ev-me">
-    <h2 style="margin-top:0">我的用量 <span class="ref">令牌即身份 · 借鉴 agy-quota-config-dash /my-quota</span></h2>
+    <h2 style="margin-top:0">接入方列表 <span class="ref">每个 New API 实例是一个 caller · 不是员工账号</span></h2>
     <div class="grid g4">
-      <div class="card stat"><div class="num">$18.6</div><div class="sub">本周消费 / 额度 $24.0</div></div>
-      <div class="card stat"><div class="num" style="color:#b45309">78%</div><div class="sub">已用比例 · <b>80% 触发预警</b></div></div>
-      <div class="card stat"><div class="num">2d 19h</div><div class="sub">距额度重置</div></div>
-      <div class="card stat"><div class="num">3</div><div class="sub">我的令牌数</div></div>
+      <div class="card stat"><div class="num">3</div><div class="sub">已接入 New API 实例</div></div>
+      <div class="card stat"><div class="num">4</div><div class="sub">有效 APIKey（含 1 组轮换双 key）</div></div>
+      <div class="card stat"><div class="num">1,183</div><div class="sub">今日上游请求</div></div>
+      <div class="card stat"><div class="num">0</div><div class="sub">因接入方限流被拒的请求</div></div>
     </div>
-    <div class="grid g2" style="margin-top:14px">
-      <div class="card">
-        <h3>本周额度</h3>
-        <div class="bucket"><div class="lbl"><span>$18.6 / $24.0</span><span>78%</span></div><div class="bar" style="height:14px"><i class="warn" style="width:78%"></i></div></div>
-        <div class="warnbox" style="margin-top:10px">
-          <b>已接近 80% 预警线。</b>本周剩余 2 天，按当前节奏会超额度。可以：<button class="btn sm">申请临时额度</button>
-        </div>
-      </div>
-      <div class="card">
-        <h3>按模型花费拆分</h3>
-        <table>
-          <tr><th>模型</th><th>token</th><th>折美元</th></tr>
-          <tr><td class="mono">agy-gemini-4-carbon</td><td class="mono">1.16M</td><td class="mono">$17.5</td></tr>
-          <tr><td class="mono">agy-gemini-4-hydrogen</td><td class="mono">0.06M</td><td class="mono">$0.3</td></tr>
-          <tr><td class="mono">ge-assistant-carbon</td><td class="mono">14 次</td><td class="mono">$0.8</td></tr>
-        </table>
-      </div>
+    <div class="toolbar" style="margin-top:14px">
+      <span class="chip on">全部 3</span><span class="chip">启用 3</span><span class="chip">已停用 0</span>
+      <span class="sp"></span><button class="btn pri">+ 登记 New API 实例</button>
     </div>
-    <div class="card" style="margin-top:14px">
-      <h3>我的令牌</h3>
+    <div class="card">
       <table>
-        <tr><th>令牌</th><th>名称</th><th>模型范围</th><th>周额度</th><th>本周用量</th><th>状态</th></tr>
-        <tr><td class="mono">sk-…8f</td><td>claude-code</td><td class="mono">agy-gemini-*</td><td class="mono">$20</td><td class="mono">$17.8</td><td><span class="badge b-warm">正常</span></td></tr>
-        <tr><td class="mono">sk-…9a</td><td>qa-bot</td><td class="mono">ge-assistant-*</td><td class="mono">100 次/日</td><td class="mono">14 次</td><td><span class="badge b-warm">正常</span></td></tr>
-        <tr><td class="mono">sk-…c3</td><td>脚本</td><td class="mono">agy-gemini-hydrogen</td><td class="mono">$4</td><td class="mono">$0.5</td><td><span class="badge b-frozen">已禁用 · 疑似泄露</span></td></tr>
+        <tr><th>caller_id</th><th>New API 实例</th><th>APIKey</th><th>允许模型</th><th>RPM / 并发</th><th>今日请求</th><th>429 / 401</th><th>最近使用</th><th>状态</th><th>动作</th></tr>
+        <tr>
+          <td class="mono">caller-jiujiang</td><td>九江生产<br><span class="note" style="margin:0">newapi-jj.corp.example</span></td>
+          <td class="mono">sk-seat-…9f2a<br><span class="note" style="margin:0">2 把有效，轮换中</span></td>
+          <td class="mono">agy-gemini-*<br>ge-assistant-*</td><td class="mono">600 / 40</td><td class="mono">842</td><td class="mono">0 / 0</td><td>刚刚</td><td><span class="badge b-warm">启用</span></td>
+          <td><button class="btn sm">编辑</button> <button class="btn sm">停用</button></td>
+        </tr>
+        <tr>
+          <td class="mono">caller-research</td><td>研发测试<br><span class="note" style="margin:0">newapi-lab.corp.example</span></td>
+          <td class="mono">sk-seat-…c71d</td>
+          <td class="mono">agy-gemini-hydrogen<br>ge-assistant-*</td><td class="mono">120 / 8</td><td class="mono">301</td><td class="mono">0 / 0</td><td>2 分钟前</td><td><span class="badge b-warm">启用</span></td>
+          <td><button class="btn sm">编辑</button> <button class="btn sm">停用</button></td>
+        </tr>
+        <tr>
+          <td class="mono">caller-archive</td><td>历史环境<br><span class="note" style="margin:0">newapi-old.corp.example</span></td>
+          <td class="mono">sk-seat-…04b8</td>
+          <td class="mono">ge-assistant-*</td><td class="mono">60 / 4</td><td class="mono">40</td><td class="mono">0 / 12</td><td>1 小时前</td><td><span class="badge b-cool">密钥待轮换</span></td>
+          <td><button class="btn sm">轮换</button> <button class="btn sm">停用</button></td>
+        </tr>
       </table>
-      <div class="note">令牌在 New API 管理，本页只读展示。令牌可绑定模型范围与周额度。</div>
+      <div class="note">
+        这里只管理 <b>New API → 坐席平台</b> 的接入方 key。员工注册、员工令牌、员工额度、模型价格、员工账单与员工用量自助都在各 New API 内，本平台不重复建设。
+        停用某个 caller 只影响对应 New API，不影响其他实例。
+      </div>
     </div>
   </div>
 
   <div class="emp-view" id="ev-request" style="display:none">
-    <h2 style="margin-top:0">申请额度 <span class="ref">借鉴 agy-quota-config-dash RequestsTab · 审批结果落到 New API 令牌额度</span></h2>
+    <h2 style="margin-top:0">创建与轮换 APIKey <span class="ref">密钥只在创建或轮换时展示一次，数据库只存哈希</span></h2>
     <div class="grid g2">
       <div class="card">
-        <h3>新建申请</h3>
+        <h3>登记接入方</h3>
         <dl class="kv">
-          <dt>申请理由</dt><dd>
-            <span class="chip on">项目冲刺</span><span class="chip">重构</span><span class="chip">故障处理</span><span class="chip">岗位调整</span><span class="chip">其他</span>
-          </dd>
-          <dt>增加额度</dt><dd><span class="chip">+$5</span><span class="chip on">+$15</span><span class="chip">+$25</span><span class="chip">+$50</span></dd>
-          <dt>时长</dt><dd><span class="chip on">临时（本周）</span><span class="chip">永久</span></dd>
-          <dt>说明</dt><dd><input class="chip" style="padding:4px 10px;width:100%" placeholder="一句话说明用途"></dd>
+          <dt>caller_id</dt><dd><input class="chip" style="padding:4px 10px;width:100%" value="caller-jiujiang"></dd>
+          <dt>实例名称与地址</dt><dd><input class="chip" style="padding:4px 10px;width:100%" value="九江生产 · https://newapi-jj.corp.example"></dd>
+          <dt>允许通道</dt><dd><span class="chip on">通道二 agy-gemini-*</span><span class="chip on">通道一 ge-assistant-*</span></dd>
+          <dt>RPM 上限</dt><dd><input class="chip" style="padding:4px 10px;width:100%" value="600"></dd>
+          <dt>并发回合上限</dt><dd><input class="chip" style="padding:4px 10px;width:100%" value="40"></dd>
+          <dt>来源 IP / 网段（可选）</dt><dd><input class="chip" style="padding:4px 10px;width:100%" placeholder="10.20.0.0/16，留空表示不限制"></dd>
         </dl>
-        <div style="margin-top:10px"><button class="btn pri">提交</button> <span class="note" style="margin-left:8px">被拒后本周内不能再申请</span></div>
+        <div style="margin-top:10px"><button class="btn pri">生成 APIKey</button> <span class="note" style="margin-left:8px">创建后可继续编辑授权与限额</span></div>
       </div>
       <div class="card">
-        <h3>我的申请记录</h3>
+        <h3>轮换流程 · 不停服</h3>
         <table>
-          <tr><th>时间</th><th>理由</th><th>申请</th><th>批准</th><th>状态</th></tr>
-          <tr><td class="mono">12-20</td><td>项目冲刺</td><td class="mono">+$15 临时</td><td class="mono">+$10 临时</td><td><span class="badge b-warm">已生效 · 周日到期</span></td></tr>
-          <tr><td class="mono">12-08</td><td>重构</td><td class="mono">+$25 永久</td><td>—</td><td><span class="badge b-frozen">已拒 · 用量未达 80%</span></td></tr>
+          <tr><th>步骤</th><th>动作</th></tr>
+          <tr><td>1</td><td>为同一 caller 生成第二把 key，新旧短期同时有效</td></tr>
+          <tr><td>2</td><td>把新 key 配到对应 New API 渠道，验证一次请求</td></tr>
+          <tr><td>3</td><td>观察请求监控，确认流量已使用新 key</td></tr>
+          <tr><td>4</td><td>吊销旧 key，保留轮换审计记录</td></tr>
         </table>
-        <div class="note">审批人可改批准金额与时长。临时额度到期自动回退，不需要人工撤销。</div>
+        <div class="warnbox" style="margin-top:10px">
+          泄露或异常时不走轮换，直接停用该 caller 或吊销对应 key。其他 New API 实例不受影响。
+        </div>
       </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h3>密钥与审计记录</h3>
+      <table>
+        <tr><th>caller_id</th><th>key 标识</th><th>前缀</th><th>创建人</th><th>创建时间</th><th>最近使用</th><th>状态</th></tr>
+        <tr><td class="mono">caller-jiujiang</td><td class="mono">key-01</td><td class="mono">sk-seat-…9f2a</td><td>admin</td><td class="mono">12-18 10:00</td><td>刚刚</td><td><span class="badge b-cool">待吊销</span></td></tr>
+        <tr><td class="mono">caller-jiujiang</td><td class="mono">key-02</td><td class="mono">sk-seat-…b71c</td><td>admin</td><td class="mono">12-22 10:30</td><td>刚刚</td><td><span class="badge b-warm">有效</span></td></tr>
+      </table>
     </div>
   </div>
 
   <div class="emp-view" id="ev-onboard" style="display:none">
-    <h2 style="margin-top:0">三步接入</h2>
+    <h2 style="margin-top:0">New API 接入说明 <span class="ref">员工侧配置不变，这里是网关管理员的渠道配置</span></h2>
     <div class="grid g3">
-      <div class="card"><h3>1 · 领令牌</h3>在 New API 用公司邮箱注册，创建个人令牌。令牌限定可用模型组与周额度，挂在员工名下。</div>
-      <div class="card"><h3>2 · 配 Agent</h3>把 Agent 的接口地址指向 New API，填令牌，选模型名。Agent 软件本身不换。</div>
-      <div class="card"><h3>3 · 用模型</h3>编码类用 <span class="mono">agy-gemini-*</span>（开发工具周池），问答助手类用 <span class="mono">ge-assistant-*</span>（查询日池）。</div>
+      <div class="card"><h3>1 · 登记接入方</h3>在本页创建 <span class="mono">caller_id</span> 与 APIKey，勾选允许模型，设置 RPM、并发和可选 IP 白名单。</div>
+      <div class="card"><h3>2 · 配置两个渠道</h3>在 New API 分别添加 <span class="mono">ge-assistant-*</span> 与 <span class="mono">agy-gemini-*</span> 渠道，Base URL 指向对应上游，密钥填本项目签发的 APIKey。</div>
+      <div class="card"><h3>3 · 验证与关联</h3>用 New API 的测试功能发一次请求。确认本项目请求监控出现同一调用，并检查响应头 <span class="mono">X-Oneapi-Request-Id</span> 是否写入 New API 的 <span class="mono">upstream_request_id</span>。</div>
     </div>
 
-    <h2>OpenAI 兼容客户端</h2>
-    <pre>from openai import OpenAI
+    <h2>渠道配置</h2>
+    <pre># 通道二上游（OpenAI 兼容）
+Base URL: https://seat-router.corp.example/v1
+模型: agy-gemini-4-carbon, agy-gemini-4-hydrogen, agy-gemini-4-neon
+密钥: sk-seat-本项目签发的 APIKey
 
-client = OpenAI(
-    base_url="https://newapi.corp.example/v1",   # 公司内网 New API
-    api_key="sk-你的令牌",                        # 令牌即身份，用量按人记账
-)
-resp = client.chat.completions.create(
-    model="agy-gemini-4-carbon",
-    messages=[{"role": "user", "content": "修复 tests/parser 的失败用例"}],
-    tools=get_workspace_tools(),                  # 工具照常声明，平台会回传 tool_calls
-)
-print(resp.usage)                                 # 台账与响应里的 token 数一致</pre>
+# 通道一上游（OpenAI 兼容）
+Base URL: https://assistant-adapter.corp.example/v1
+模型: ge-assistant-carbon, ge-assistant-hydrogen
+密钥: sk-seat-同一个或另一个接入方 APIKey</pre>
 
-    <h2>Claude Code（Anthropic 协议）</h2>
-    <pre>export ANTHROPIC_BASE_URL=https://newapi.corp.example
-export ANTHROPIC_AUTH_TOKEN=sk-你的令牌
-claude --model agy-gemini-4-carbon</pre>
+    <h2>上游调用示例</h2>
+    <pre>curl https://seat-router.corp.example/v1/chat/completions \
+  -H "Authorization: Bearer $SEAT_UPSTREAM_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"agy-gemini-4-carbon","messages":[{"role":"user","content":"hello"}]}'
 
-    <h2>员工须知</h2>
+# $SEAT_UPSTREAM_KEY 是 New API 接入方密钥，不是员工的 New API 令牌。</pre>
+
+    <h2>错误与关联约定</h2>
     <div class="card kv">
       <dl>
-        <dt>额度耗尽会明确报错</dt><dd>池耗尽、限流、超时都返回明确错误，不会静默切换到按量付费通道。</dd>
-        <dt>令牌即身份</dt><dd>所有用量记在你名下；令牌泄露等于额度泄露，不要提交进代码仓库。</dd>
-        <dt>选择通道</dt><dd>编码/Agent 任务用 agy-gemini-*；普通问答用 ge-assistant-*，后者按次计数，省给需要的人。</dd>
-        <dt>限流表现</dt><dd>高峰期请求可能排队或短暂 429，属身份级熔断保护，稍后重试即可。</dd>
-        <dt>坐席轮换对你是透明的</dt><dd>平台后端的身份在轮换，你感知不到。同一会话内平台保证粘在同一身份上，上下文缓存命中不受影响。</dd>
+        <dt>401 / 403</dt><dd>APIKey 无效、已停用，或该 caller 未获得这个模型的授权。</dd>
+        <dt>429</dt><dd>先看 <span class="mono">Retry-After</span>。可能是 caller 的 RPM/并发限制，也可能是坐席侧限速；请求监控会区分。</dd>
+        <dt>请求关联</dt><dd>本项目为逻辑请求生成关联 ID，并通过上游响应头 <span class="mono">X-Oneapi-Request-Id</span> 回传。New API 将它存为 <span class="mono">upstream_request_id</span>，可在 New API 日志中反查员工请求。</dd>
+        <dt>内部尝试</dt><dd>一次逻辑请求可能换过多个坐席。每次尝试有独立 <span class="mono">attempt_id</span>，全部挂在同一个关联 ID 下。</dd>
+        <dt>员工侧能力归属</dt><dd>员工注册、令牌、额度、模型价格、扣费、账单、员工用量与日志都在 New API。本页不提供这些功能。</dd>
       </dl>
     </div>
   </div>
@@ -1008,7 +1026,7 @@ claude --model agy-gemini-4-carbon</pre>
 </main>
 
 <footer>
-  页面原型对应关系——总览：§6.3 运行形态与 §8.3 槽位模型 · 坐席池：§6.2 状态机 · 调度策略：§6.3 两策略与三叠加判据 · 通道与模型：§3/§4/§7.1 · 台账：§12.2 与 §4.1 落点五 · 请求监控：§4.1 请求级明细 · 告警：§6.2 403 分类与 §12.3 · 员工自助：§4.1 落点五。
+  页面原型对应关系——总览：§6.3 运行形态与 §8.3 槽位模型 · 坐席池：§6.2 状态机 · 调度策略：§6.3 两策略与三叠加判据 · 通道与模型：§3/§4/§7.1 · 台账：§12.2 与 §4.1 落点五 · 请求监控：§4.1 请求级明细 · 告警：§6.2 403 分类与 §12.3 · 接入方与 APIKey：§4.2 职责边界、§4.3 多实例鉴权。
   所有数字为演示假数据；seat-router / seat-agent / 台账落库尚未开发（M4），本原型用于在开发前对齐功能理解。
 </footer>
 
