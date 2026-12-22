@@ -57,13 +57,22 @@ export async function startLedgerServer(config: LedgerConfig): Promise<RunningLe
       metrics.setHungAttempts(hung.length);
       client.recordHungAttempts(hung.length);
     },
+    // 扫描失败不能静默：否则 hung gauge 停留旧值，监控侧会把故障误读为「无悬挂」。
+    onError: (error) => {
+      console.error('[seat-ledger] hung scan failed:', error);
+    },
   });
   // LedgerClient 构造即启动定时 flush，无需显式 start；扫描器要显式启动。
   scanner.start();
 
   await app.listen({ port: config.port, host: '0.0.0.0' });
 
+  // stop 幂等：信号与外部调用（或重复信号）并发时只走一次，
+  // 二次调用直接返回，避免 app.close() 重复执行 reject 成 unhandled。
+  let stopped = false;
   const stop = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
     scanner.stop();
     await client.close();
     await app.close();
