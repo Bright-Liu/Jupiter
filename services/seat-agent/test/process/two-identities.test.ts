@@ -184,3 +184,26 @@ test('就绪超时：抛错且已 spawn 的子进程被终止（防泄漏）', a
   expect(leftover.status, `不应残留假入口进程：${leftover.stdout}`).toBe(1);
 });
 
+// 修复轮 1：忽略 SIGTERM 的子进程在宽限期后必须被 SIGKILL 升级终止，不允许带活遗留。
+// 夹具进程注册空 SIGTERM 处理器保持存活，就绪文件永不出现 → 走失败路径 terminateChild；
+// killGraceMs 调短到 300ms，断言抛错后进程表无残留——夹具对 SIGTERM 免疫，能死只能靠
+// SIGKILL 升级路径生效（旧实现的定时器在返回前被 clearTimeout，升级永不触发，本测试红）。
+test('忽略 SIGTERM 的子进程在宽限期后被 SIGKILL 升级终止（修复轮 1）', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-agent-sigkill-'));
+  const stubborn = path.join(root, 'ignore-sigterm.mjs');
+  fs.writeFileSync(stubborn, "process.on('SIGTERM', () => {});\nsetInterval(() => {}, 1 << 30);\n");
+
+  await expect(
+    spawnShellProcess({
+      entryPath: stubborn,
+      env: { ...process.env, AGY_SHELL_READY_FILE: path.join(root, 'never.json') },
+      readyTimeoutMs: 400,
+      killGraceMs: 300,
+    }),
+  ).rejects.toThrow(/等待 agy-shell 就绪文件超时/);
+
+  // 查进程表：对 SIGTERM 免疫的进程已被升级 SIGKILL 干掉。
+  const leftover = spawnSync('pgrep', ['-f', 'seat-agent-sigkill-.*ignore-sigterm'], { encoding: 'utf8' });
+  expect(leftover.status, `不应残留假入口进程：${leftover.stdout}`).toBe(1);
+});
+

@@ -14,6 +14,8 @@
  *
  * 纪律（简报 Review Focus 第 3 条）：任何失败路径（就绪超时、子进程提前退出、
  * 就绪文件内容不合法）在 throw 前先终止已 spawn 的子进程，防进程泄漏。
+ * 终止语义（修复轮 1）：先 SIGTERM，等满宽限期（opts.killGraceMs，缺省 5000）
+ * 未退出再升级 SIGKILL，SIGKILL 后确认退出才返回。
  */
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
@@ -46,14 +48,19 @@ export interface SpawnShellProcessOptions {
   env: NodeJS.ProcessEnv;
   /** 就绪等待上限（毫秒），超时抛错并终止子进程。 */
   readyTimeoutMs: number;
+  /**
+   * 失败路径终止子进程时 SIGTERM 后的宽限期（毫秒），未退出即升级 SIGKILL；
+   * 缺省 5000，非法值回落默认。测试可调短以快速验证升级路径。
+   */
+  killGraceMs?: number;
 }
 
 /** 就绪文件轮询间隔（毫秒）。 */
 export const READY_POLL_INTERVAL_MS = 25;
 /** kill 的 SIGTERM 宽限期（毫秒），超时升级 SIGKILL。 */
 const KILL_GRACE_MS = 5_000;
-/** 失败路径终止子进程时的等待上限（毫秒）。 */
-const STOP_WAIT_MS = 3_000;
+/** 失败路径终止子进程：SIGKILL 发出后确认退出的等待上限（毫秒），超限记 warn 后返回。 */
+const SIGKILL_CONFIRM_MS = 2_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -127,14 +134,19 @@ export async function spawnShellProcess(opts: SpawnShellProcessOptions): Promise
   });
 
   /** 失败路径：确保子进程终止。调用方随后自行 throw 原始错误。 */
+  // 修复轮 1：等待与宽限对齐——先等满宽限期，没退再升级 SIGKILL，升级后确认退出
+  // 才返回。旧实现「宽限 5s 定时器 + 最多等 3s + 返回前 clearTimeout」会让忽略
+  // SIGTERM 的子进程在 throw 后带活遗留。
+  const graceMs = opts.killGraceMs !== undefined && opts.killGraceMs > 0 ? opts.killGraceMs : KILL_GRACE_MS;
   const terminateChild = async (): Promise<void> => {
+    if (!alive(child)) return;
+    child.kill('SIGTERM');
+    await Promise.race([exitPromise, delay(graceMs)]);
+    if (!alive(child)) return;
+    child.kill('SIGKILL');
+    await Promise.race([exitPromise, delay(SIGKILL_CONFIRM_MS)]);
     if (alive(child)) {
-      child.kill('SIGTERM');
-      const escalation = setTimeout(() => {
-        if (alive(child)) child.kill('SIGKILL');
-      }, KILL_GRACE_MS);
-      await Promise.race([exitPromise, delay(STOP_WAIT_MS)]);
-      clearTimeout(escalation);
+      log.warn('agy_shell_sigkill_unconfirmed', { pid: child.pid ?? null });
     }
   };
 
