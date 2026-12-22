@@ -1,13 +1,18 @@
 /**
  * HTTP server exposing the vendored ACP pool as an OpenAI-compatible service.
  * Routes: GET /healthz, GET /v1/models, POST /v1/chat/completions,
- * POST /internal/rounds/:roundId/cancel（Task 3）。
+ * POST /internal/rounds/:roundId/cancel（Task 3）, GET /internal/metrics（Task 6）。
  *
  * 回合生命周期（tasks.md 1.3）：每个 chat 请求登记为一个回合（roundId = attempt-id 头
  * 或生成的 `att_<uuid>`），关联 ID 头经 contracts schema 校验（非法 400）；超时 / 显式取消 /
  * 客户端断开 / 上游断流统一收敛到 finishRound 的 end 事件（server.roundEvents 供测试与
  * Task 6 LedgerSink 注入）。流式响应首帧（role 帧）缓冲不冲刷，内容帧到来才提交 200，
  * 让内容到达前的超时 / 取消 / 断流仍能以真实状态码（504/502）收尾。
+ *
+ * 观测面（tasks.md 2.3 / Task 6）：回合登记发 start、终态收敛发 end 事件给 server.sinks
+ * （默认日志 sink persisted:false，测试可再注入内存 sink）；运行指标在 finishRound 与
+ * cancel 路由计数/观测，GET /internal/metrics 输出快照；/healthz 携带身份、在途回合数、
+ * 最近活动时刻、用量缺失计数与台账未落库标记。
  */
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -19,9 +24,12 @@ import { AgyWorkerPool } from './vendor/worker-pool.js';
 import { ChannelBreaker, BreakerError, classifyUpstreamRejection } from './breaker.js';
 import { mapUpstreamError } from './errors.js';
 import { createLogger } from './logger.js';
+import { createLogSink, type AgyRuntimeEvent, type LedgerSink } from './ledger-sink.js';
+import { createMetrics, type Metrics } from './metrics.js';
 import {
   RoundRegistry,
   type RoundEndEvent,
+  type RoundEndReason,
   type RoundEventListener,
   type RegisteredRound,
 } from './round-registry.js';
@@ -49,6 +57,10 @@ export interface ShellServer {
   rounds: RoundRegistry;
   /** 回合事件监听器数组：库式使用方（测试、Task 6 LedgerSink）push 注册。 */
   roundEvents: RoundEventListener[];
+  /** 运行指标（Task 6）：/internal/metrics 输出快照，测试直接读计数。 */
+  metrics: Metrics;
+  /** 台账 sink 数组（Task 6）：默认含日志 sink（persisted:false），使用方可 push 注入。 */
+  sinks: LedgerSink[];
 }
 
 /** 关联头校验结果：absent=未携带（服务端生成）；invalid=携带但非法（含多值头）→ 400。 */
@@ -74,6 +86,20 @@ function parseSseData(sse: string): Record<string, unknown> | undefined {
   }
 }
 
+/**
+ * 台账 errorClass 口径（Task 6 审查裁决 3）：成功回合为 null；超时取本地码 round_timeout；
+ * 取消与客户端断开是本地终止（与 respondTurnError 的本地优先分支一致），取终止名而非
+ * 上游分类；其余失败与 HTTP 错误映射同口径，取 mapUpstreamError().upstreamClass
+ * （rate_limit/tos_violation/auth/other，本地熔断为 identity_cooldown/channel_frozen）。
+ */
+function ledgerErrorClass(reason: RoundEndReason, err?: unknown): string | null {
+  if (reason === 'completed') return null;
+  if (reason === 'timeout') return 'round_timeout';
+  if (reason === 'cancelled') return 'cancelled';
+  if (reason === 'client_disconnected') return 'client_disconnected';
+  return mapUpstreamError(err ?? new Error('upstream error')).upstreamClass;
+}
+
 export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   const log = createLogger();
   const catalog = new AgyModelCatalog({
@@ -91,6 +117,13 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   const usageLedger: ShellServer['usageLedger'] = [];
   const registry = new RoundRegistry();
   const roundEvents: RoundEventListener[] = [];
+  // Task 6 观测面：默认日志 sink（persisted:false）+ 进程内指标；测试可再 push 内存 sink。
+  const metrics = createMetrics();
+  const sinks: LedgerSink[] = [createLogSink(log)];
+  // 台账身份维度：生产配置必给；直构 ShellConfig 的测试路径回退占位（非空串即可）。
+  const identityId = cfg.identityId ?? 'unknown';
+  // 最近回合完成时刻（ISO），/healthz last_activity_at 消费；无回合完成为 null。
+  let lastActivityAt: string | null = null;
 
   const openAiError = (res: http.ServerResponse, status: number, code: string, message: string): void => {
     const body = JSON.stringify({ error: { message, type: status < 500 ? 'invalid_request_error' : 'service_error', code } });
@@ -99,6 +132,8 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   };
 
   const handleChat = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    // 台账 received_at：请求到达时刻（body 解析与熔断检查之前），Task 6 start/end 事件共用。
+    const receivedAtIso = new Date().toISOString();
     // 关联 ID 头校验（contracts 契约）：给了但非法（含多值头）→ 400；未给 → 服务端生成。
     const correlationCheck = validateCorrelationHeader(req.headers['x-jupiter-correlation-id'], correlationIdSchema);
     if (correlationCheck.state === 'invalid') {
@@ -149,12 +184,41 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       return;
     }
 
+    // 会话键在登记前派生：start 台账事件需要 sessionKey（与 buildGenerateOptions 同源）。
+    const sessionKey = deriveSessionKey(parsed, req.headers['x-agy-session'] as string | undefined);
+
     // 回合登记：abort 控制器 + 超时定时器 + 断开挂钩。此后的所有终止路径统一 finishRound。
     const abort = new AbortController();
     const round: RegisteredRound = registry.register({ roundId, correlationId, attemptId, abort });
+
+    // Task 6 台账 start 事件：finishedAt 占位与 startedAt 同值（终态时刻以 end 事件为准）；
+    // usageSource 只在 end 事件上语义生效，start 事件无 usage，占位 'final'。
+    const ledgerStart: AgyRuntimeEvent = {
+      kind: 'start',
+      channel: 'channel2',
+      correlationId: round.correlationId,
+      attemptId: round.attemptId,
+      identityId,
+      model: parsed.model,
+      sessionKey,
+      receivedAt: receivedAtIso,
+      startedAt: new Date(round.startedAt).toISOString(),
+      finishedAt: new Date(round.startedAt).toISOString(),
+      usageSource: 'final',
+    };
+    for (const sink of sinks) {
+      try {
+        sink.write(ledgerStart);
+      } catch {
+        // sink 异常不拖垮回合登记。
+      }
+    }
+
     // 台账归一用量（Task 5）：成功路径在 finishRound 前填充；声明在 close 挂钩之前，
     // 防止请求体读取阶段断开触发 finishRound 时撞暂态死区。
     let turnUsage: NormalizedUsage | undefined;
+    // 首个内容分片时刻（毫秒，流式路径记录；非流式与未出内容即失败的回合为 null）。
+    let firstChunkMs: number | null = null;
     res.on('error', () => {
       // 客户端断开后的底层 socket 错误：回合终止路径已覆盖，无需上抛。
     });
@@ -180,8 +244,11 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       }
     };
 
-    /** 回合终态收敛：清定时器 + 幂等发 end 事件（每回合恰好一次）。 */
-    const finishRound = (): void => {
+    /**
+     * 回合终态收敛：清定时器 + 幂等发 end 事件（每回合恰好一次）。
+     * err：上游失败路径传入原始错误，供台账 errorClass 与 respondTurnError 同源映射。
+     */
+    const finishRound = (err?: unknown): void => {
       clearRoundTimeout();
       if (!registry.finish(roundId)) return;
       const event: RoundEndEvent = {
@@ -199,9 +266,48 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
           // 监听器异常不拖垮回合收尾。
         }
       }
+      // Task 6 观测：请求耗时直方图（caller/channel 维度）与用量缺失计数。
+      metrics.observe('jupiter_request_duration_ms', { caller_id: cfg.callerId, channel: 'channel2' }, event.totalMs);
+      let usageMissingReason: string | undefined;
+      if (turnUsage?.status === 'missing') {
+        usageMissingReason = turnUsage.reason ?? 'unknown';
+        metrics.counter('jupiter_agy_usage_missing_total');
+      }
+      // Task 6 台账 end 事件：usage 原样传（含 raw），sink 写入边界统一剥离；
+      // usageSource 按 OpenAI finish 形态判定——tool_calls 收尾（ACP 挂起）为 vendor
+      // 中间步估算，标 'intermediate'，stop/length/error 终局标 'final'（审查裁决 2）。
+      const finishedAtIso = new Date().toISOString();
+      lastActivityAt = finishedAtIso;
+      const ledgerEnd: AgyRuntimeEvent = {
+        kind: 'end',
+        channel: 'channel2',
+        correlationId: round.correlationId,
+        attemptId: round.attemptId,
+        identityId,
+        model: parsed.model,
+        sessionKey,
+        status: event.reason === 'completed' ? 'success' : 'failed',
+        errorClass: ledgerErrorClass(event.reason, err),
+        firstChunkMs,
+        totalMs: event.totalMs,
+        ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
+        receivedAt: receivedAtIso,
+        startedAt: new Date(round.startedAt).toISOString(),
+        finishedAt: finishedAtIso,
+        ...(usageMissingReason !== undefined ? { usageMissingReason } : {}),
+        usageSource: result.finishKind === 'tool_calls' ? 'intermediate' : 'final',
+      };
+      for (const sink of sinks) {
+        try {
+          sink.write(ledgerEnd);
+        } catch {
+          // sink 异常不拖垮回合收尾。
+        }
+      }
       // 用量摘要进日志：成功带台账六字段，成功但缺用量带原因；键均为用量计数约定，
       // 不属脱敏范围，也不含 usage_update 水位字段（used/size）。
       log.info('round_end', {
+        correlation_id: round.correlationId,
         round_id: roundId,
         reason: event.reason,
         total_ms: event.totalMs,
@@ -213,7 +319,6 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       });
     };
 
-    const sessionKey = deriveSessionKey(parsed, req.headers['x-agy-session'] as string | undefined);
     const options = buildGenerateOptions(parsed, sessionKey, sessions, abort.signal);
     const result: TurnResult = { assistantBlocks: [] };
 
@@ -285,13 +390,15 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
             if (parseSseData(sse)?.error !== undefined || sse === 'data: [DONE]\n\n') continue;
           }
           openStreamHead();
+          if (firstChunkMs === null) firstChunkMs = Date.now() - round.startedAt;
           res.write(sse);
         }
         if (result.errorCode !== undefined) {
           // 上游断流（pool 结束无 finish 帧）：错误帧场景收敛到统一失败路径。
           round.reason ??= 'upstream_error';
-          finishRound();
-          respondTurnError(new Error(result.errorMessage ?? result.errorCode));
+          const upstreamErr = new Error(result.errorMessage ?? result.errorCode);
+          finishRound(upstreamErr);
+          respondTurnError(upstreamErr);
           return;
         }
         if (!res.headersSent) {
@@ -308,8 +415,9 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
         await collectTurn(pool, options, result);
         if (result.errorCode !== undefined) {
           round.reason ??= 'upstream_error';
-          finishRound();
-          respondTurnError(new Error(result.errorMessage ?? result.errorCode));
+          const upstreamErr = new Error(result.errorMessage ?? result.errorCode);
+          finishRound(upstreamErr);
+          respondTurnError(upstreamErr);
           return;
         }
         // 成功回合入账（Task 5）：与流式路径同口径，归一结果进 end 事件与日志；
@@ -338,7 +446,7 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     } catch (err) {
       // 本地终止（超时/取消/断开）已写 round.reason；其余异常一律归为上游错误。
       round.reason ??= 'upstream_error';
-      finishRound();
+      finishRound(err);
       respondTurnError(err);
       return;
     }
@@ -356,12 +464,31 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     void (async () => {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname === '/healthz') {
-        const body = JSON.stringify({ ok: true, breaker: breaker.snapshot(), turns: usageLedger.length });
+        // Task 6 观测面：seat-agent 健康聚合消费 identity/在途回合/最近活动/用量缺失；
+        // persisted:false 是台账未落库事实（事件仅进程内 sink 与日志）。
+        const usageMissingTotal = metrics.snapshot().find((m) => m.name === 'jupiter_agy_usage_missing_total')?.value ?? 0;
+        const body = JSON.stringify({
+          ok: true,
+          breaker: breaker.snapshot(),
+          turns: usageLedger.length,
+          identity_id: cfg.identityId ?? null,
+          active_rounds: registry.snapshot().length,
+          last_activity_at: lastActivityAt,
+          usage_missing_total: usageMissingTotal,
+          persisted: false,
+        });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(body);
         return;
       }
+      // Task 6 运行指标：internal 路由无 Bearer 之外的额外校验，暴露面由 127.0.0.1 监听收口。
+      if (url.pathname === '/internal/metrics' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(metrics.snapshot()));
+        return;
+      }
       // Task 3 显式取消：internal 路由无 Bearer 之外的额外校验，暴露面由 127.0.0.1 监听收口。
+      // 仅限回环监听；若未来监听非回环必须先补 Bearer 或等价鉴权。
       const cancelMatch = /^\/internal\/rounds\/([^/]+)\/cancel$/.exec(url.pathname);
       if (cancelMatch !== null && req.method === 'POST') {
         const targetRoundId = cancelMatch[1] ?? '';
@@ -372,6 +499,7 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
         }
         target.reason = 'cancelled';
         target.abort.abort(new Error('turn cancelled by client request'));
+        metrics.counter('jupiter_agy_round_cancels_total');
         const body = JSON.stringify({ cancelled: true });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(body);
@@ -427,6 +555,8 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     usageLedger,
     rounds: registry,
     roundEvents,
+    metrics,
+    sinks,
     close: async () => {
       server.close();
       await pool.dispose();

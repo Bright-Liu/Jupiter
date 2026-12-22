@@ -12,6 +12,10 @@
  *   AGY_SHELL_429_THRESHOLD（2）、AGY_SHELL_COOLDOWN_MS（600000）。
  * - AGY_SHELL_TOKEN：可选，设置后 /v1/* 要求 Bearer 鉴权（POC 01 缺陷 V1 修复的延续）。
  * - AGY_SHELL_QUOTATYPE（'arjuna'）：用量归一口径标识，Task 4 消费。
+ * - AGY_SHELL_CALLER_ID（'seat-agent'）、AGY_SHELL_SCOPE（'local'）：台账 caller/scope
+ *   维度（Task 6 LedgerSink 映射与 jupiter_request_duration_ms 标签消费）。
+ * - AGY_SHELL_POD / AGY_SHELL_SLOT：可选，容器 Pod 标识与槽位号；缺省 null（本机
+ *   进程形态无 Pod/槽位），台账 seat 组允许 null。
  * - AGY_BIN：可选，agy 可执行文件路径。
  */
 import path from 'node:path';
@@ -38,6 +42,10 @@ export const KNOWN_ENV_NAMES: readonly string[] = [
   'AGY_SHELL_COOLDOWN_MS',
   'AGY_SHELL_TOKEN',
   'AGY_SHELL_QUOTATYPE',
+  'AGY_SHELL_CALLER_ID',
+  'AGY_SHELL_SCOPE',
+  'AGY_SHELL_POD',
+  'AGY_SHELL_SLOT',
   'AGY_SHELL_READY_FILE',
   'AGY_BIN',
   'AGY_STATE_DIR',
@@ -77,6 +85,17 @@ function optionalString(name: string) {
   }, z.string().min(1, { message: `${name} 不能为空` }).optional());
 }
 
+/** 可选非负整数字段（槽位号）：trim 后空串按未设置处理，输出 number | undefined。 */
+function optionalNonNegativeInt(name: string) {
+  return z.preprocess((raw) => {
+    if (raw === undefined) return undefined;
+    const s = String(raw).trim();
+    if (s === '') return undefined;
+    const n = Number(s);
+    return Number.isNaN(n) ? raw : n;
+  }, z.number({ message: `${name} 必须是数字` }).int().nonnegative({ message: `${name} 必须是非负整数` }).optional());
+}
+
 const envSchema = z
   .object({
     AGY_SHELL_IDENTITY_ID: optionalString('AGY_SHELL_IDENTITY_ID'),
@@ -111,6 +130,10 @@ const envSchema = z
     }),
     AGY_SHELL_TOKEN: optionalString('AGY_SHELL_TOKEN'),
     AGY_SHELL_QUOTATYPE: optionalString('AGY_SHELL_QUOTATYPE'),
+    AGY_SHELL_CALLER_ID: optionalString('AGY_SHELL_CALLER_ID'),
+    AGY_SHELL_SCOPE: optionalString('AGY_SHELL_SCOPE'),
+    AGY_SHELL_POD: optionalString('AGY_SHELL_POD'),
+    AGY_SHELL_SLOT: optionalNonNegativeInt('AGY_SHELL_SLOT'),
     AGY_BIN: optionalString('AGY_BIN'),
   })
   .superRefine((val, ctx) => {
@@ -158,6 +181,14 @@ export interface ProductionConfig {
   authToken?: string;
   /** 用量归一口径标识（Task 4 normalizeUsage 消费）。 */
   quotatype: string;
+  /** 台账 caller 维度（Task 6 LedgerSink 与请求耗时指标标签消费）。 */
+  callerId: string;
+  /** 台账 scope 维度（项目/许可域）。 */
+  scope: string;
+  /** 容器 Pod 标识；本机进程形态为 null。 */
+  pod: string | null;
+  /** 物理槽位号；本机进程形态为 null。 */
+  slot: number | null;
   breaker: {
     windowMs: number;
     rateLimitThreshold: number;
@@ -195,6 +226,10 @@ export function loadProductionConfig(env: NodeJS.ProcessEnv = process.env): Prod
     startupTimeoutMs: v.AGY_SHELL_STARTUP_TIMEOUT_MS,
     ...(v.AGY_SHELL_TOKEN !== undefined ? { authToken: v.AGY_SHELL_TOKEN } : {}),
     quotatype: v.AGY_SHELL_QUOTATYPE ?? 'arjuna',
+    callerId: v.AGY_SHELL_CALLER_ID ?? 'seat-agent',
+    scope: v.AGY_SHELL_SCOPE ?? 'local',
+    pod: v.AGY_SHELL_POD ?? null,
+    slot: v.AGY_SHELL_SLOT ?? null,
     breaker: {
       windowMs: v.AGY_SHELL_WINDOW_MS,
       rateLimitThreshold: v.AGY_SHELL_429_THRESHOLD,

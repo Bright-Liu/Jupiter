@@ -24,6 +24,11 @@ export interface ShellConfig {
   roundTimeoutMs: number;
   /** 用量归一口径标识（Task 5）：normalizeUsage 消费，取 ProductionConfig.quotatype。 */
   quotatype: string;
+  /** 台账 caller/scope/pod/slot 维度（Task 6 LedgerSink 映射与指标标签消费）。 */
+  callerId: string;
+  scope: string;
+  pod: string | null;
+  slot: number | null;
   breaker: {
     /** Rolling window (ms) for counting upstream 429s. Default 10 min per production design 6.2. */
     windowMs: number;
@@ -60,6 +65,10 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     ...(cfg.identityRoot !== undefined ? { identityRoot: cfg.identityRoot } : {}),
     roundTimeoutMs: cfg.roundTimeoutMs,
     quotatype: cfg.quotatype,
+    callerId: cfg.callerId,
+    scope: cfg.scope,
+    pod: cfg.pod,
+    slot: cfg.slot,
     breaker: {
       windowMs: cfg.breaker.windowMs,
       rateLimitThreshold: cfg.breaker.rateLimitThreshold,
