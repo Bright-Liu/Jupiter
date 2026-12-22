@@ -24,6 +24,7 @@ import { IdentityInstance } from '../../src/instance.ts';
 import { InstanceRegistry } from '../../src/instance.ts';
 import { createReaper, type Reaper } from '../../src/reaper.ts';
 import { loadConfig, type SeatAgentConfig } from '../../src/config.ts';
+import { spawnShellProcess, type ShellProcess } from '../../src/shell-process.ts';
 import { writeReceipt } from '../../src/version-pin.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -205,5 +206,45 @@ describe('实例生命周期（进程级）', () => {
     const snap = metrics.snapshot().find((m) => m.name === 'jupiter_agy_process_rss_bytes' && m.labels['identity_id'] === 'agy-rss');
     expect(snap?.type).toBe('gauge');
     expect((snap?.value ?? 0)).toBeGreaterThan(rssBefore);
+  });
+
+  test('e) start/stop 并发竞态：stop 落在 spawn 等待窗口，刚拉起的子进程被回收无泄漏', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-agent-lifecycle-race-'));
+    const receiptPath = path.join(root, 'receipt.json');
+    await writeReceipt(FAKE_AGY, receiptPath);
+    const config = makeConfig(root, receiptPath);
+
+    // 真实 spawnShellProcess 外包一层记录句柄：竞态窗口关闭后核对子进程确实退出。
+    const spawned: ShellProcess[] = [];
+    const inst = new IdentityInstance({
+      identityId: 'agy-race',
+      config,
+      deps: {
+        spawnShell: async (opts) => {
+          const shell = await spawnShellProcess(opts);
+          spawned.push(shell);
+          return shell;
+        },
+      },
+    });
+    created.push(inst);
+
+    const startPromise = inst.start();
+    // 真实子进程要数百 ms 才写就绪文件：此刻 stop() 必然落在 spawn 等待窗口
+    // （starting→stopped 合法，#shell 尚未赋值，无进程可杀）。
+    await inst.stop();
+    expect(inst.state).toBe('stopped');
+
+    // 修复前：spawn 完成后赋值 #shell 并 setState('ready') 抛 IllegalTransitionError，
+    // catch 二次抛错掩盖原因，子进程成活泄漏。修复后：立即回收并正常返回。
+    await expect(startPromise).resolves.toBeUndefined();
+    expect(inst.state).toBe('stopped');
+    expect(inst.shell).toBeUndefined();
+    expect(inst.health().pid).toBeUndefined();
+
+    // 刚拉起的子进程确实退出：kill() 等到真实退出才 resolve，句柄 exitCode/signalCode 非 null。
+    const raced = spawned[0];
+    expect(raced).toBeDefined();
+    expect(raced?.child.exitCode !== null || raced?.child.signalCode !== null).toBe(true);
   });
 });

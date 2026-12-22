@@ -175,6 +175,81 @@ describe('重启判定开启路径（restartOnCrash: true）', () => {
   });
 });
 
+describe('start()/stop() 并发竞态（修复轮 1：stop 落在 spawn 等待窗口）', () => {
+  /** 门控 spawn：spawnShell 挂起在等待期，直到测试放行（resolve 句柄或 reject 错误）。 */
+  function makeGatedSpawn(identityId: string): {
+    inst: IdentityInstance;
+    release: (shell: FakeShell) => void;
+    fail: (err: Error) => void;
+  } {
+    let release!: (shell: FakeShell) => void;
+    let fail!: (err: Error) => void;
+    const gate = new Promise<FakeShell>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+    const inst = new IdentityInstance({
+      identityId,
+      config: configForFakeSpawn(makeTempRoot()),
+      deps: {
+        spawnShell: () => gate,
+        fetchHealth: async (): Promise<ShellHealth> => ({ identity_id: identityId, active_rounds: 0, last_activity_at: null }),
+      },
+    });
+    return { inst, release, fail };
+  }
+
+  test('spawn 等待期间 stop()：刚拉起的子进程被立即 kill，不赋值 #shell、不再 setState，start 正常返回', async () => {
+    const { inst, release } = makeGatedSpawn('agy-race-stop');
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown): void => {
+      unhandled.push(err);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const startPromise = inst.start();
+      // spawnShell 仍挂起、#shell 尚未赋值：stop() 走 starting→stopped，此刻无进程可杀。
+      await inst.stop();
+      expect(inst.state).toBe('stopped');
+
+      // 此刻 spawn 返回存活子进程：修复后必须立即回收，不赋值 #shell、不转 ready。
+      const raced = makeFakeShell(777);
+      let killCalled = false;
+      const baseKill = raced.kill.bind(raced);
+      raced.kill = async () => {
+        killCalled = true;
+        await baseKill();
+      };
+      release(raced);
+
+      // 修复前：startPromise 以 IllegalTransitionError（stopped→ready）拒绝。
+      await expect(startPromise).resolves.toBeUndefined();
+      expect(inst.state).toBe('stopped');
+      expect(inst.shell).toBeUndefined();
+      expect(inst.health().pid).toBeUndefined();
+      expect(killCalled).toBe(true);
+      // 微任务冲刷后无未处理异常。
+      await new Promise((r) => setImmediate(r));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  test('spawn 等待期间 stop() 且 spawn 随后失败：抛原始错误、状态保持 stopped（catch 不二次 setState）', async () => {
+    const { inst, fail } = makeGatedSpawn('agy-race-fail');
+    const startPromise = inst.start();
+    await inst.stop();
+    expect(inst.state).toBe('stopped');
+
+    // 修复前：catch 里 setState('unhealthy') 在 stopped 态抛 IllegalTransitionError，掩盖原始错误。
+    fail(new Error('agy 就绪超时（模拟）'));
+    await expect(startPromise).rejects.toThrow('agy 就绪超时（模拟）');
+    expect(inst.state).toBe('stopped');
+  });
+});
+
 describe('InstanceRegistry 健康聚合', () => {
   test('get/list/podHealth：healthy 计数、unhealthy id 列表、七态零填充', () => {
     const make = (identityId: string, state: InstanceState): InstanceLike => ({

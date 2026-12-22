@@ -7,6 +7,8 @@
  *   两者都没配 → StartConfigError，fail closed 到 unhealthy）→ 分配身份目录 →
  *   组装子进程 env（先过 sanitizeShellEnv 剔 AGY_STATE_DIR）→ spawnShellProcess
  *   （verify 必填，AGY_CLI_DISABLE_AUTO_UPDATE=1 由其强制注入，Task 7 语义不回退）。
+ *   spawn 等待期间到达的 stop() 由 spawn 返回后的复查兜底：已 stopped/draining 则立即
+ *   回收刚拉起的子进程，不赋值 #shell、不再转态（防进程泄漏竞态，修复轮 1）。
  * - 崩溃处理（spec「进程异常退出」）：非计划退出 → unhealthy + jupiter_agy_health_failures_total
  *   +1；restartOnCrash 开启时延迟 1s 后 unhealthy→starting 重新拉起（start() 自身失败
  *   不触发重启：sha/配置类失败是确定性的，重启只会打转）。
@@ -207,6 +209,18 @@ export class IdentityInstance implements InstanceLike {
           ...(this.#config.expectedSha256 !== undefined ? { expectedSha256: this.#config.expectedSha256 } : {}),
         },
       });
+      // 竞态复查（修复轮 1 Important）：spawnShell 等待期间 stop() 可能已把实例推到
+      // stopped（starting→stopped 合法边）——此时若照常赋值 #shell 并 setState('ready')，
+      // stopped→ready 非法转换抛错、catch 二次抛错掩盖原因，子进程成活泄漏且无人监听
+      // 退出、无 kill 调度。处理：不赋值、不转态，立即回收刚拉起的子进程后正常返回
+      //（start() 的调用方从 podHealth 观测到 stopped 即可）。
+      if (this.#state === 'stopped' || this.#state === 'draining') {
+        log.warn('agy_instance_start_raced_stop', { identity_id: this.identityId, pid: shell.pid, state: this.#state });
+        await shell.kill();
+        fs.unlink(readyFile, () => {});
+        return;
+      }
+
       this.#shell = shell;
       this.#lastHealth = undefined;
       this.#setState('ready');
@@ -228,6 +242,12 @@ export class IdentityInstance implements InstanceLike {
         identity_id: this.identityId,
         reason: err instanceof Error ? err.message : String(err),
       });
+      // 竞态守卫（修复轮 1 Important）：spawn 等待期间 stop() 已到（stopped/draining）时，
+      // stopped→unhealthy 非法转换会抛 IllegalTransitionError 掩盖原始 spawn 错误——
+      // 保持 stopped 不再 setState，直接抛原始错误。
+      if (this.#state === 'stopped' || this.#state === 'draining') {
+        throw err;
+      }
       this.#setState('unhealthy');
       throw err;
     }
