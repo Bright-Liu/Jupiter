@@ -1,0 +1,107 @@
+import { z } from 'zod';
+
+/**
+ * 服务运行配置。全部来自环境变量；GE_* 变量对应 GE Discovery Engine 上游。
+ * 禁止内置默认令牌或默认连接串。
+ */
+export interface AdapterConfig {
+  port: number;
+  projectId: string;
+  location: string;
+  appId: string;
+  assistantId: string;
+  upstreamTimeoutMs: number;
+  maxRetries: number;
+  modelMap: Record<string, string>;
+  bearerToken: string | null;
+}
+
+/** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
+/** GE_MODEL_MAP 缺省时使用的模型映射。 */
+const DefaultModelMap: Record<string, string> = { 'ge-streamassist': '' };
+
+const EnvSchema = z.object({
+  GE_PROJECT_ID: z.string().trim().min(1),
+  GE_APP_ID: z.string().trim().min(1),
+  GE_LOCATION: z.string().trim().min(1).optional(),
+  GE_ASSISTANT_ID: z.string().trim().min(1).optional(),
+  GE_UPSTREAM_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  GE_MAX_RETRIES: z.coerce.number().int().nonnegative().optional(),
+  GE_MODEL_MAP: z.string().optional(),
+  GE_BEARER_TOKEN: z.string().trim().min(1).optional(),
+  PORT: z.coerce.number().int().positive().optional(),
+});
+
+/**
+ * 解析 GE_MODEL_MAP 环境变量：JSON 对象且全部取值为字符串。
+ * 非法 JSON 或形状不符时返回 null，由调用方按非法变量处理。
+ */
+function parseModelMap(raw: string): Record<string, string> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const modelMap: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value !== 'string') return null;
+    modelMap[key] = value;
+  }
+  return modelMap;
+}
+
+/**
+ * 从进程环境加载并校验配置。
+ * 校验失败时抛出 ConfigError，message 只列出缺失或非法的环境变量名。
+ */
+export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
+  const missingOrInvalid = new Set<string>();
+  const parsed = EnvSchema.safeParse(env);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      for (const part of issue.path) {
+        if (typeof part === 'string' && part.length > 0) missingOrInvalid.add(part);
+      }
+    }
+  }
+
+  // GE_MODEL_MAP 的 JSON 解析放在 schema 外：环境变量里的 JSON 串需要单独翻译成对象。
+  let modelMap = DefaultModelMap;
+  if (parsed.success && parsed.data.GE_MODEL_MAP !== undefined) {
+    const parsedModelMap = parseModelMap(parsed.data.GE_MODEL_MAP);
+    if (parsedModelMap === null) {
+      missingOrInvalid.add('GE_MODEL_MAP');
+    } else {
+      modelMap = parsedModelMap;
+    }
+  }
+
+  if (!parsed.success || missingOrInvalid.size > 0) {
+    const names = [...missingOrInvalid].sort();
+    throw new ConfigError(`missing or invalid environment variables: ${names.join(', ')}`);
+  }
+
+  const values = parsed.data;
+  return {
+    port: values.PORT ?? 3000,
+    projectId: values.GE_PROJECT_ID,
+    location: values.GE_LOCATION ?? 'global',
+    appId: values.GE_APP_ID,
+    assistantId: values.GE_ASSISTANT_ID ?? 'default_assistant',
+    upstreamTimeoutMs: values.GE_UPSTREAM_TIMEOUT_MS ?? 300000,
+    maxRetries: values.GE_MAX_RETRIES ?? 1,
+    modelMap,
+    bearerToken: values.GE_BEARER_TOKEN ?? null,
+  };
+}

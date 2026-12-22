@@ -1,0 +1,24 @@
+{
+  "name": "assistant-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jupiter 坐席池化平台 assistant-adapter 服务：对 New API 暴露 OpenAI 兼容接口并转接 GE Discovery Engine streamAssist",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@jupiter/contracts": "file:../../shared/contracts",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
