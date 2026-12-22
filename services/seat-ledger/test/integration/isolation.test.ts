@@ -3,10 +3,7 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { checkReady, closeDb, createDb } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
-// Task 3 的 createLedgerPool 尚未从 @jupiter/ledger-client 出口 re-export（Task 5 补），
-// 包 exports 只开放 "."，深层导入会被拒绝，所以这里临时按源码相对路径引入；
-// Task 5 重新出口后应改回 '@jupiter/ledger-client'。
-import { createLedgerPool } from '../../../../shared/ledger-client/src/db.js';
+import { createLedgerPool } from '@jupiter/ledger-client';
 import {
   createAdminClient,
   dropLedgerSchema,

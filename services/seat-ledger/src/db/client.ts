@@ -1,20 +1,15 @@
-import { Pool } from 'pg';
-import { listMigrationFileNames, LEDGER_SCHEMA, MIGRATIONS_TABLE } from './migrate.js';
+import type { Pool } from 'pg';
+import { createLedgerPool } from '@jupiter/ledger-client';
+import { listMigrationFileNames, MIGRATIONS_TABLE } from './migrate.js';
 
 /**
  * 连接层：台账库连接池、迁移状态检查与优雅关闭（tasks 1.3）。
  *
  * 隔离规则（design.md D1）：台账只访问 seat_ledger，绝不读写 seat_control 与
- * New API 在 public 的表。每个物理连接在进入连接池之前都执行
- * `SET search_path TO seat_ledger`（pg Pool 的 onConnect 钩子，pg-pool 会等钩子
- * 完成后才把连接交给查询，无竞态）。
- *
- * 池工厂与 shared/ledger-client/src/db.ts 的 createLedgerPool 同语义：该包出口
- * 尚未 re-export db 模块（Task 5 补），此处先本地等价实现并叠加连通性验证；
- * Task 5 出口后应改为薄封装包导入。
+ * New API 在 public 的表。连接池由 @jupiter/ledger-client 的 createLedgerPool
+ * 提供，每个物理连接在进入连接池之前都执行 `SET search_path TO seat_ledger`
+ * （pg-pool 会等 onConnect 钩子完成才把连接交给查询，无竞态）。
  */
-
-const SEARCH_PATH_SQL = `SET search_path TO ${LEDGER_SCHEMA}`;
 
 export interface LedgerDbConfig {
   /** 连接串，例如 postgres://postgres:postgres@localhost:5433/seat_ledger */
@@ -30,13 +25,10 @@ export interface MigrationStatus {
 
 /**
  * 创建台账连接池并完成一次连通性验证。
- * search_path 由 onConnect 在每个新连接上固定，业务查询无需再写 schema 前缀。
+ * search_path 由包内 onConnect 在每个新连接上固定，业务查询无需再写 schema 前缀。
  */
 export async function createDb(config: LedgerDbConfig): Promise<Pool> {
-  const pool = new Pool({
-    connectionString: config.databaseUrl,
-    onConnect: (client) => client.query(SEARCH_PATH_SQL),
-  });
+  const pool = createLedgerPool(config.databaseUrl);
   // 立即建立第一条连接：验证数据库可达，同时让 onConnect 的 search_path 设置生效。
   await pool.query('SELECT 1');
   return pool;
