@@ -302,6 +302,23 @@ describe('callStreamAssist 非 2xx 错误分类', () => {
     expect(err.message).not.toContain('super-secret-123');
   });
 
+  it('detail 先脱敏后截断：凭据跨越 200 字符边界时不漏出残段（终审必修 1）', async () => {
+    // 195 字符前缀后紧跟 Bearer 令牌，令牌占 0-based 195-224，恰好跨越
+    // 200 字符截断边界；若先截断后脱敏，"Bearer" 会被切在边界内使正则失配。
+    const body = 'x'.repeat(195) + 'Bearer ya29.fake-example-token' + 'y'.repeat(30);
+    expect(body.length).toBeGreaterThanOrEqual(220);
+
+    const err = await statusErrorOf(500, body);
+
+    expect(err.kind).toBe('upstream_status');
+    expect(err.upstreamStatus).toBe(500);
+    // 令牌任何片段不得进入 detail（断言不含 fake-example 子串即可覆盖）。
+    expect(err.detail).not.toContain('fake-example');
+    expect(err.detail).not.toContain('ya29');
+    // 截断契约不因顺序调整而放大：detail 仍限前 200 字符。
+    expect(err.detail?.length).toBe(200);
+  });
+
   it('非 2xx 错误响应体读取失败：仍抛 UpstreamStatusError，不漏出原始读流异常', async () => {
     const config = testConfig();
     const encoder = new TextEncoder();

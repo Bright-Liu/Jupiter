@@ -19,7 +19,8 @@
  * - 输出开始后出错：不重试、不二次 select；已收到内容随消费即时产出，
  *   随后一个 error 事件再 end；台账记 failed（裁决 5）；
  * - 台账与指标解耦：每次尝试结束（无论成败取消）各调一次 onLedger 与
- *   metrics.observeAttempt（裁决 8）；parse/resolveSessionKey/无租约 select
+ *   metrics.observeAttempt（裁决 8）；回调抛错被吞掉，不影响事件流完整性；
+ * - parse/resolveSessionKey/无租约 select
  *   失败不产生尝试，只出 error + end，不记台账；
  * - 内部未知异常包装为 kind='internal' 走失败路径，绝不吞成成功。
  */
@@ -219,8 +220,19 @@ export async function* executeAssist(
         totalMs,
         lease: leaseView,
       };
-      deps.onLedger(draft);
-      deps.metrics.observeAttempt({ ...draft, callerId: input.callerId, model: input.model });
+      // 台账与指标是依赖端口：回调内抛错不得逃逸进生成器，否则失败路径会
+      // 吞掉 error/end、成功路径会丢 end，把可观测性故障放大成断裂流。
+      // 两个回调各自独立保护，互不牵连；catch 保持静默。
+      try {
+        deps.onLedger(draft);
+      } catch {
+        // 3.x 日志层接入后此处应记录依赖故障指标。
+      }
+      try {
+        deps.metrics.observeAttempt({ ...draft, callerId: input.callerId, model: input.model });
+      } catch {
+        // 3.x 日志层接入后此处应记录依赖故障指标。
+      }
     };
 
     // select 期间已取消：不发起上游调用，直接按取消收场。

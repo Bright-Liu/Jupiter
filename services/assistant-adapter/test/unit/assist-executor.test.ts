@@ -555,3 +555,95 @@ describe('executeAssist 重试边界（裁决 2）', () => {
     expect(endCount).toBe(1);
   });
 });
+
+describe('executeAssist 台账回调抛错隔离（终审必修 2）', () => {
+  it('成功流 + onLedger 抛错：chunk/finish/done/end 仍完整产出，不向调用方抛异常', async () => {
+    const fetchImpl: ExecuteDeps['fetchImpl'] = async () =>
+      streamResponse([
+        sseData(JSON.stringify({ sessionInfo: { session: 'projects/x/sessions/s1' } })),
+        textFrame('回调抛错后的回答'),
+        sseData('[DONE]'),
+      ]);
+    const lease = presetLease();
+    const selector = createFakeSelector({ leases: [lease] });
+    let ledgerCalls = 0;
+    const deps: ExecuteDeps = {
+      fetchImpl,
+      provider: new StaticTokenCredentialProvider('fake-bearer-token'),
+      selector,
+      config: testConfig(),
+      onLedger: () => {
+        ledgerCalls += 1;
+        throw new Error('ledger sink broken');
+      },
+      metrics: fakeMetrics().metrics,
+    };
+
+    // 消费全程不抛异常：修复前 emitLedger 的抛错会以生成器异常逃逸，此处直接失败。
+    const events: ExecutorEvent[] = [];
+    for await (const ev of executeAssist(deps, makeInput())) {
+      events.push(ev);
+    }
+
+    // 回调确实被调用过（成功收场恰一次），抛错被吞掉；租约照常释放。
+    expect(ledgerCalls).toBe(1);
+    expect(selector.releaseCalls).toHaveLength(1);
+    expect(selector.releaseCalls[0]!.result).toBe('success');
+
+    // 事件序列完整：role 首帧 → 内容 → finish(stop) → [DONE] → end，无 error。
+    const types = events.map((e) => e.type);
+    expect(types).toEqual(['chunk', 'chunk', 'chunk', 'chunk', 'end']);
+    const frames = events
+      .filter((e): e is Extract<ExecutorEvent, { type: 'chunk' }> => e.type === 'chunk')
+      .map((e) => e.data);
+    const first = parseFrame<{ choices: [{ delta: Record<string, unknown> }] }>(frames[0]!);
+    expect(first.choices[0]!.delta).toEqual({ role: 'assistant' });
+    const finish = parseFrame<{ choices: [{ finish_reason: string | null }] }>(frames[2]!);
+    expect(finish.choices[0]!.finish_reason).toBe('stop');
+    expect(frames[3]).toBe(doneFrame());
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(0);
+  });
+
+  it('成功流 + metrics.observeAttempt 抛错：事件序列同样完整，onLedger 照常记录', async () => {
+    const fetchImpl: ExecuteDeps['fetchImpl'] = async () =>
+      streamResponse([textFrame('指标抛错后的回答'), sseData('[DONE]')]);
+    const lease = presetLease();
+    const selector = createFakeSelector({ leases: [lease] });
+    const { onLedger, ledgers } = fakeOnLedger();
+    let observeCalls = 0;
+    const deps: ExecuteDeps = {
+      fetchImpl,
+      provider: new StaticTokenCredentialProvider('fake-bearer-token'),
+      selector,
+      config: testConfig(),
+      onLedger,
+      metrics: {
+        observeAttempt: () => {
+          observeCalls += 1;
+          throw new Error('metrics registry broken');
+        },
+      },
+    };
+
+    const events: ExecutorEvent[] = [];
+    for await (const ev of executeAssist(deps, makeInput())) {
+      events.push(ev);
+    }
+
+    // 指标回调被调用过且抛错被吞掉；onLedger 不受牵连，照常记一条 success。
+    expect(observeCalls).toBe(1);
+    expect(ledgers).toHaveLength(1);
+    expect(ledgers[0]).toMatchObject({ attemptId: lease.attemptId, status: 'success' });
+
+    // 事件序列完整：4 帧 + end，无 error。
+    const types = events.map((e) => e.type);
+    expect(types).toEqual(['chunk', 'chunk', 'chunk', 'chunk', 'end']);
+    const frames = events
+      .filter((e): e is Extract<ExecutorEvent, { type: 'chunk' }> => e.type === 'chunk')
+      .map((e) => e.data);
+    const finish = parseFrame<{ choices: [{ finish_reason: string | null }] }>(frames[2]!);
+    expect(finish.choices[0]!.finish_reason).toBe('stop');
+    expect(frames[3]).toBe(doneFrame());
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(0);
+  });
+});

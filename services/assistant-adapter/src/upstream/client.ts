@@ -4,8 +4,8 @@
  * 来源（task-4-brief.md 与裁决）：
  * - buildUpstreamUrl/buildUpstreamHeaders 构造请求；callStreamAssist 用注入的
  *   fetchImpl 发 POST，超时用 AbortSignal.timeout 与外部 signal 合并；
- * - 非 2xx 抛 UpstreamStatusError（携带上游原始状态，detail 取响应体前 200
- *   字符脱敏）；2xx 返回 UpstreamResponse，bodyText/sseEvents 惰性消费 body 流；
+ * - 非 2xx 抛 UpstreamStatusError（携带上游原始状态，detail 为响应体先脱敏
+ *   再截前 200 字符的摘要）；2xx 返回 UpstreamResponse，bodyText/sseEvents 惰性消费 body 流；
  * - fetch 抛 abort 类错误时按外部 signal 是否已 aborted 区分取消与超时，
  *   归入 upstream_unavailable，不包装成 5xx；
  * - sseEvents 按行扫描 data: 前缀产出 SseEvent，非 data 行与空行跳过，
@@ -14,6 +14,7 @@
 
 import type { AdapterConfig } from '../config.js';
 import { AdapterError } from '../errors.js';
+import { redactText } from '../redact.js';
 
 import type { CredentialProvider } from './credentials.js';
 
@@ -28,7 +29,7 @@ export class UpstreamStatusError extends AdapterError {
   }
 }
 
-/** 响应体异常错误。detail 为响应前 200 字符脱敏后摘要。 */
+/** 响应体异常错误。detail 为响应先脱敏后截前 200 字符的摘要。 */
 export class UpstreamBodyError extends AdapterError {
   constructor(detail?: string, options?: { cause?: unknown }) {
     super({ kind: 'upstream_body', detail, cause: options?.cause });
@@ -138,9 +139,13 @@ function* extractDataLines(buffer: string): Generator<SseEvent, string, void> {
   return rest;
 }
 
-/** 供错误 detail 使用的响应前 200 字符；空内容回退 undefined 走缺省文案。 */
+/**
+ * 供错误 detail 使用的响应原文摘要：先 redact 后截断 200 字符（与 sse-parse.ts
+ * 同序）。顺序不可反：先截断会把跨 200 字符边界的凭证切成残段，绕过脱敏正则
+ * （Task 4 审查必修 1）；空内容回退 undefined 走缺省文案。
+ */
 function partialDetail(text: string): string | undefined {
-  return text.length > 0 ? text.slice(0, 200) : undefined;
+  return text.length > 0 ? redactText(text).slice(0, 200) : undefined;
 }
 
 /**
@@ -260,7 +265,7 @@ export async function callStreamAssist(
   if (!response.ok) {
     let detail: string | undefined;
     try {
-      // 只取前 200 字符做摘要，构造 AdapterError 时统一脱敏。
+      // 摘要取自完整错误响应体：partialDetail 内先脱敏再截 200 字符。
       detail = partialDetail(await response.text());
     } catch (err) {
       // 错误响应体读不出来也要按状态分类，不漏出原始读流异常。
