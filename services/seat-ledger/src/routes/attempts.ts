@@ -21,8 +21,9 @@ export const ATTEMPT_PROJECTION = [
   'correlation_id',
   'new_api_request_id',
   'attempt_no',
-  // seat：坐席定位
+  // seat：坐席定位与请求维度
   'caller_id',
+  'model',
   'channel',
   'identity_id',
   'scope',
@@ -151,20 +152,22 @@ export function registerAttemptRoutes(
     const filters = parseAttemptFilters(query);
     const where = buildAttemptWhere(filters);
 
+    // count 用 ::bigint 避免 int4 溢出；JS 侧转 number，保持响应计数类型
+    // 与 ledger-client IdentityUsageRow 一致（counts 为 number）。
     const rowsResult = await deps.pool.query(
       `SELECT ${PROJECTION_SQL} FROM attempts WHERE ${where.sql} ` +
         `ORDER BY received_at DESC, attempt_id ASC LIMIT $${where.params.length + 1} ` +
         `OFFSET $${where.params.length + 2}`,
       [...where.params, pagination.limit, pagination.offset]
     );
-    const totalResult = await deps.pool.query<{ total: number }>(
-      `SELECT count(*)::int AS total FROM attempts WHERE ${where.sql}`,
+    const totalResult = await deps.pool.query<{ total: string }>(
+      `SELECT count(*)::bigint AS total FROM attempts WHERE ${where.sql}`,
       where.params
     );
 
     return {
       items: rowsResult.rows,
-      total: totalResult.rows[0]?.total ?? 0,
+      total: Number(totalResult.rows[0]?.total ?? 0),
       page: pagination.page,
       page_size: pagination.pageSize,
     };

@@ -69,27 +69,55 @@ export function registerAggregateRoutes(
     const filters = parseAttemptFilters(query);
     const where = buildAttemptWhere(filters);
 
-    const rowsResult = await deps.pool.query(
+    // 计数列用 ::bigint 避免 int4 溢出；pg 驱动把 bigint 以字符串返回，
+    // JS 侧转回 number 保持计数类型与 ledger-client IdentityUsageRow 一致。
+    const rowsResult = await deps.pool.query<{
+      model: string;
+      attempts_count: string;
+      success_count: string;
+      query_count: string;
+      status_429_count: string;
+      status_403_count: string;
+      prompt_tokens: string;
+      candidates_tokens: string;
+      thoughts_tokens: string;
+      cached_tokens: string;
+      total_tokens: string;
+    }>(
       `SELECT model, ` +
-        `count(*)::int AS attempts_count, ` +
-        `count(*) FILTER (WHERE status = 'success')::int AS success_count, ` +
-        `count(*) FILTER (WHERE channel = 'channel1' AND status <> 'started')::int AS query_count, ` +
-        `count(*) FILTER (WHERE error_class = '429')::int AS status_429_count, ` +
-        `count(*) FILTER (WHERE error_class = '403')::int AS status_403_count, ` +
+        `count(*)::bigint AS attempts_count, ` +
+        `count(*) FILTER (WHERE status = 'success')::bigint AS success_count, ` +
+        `count(*) FILTER (WHERE channel = 'channel1' AND status <> 'started')::bigint AS query_count, ` +
+        `count(*) FILTER (WHERE error_class = '429')::bigint AS status_429_count, ` +
+        `count(*) FILTER (WHERE error_class = '403')::bigint AS status_403_count, ` +
         `${TOKEN_SUMS_SQL} ` +
         `FROM attempts WHERE ${where.sql} ` +
         `GROUP BY model ORDER BY attempts_count DESC, model ASC ` +
         `LIMIT $${where.params.length + 1} OFFSET $${where.params.length + 2}`,
       [...where.params, pagination.limit, pagination.offset]
     );
-    const totalResult = await deps.pool.query<{ total: number }>(
-      `SELECT count(DISTINCT model)::int AS total FROM attempts WHERE ${where.sql}`,
+    const totalResult = await deps.pool.query<{ total: string }>(
+      `SELECT count(DISTINCT model)::bigint AS total FROM attempts WHERE ${where.sql}`,
       where.params
     );
 
+    const items = rowsResult.rows.map((row) => ({
+      model: row.model,
+      attempts_count: Number(row.attempts_count),
+      success_count: Number(row.success_count),
+      query_count: Number(row.query_count),
+      status_429_count: Number(row.status_429_count),
+      status_403_count: Number(row.status_403_count),
+      prompt_tokens: row.prompt_tokens,
+      candidates_tokens: row.candidates_tokens,
+      thoughts_tokens: row.thoughts_tokens,
+      cached_tokens: row.cached_tokens,
+      total_tokens: row.total_tokens,
+    }));
+
     return {
-      items: rowsResult.rows,
-      total: totalResult.rows[0]?.total ?? 0,
+      items,
+      total: Number(totalResult.rows[0]?.total ?? 0),
       page: pagination.page,
       page_size: pagination.pageSize,
     };

@@ -284,6 +284,7 @@ describe('GET /ledger/v1/attempts/:attemptId', () => {
     expect(body.attempt_no).toBe(1);
     // seat 组
     expect(body.caller_id).toBe('caller-a');
+    expect(body.model).toBe('gemini-test');
     expect(body.channel).toBe('channel1');
     expect(body.identity_id).toBe('identity-a');
     expect(body.scope).toBe('balanced');
