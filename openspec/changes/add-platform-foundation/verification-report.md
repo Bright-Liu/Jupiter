@@ -87,3 +87,39 @@
 - 三个演练 caller（drill-rpm-01、drill-revoke-01、drill-conc-01）已通过管理 API `PATCH status="disabled"` 停用（响应 200），停用后旧 key 立即 403 `caller_disabled`（顺带验证了停用路径）。
 - 实例 A/B 容器已删除；C harness 进程已停止；`compose.yaml` 的 PG/Redis 容器恢复运行且 healthy。
 - 演练中创建的 key 均随 caller 停用失效；本报告只记录 key 前缀与 key_id，不含明文。
+
+---
+
+## 8. /opsx:verify 验证报告（2026-12-23，控制器执行第 5 步）
+
+### Summary
+
+| 维度 | 结论 |
+|:---|:---|
+| Completeness | 41 任务 = 37 完成 + 4 阻塞（第 8 组 E6 外部验收，见 e6-verification.md）；两份 spec 全部 Requirement/Scenario 已入追踪表 |
+| Correctness | 全部 Requirement 有实现证据与测试映射（spec-traceability.md 逐条核对，Task 10 评审独立清点数量一致）；无虚假标通过 |
+| Coherence | 实现与 design 决策一致（偏离均经评审裁定并登记：leaseId 服务端生成、consume 签名修订、MODEL_CATALOG 最小化）；代码模式与先例同构 |
+
+### 证据链
+
+- 代码：11 个 SDD 任务（Task 1-10 + Task 11 阻塞登记）全部经独立评审，3 条 Critical/Important（Task 6 C1 重放绕过、Task 8 I1 指标基数、Task 10 C1 pg 崩溃）均修复轮关闭并有回归测试。
+- 全量门（评审员与本控制器双重复跑一致）：unit 176/176、integration 12 文件 169/169（零 skipped）、typecheck 零错误、npm audit --omit=dev 0 漏洞（官方 registry）、openspec validate --strict 通过。
+- 运行证据：生产镜像独立重建冒烟全过（非 root uid 1000、Node v22.24.0、lua 三件、无 .env/devdeps、ready=200、日志零泄漏）；双实例演练 5/5 通过（RPM 竞争、并发释放、key 吊销毫秒级、关联 ID 一致、PG fail closed 自愈）。
+
+### CRITICAL（归档前必须处理）
+
+- 无。唯一未完成项第 8 组（8.1–8.4）属外部验收，已按计划 Task 11 Step 5 在 e6-verification.md 登记阻塞，不属实现缺陷。
+
+### WARNING（建议处理）
+
+- 无。
+
+### SUGGESTION（可选改进）
+
+- tasks.md 7.2 提及 lint：项目未配置 lint 脚本，静态门由 `npm run typecheck` 承担（实施计划 Task 10 Step 3 的命令清单亦无 lint）。如需可后续补 eslint。
+- 根 `.gitignore` 的 `.env.*` 误伤 `.env.example`（现靠 `git add -f` 入库）：建议根 `.gitignore` 补 `!.env.example`（全局配置，留用户裁定）。
+- 累计 38 条 Minor 记账于 SDD 台账（.superpowers/sdd/2026-12-22-add-platform-foundation/progress.md），均为 polish 级（注释对齐、测试余量、日志开关选择等），零开放 Critical/Important；随归档作为遗留项登记。
+
+### 结论
+
+- 无 CRITICAL、无 WARNING。实现与规格一致，可进入归档流程；归档本身等 E6 现场验收（tasks 8.1–8.4 勾选）后执行。
