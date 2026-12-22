@@ -218,19 +218,22 @@ describe('LedgerClient.flush 写入成功', () => {
     expect(statements.at(-1)).toBe('COMMIT');
     expect(pool.releasedClients).toBe(1);
 
-    // start 与 end 各一条 INSERT；end 为单条多 VALUES 参数化语句
+    // start 与 end 各一条 INSERT；缺省聚合注入再补 DELETE + INSERT...SELECT 重算
     const inserts = pool.queries.filter((q) => q.sql.trimStart().startsWith('INSERT'));
-    expect(inserts).toHaveLength(2);
+    expect(inserts).toHaveLength(3);
     const endInsert = inserts[1] as RecordedQuery;
     // 唯一仲裁键是 (correlation_id, attempt_no)：PostgreSQL 单条 INSERT 只允许
     // 一个 ON CONFLICT 子句，同 attempt_id 的重复投递也命中该约束（Ruling-10）。
     expect(endInsert.sql).toContain('ON CONFLICT (correlation_id, attempt_no) DO UPDATE');
     expect(endInsert.sql.match(/ON CONFLICT/g)).toHaveLength(1);
     expect(endInsert.params).toContain(start.attempt_id);
+    // 缺省注入的重算语句：先 DELETE 分组行，再 INSERT...SELECT 进 weekly 表
+    expect(pool.queries.some((q) => q.sql.startsWith('DELETE FROM identity_usage_weekly'))).toBe(true);
+    expect(pool.queries.some((q) => q.sql.includes('INSERT INTO identity_usage_weekly'))).toBe(true);
 
     // 队列清空后再次 flush 是 no-op
     await client.flush();
-    expect(pool.insertQueryCount()).toBe(2);
+    expect(pool.insertQueryCount()).toBe(3);
     client.close();
   });
 
@@ -261,10 +264,13 @@ describe('LedgerClient.flush 写入成功', () => {
     expect(key.ledger_kind).toBe('weekly');
     expect(Number.isNaN(Date.parse(key.window_start))).toBe(false);
 
-    // 缺省注入为 no-op：未注入时 flush 照常成功
-    const plainClient = makeClient(new FakeLedgerPool());
+    // 缺省注入 aggregate 真身：未显式注入时 flush 事务内出现重算语句
+    const defaultPool = new FakeLedgerPool();
+    const plainClient = makeClient(defaultPool);
     plainClient.startAttempt(START_INPUT);
     await expect(plainClient.flush()).resolves.toBeUndefined();
+    expect(defaultPool.queries.some((q) => q.sql.startsWith('DELETE FROM identity_usage_weekly'))).toBe(true);
+    expect(defaultPool.queries.some((q) => q.sql.includes('INSERT INTO identity_usage_weekly'))).toBe(true);
     plainClient.close();
     client.close();
   });
@@ -306,10 +312,14 @@ describe('LedgerClient.flush 失败重试', () => {
     expect(client.getCounters().writeFailure).toBe(2);
     expect(client.getCounters().writeDropped).toBe(0);
 
-    // 三次尝试都是同一条 start 记录：批次不丢行、顺序不变
+    // 三次尝试都是同一条 start 记录：批次不丢行、顺序不变。
+    // INSERT 计数含缺省聚合注入的 INSERT...SELECT（成功轮多 1 条），
+    // 参数断言只针对 attempts 表的写入语句。
     const inserts = pool.queries.filter((q) => q.sql.trimStart().startsWith('INSERT'));
-    expect(inserts).toHaveLength(3);
-    for (const insert of inserts) {
+    expect(inserts).toHaveLength(4);
+    const attemptInserts = inserts.filter((q) => (q as RecordedQuery).sql.includes('INSERT INTO attempts'));
+    expect(attemptInserts).toHaveLength(3);
+    for (const insert of attemptInserts) {
       expect(insert.params).toContain(attemptId);
     }
     client.close();

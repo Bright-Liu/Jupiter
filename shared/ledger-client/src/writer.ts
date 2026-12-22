@@ -16,7 +16,7 @@ import type { Pool } from 'pg';
 
 import type { LedgerEvent } from '@jupiter/contracts';
 
-import { deriveLedgerKind, windowStartFor } from './aggregate.js';
+import { deriveLedgerKind, recomputeAggregates, windowStartFor } from './aggregate.js';
 import { buildStartRecord, validateEndEvent, type StartAttemptInput, type StartRecord } from './events.js';
 import { BoundedQueue, type QueueItem } from './queue.js';
 
@@ -29,9 +29,15 @@ export interface AffectedKey {
   model: string;
 }
 
+/** 事务内单条查询的最小结果面：rowCount 供写入方判断，rows 供用量查询读取。 */
+export interface TransactionQueryResult {
+  rowCount: number | null;
+  rows: unknown[];
+}
+
 /** 事务内查询面：PoolClient 与 fake client 都满足该结构。 */
 export interface TransactionRunner {
-  query: (sql: string, params?: unknown[]) => Promise<{ rowCount: number | null }>;
+  query: (sql: string, params?: unknown[]) => Promise<TransactionQueryResult>;
 }
 
 /** 聚合重算注入：在写入事务内、COMMIT 之前执行（Task 7 提供真身）。 */
@@ -52,7 +58,7 @@ export interface LedgerClientOptions {
   onDropped?: (kind: 'start' | 'end') => void;
   /** 写入失败回调（含退避重试与 close 尽力 flush 的失败），用于打日志。 */
   onError?: (error: unknown) => void;
-  /** 聚合重算注入点；缺省 no-op（Task 7 接入真身）。 */
+  /** 聚合重算注入点；缺省用 aggregate 模块的真身（DELETE+INSERT...SELECT 重算）。 */
   recomputeAggregates?: AggregateRecomputer;
 }
 
@@ -77,6 +83,8 @@ const DEFAULTS = {
 export class LedgerClient {
   private readonly pool: Pool;
   private readonly options: LedgerClientOptions;
+  /** 聚合重算实现：注入优先，缺省用 aggregate 真身（事务内 DELETE+重算）。 */
+  private readonly recompute: AggregateRecomputer;
   private readonly queue: BoundedQueue;
   private readonly counters: LedgerCounters = {
     writeSuccess: 0,
@@ -96,6 +104,7 @@ export class LedgerClient {
   constructor(pool: Pool, options: LedgerClientOptions = {}) {
     this.pool = pool;
     this.options = options;
+    this.recompute = options.recomputeAggregates ?? recomputeAggregates;
     this.queue = new BoundedQueue(options.capacity ?? DEFAULTS.capacity);
     // pg Pool 的空闲 client 可能发 'error' 事件；只转交 onError，不打断调用方。
     this.pool.on('error', (error: Error) => {
@@ -257,8 +266,8 @@ export class LedgerClient {
         await client.query(sql, params);
       }
       const keys = deriveAffectedKeys(batch);
-      if (keys.length > 0 && this.options.recomputeAggregates !== undefined) {
-        await this.options.recomputeAggregates(client, keys);
+      if (keys.length > 0) {
+        await this.recompute(client, keys);
       }
       await client.query('COMMIT');
     } catch (error) {
