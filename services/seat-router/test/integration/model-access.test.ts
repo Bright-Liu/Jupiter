@@ -175,4 +175,19 @@ describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
     expect(Number.isInteger(retryAfter)).toBe(true);
     expect(retryAfter).toBeGreaterThanOrEqual(1);
   });
+
+  // 回归（评审 C1）：correlation.ts 接受调用方传入的合法 X-Request-Id。若把它当 ZSET member，
+  // 同 ID 重放只更新自身 score，ZCARD 恒为 1，接入方可整窗绕过 429（评审席实证 limit=3 连发 5 个全放行）。
+  // member 必须由服务端内部生成，永不依赖客户端输入。
+  it('相同 X-Request-Id 重放不能绕过 RPM（member 由服务端内部生成）', async () => {
+    const secret = await seedWithPatterns('rpm-replay', ['agy-gemini-4-carbon'], { rpmLimit: 3 });
+    const headers = { authorization: `Bearer ${secret}`, 'x-request-id': 'replay-same-id-01' };
+
+    const statuses: number[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const response = await app.inject({ method: 'GET', url: '/v1/models', headers });
+      statuses.push(response.statusCode);
+    }
+    expect(statuses).toEqual([200, 200, 200, 429, 429]);
+  });
 });

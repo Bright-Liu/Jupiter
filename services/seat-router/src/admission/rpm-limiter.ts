@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { AppError } from '../errors.js';
@@ -6,8 +8,8 @@ import type { AdmissionRedis } from './redis.js';
 /**
  * RPM 滑动窗口限制器与准入钩子（specs/caller-access「速率限制」、design.md §4 第 6 步 / §6）。
  *
- * - 计数存放在共享 Redis（键 `seat:rpm:{callerId}`，ZSET，member 为请求唯一 ID，score 为毫秒时间），
- *   跨服务副本共享，不能只保存在单个进程内存中（spec）。
+ * - 计数存放在共享 Redis（键 `seat:rpm:{callerId}`，ZSET，member 为服务端内部生成的唯一 ID，
+ *   score 为毫秒时间），跨服务副本共享，不能只保存在单个进程内存中（spec）。
  * - 窗口为 60 秒滑动窗口：原子执行「清理窗口外成员 → ZCARD → 超限返回最早成员剩余秒数 →
  *   允许时 ZADD 与 PEXPIRE」（scripts/rpm.lua）。
  * - 超过 RPM 返回 429 `caller_rpm_limit_exceeded` 与秒级 `Retry-After`；被拒绝的请求不计入窗口。
@@ -23,7 +25,7 @@ export type ConsumeResult = { allowed: true } | { allowed: false; retryAfter: nu
 
 /** RPM 限制器的最小使用面；准入钩子只依赖该接口，测试可注入桩实现。 */
 export interface RpmConsumer {
-  consume(callerId: string, limit: number, nowMs?: number, requestId?: string): Promise<ConsumeResult>;
+  consume(callerId: string, limit: number, nowMs?: number): Promise<ConsumeResult>;
 }
 
 /**
@@ -41,20 +43,24 @@ export class RpmLimiter implements RpmConsumer {
   /**
    * 记录一次请求并判定是否放行。
    *
-   * @param callerId  接入方 ID，作为键的一部分实现 caller 间隔离。
-   * @param limit     该接入方的 RPM 上限（正整数，来自 callers.rpm_limit）。
-   * @param nowMs     当前毫秒时间，默认 Date.now()；测试注入固定时间推演窗口。
-   * @param requestId 请求唯一 ID，作为 ZSET member；缺省生成随机 UUID。
-   *                  同一 request_id 在窗口内重复消费只会更新自身 score，不重复计数（天然幂等）。
+   * @param callerId 接入方 ID，作为键的一部分实现 caller 间隔离。
+   * @param limit    该接入方的 RPM 上限（正整数，来自 callers.rpm_limit）。
+   * @param nowMs    当前毫秒时间，默认 Date.now()；测试注入固定时间推演窗口。
+   *
+   * ZSET member 由服务端内部生成（不可预测的随机 UUID），不接受调用方传入：
+   * correlationId 等客户端可控 ID 可被重放（correlation.ts 接受调用方的 X-Request-Id），
+   * 同 ID 重放只更新自身 score，ZCARD 恒小，接入方即可整窗绕过 429（评审 C1 实证）。
+   * 幂等只靠单次 consume 内部的快速重试复用同一个 member，永不依赖客户端输入。
    */
-  async consume(callerId: string, limit: number, nowMs: number = Date.now(), requestId?: string): Promise<ConsumeResult> {
+  async consume(callerId: string, limit: number, nowMs: number = Date.now()): Promise<ConsumeResult> {
     const key = `seat:rpm:${callerId}`;
-    const member = requestId ?? crypto.randomUUID();
+    const member = randomUUID();
     try {
       const [allowed, retryAfter] = await this.redis.rpmConsume(key, nowMs, WINDOW_MS, limit, member);
       return allowed === 1 ? { allowed: true } : { allowed: false, retryAfter };
     } catch {
       // 快速重试一次（不等待退避）：脚本偶发超时时给第二次机会，仍是失败就向上抛。
+      // 复用同一个 member：两次尝试语义上是同一次消费，不重复占用窗口名额。
       const [allowed, retryAfter] = await this.redis.rpmConsume(key, nowMs, WINDOW_MS, limit, member);
       return allowed === 1 ? { allowed: true } : { allowed: false, retryAfter };
     }
@@ -81,7 +87,9 @@ export function createRpmGuardHook(deps: { consumer: RpmConsumer }): RpmGuardHoo
       throw new AppError('caller identity missing before rpm check', { code: 'internal_error' });
     }
     try {
-      const result = await consumer.consume(caller.callerId, caller.rpmLimit, Date.now(), request.correlationId);
+      // member 由 consume 内部生成；不传 correlationId：它来自调用方可控的 X-Request-Id，
+      // 当 member 会被同 ID 重放绕过限速（评审 C1），追溯性由日志与响应头承担。
+      const result = await consumer.consume(caller.callerId, caller.rpmLimit, Date.now());
       if (!result.allowed) {
         throw new AppError('caller rpm limit exceeded', {
           code: 'caller_rpm_limit_exceeded',

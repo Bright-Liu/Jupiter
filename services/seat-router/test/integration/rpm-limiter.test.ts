@@ -40,10 +40,10 @@ describe('RpmLimiter.consume（真实 Redis 滑动窗口）', () => {
   });
 
   it('limit=2：前两次 allowed，第三次 rejected 且 retryAfter>=1（spec：超过 RPM）', async () => {
-    await expect(limiter.consume('rpm-basic', 2, T0, 'req-basic-1')).resolves.toEqual({ allowed: true });
-    await expect(limiter.consume('rpm-basic', 2, T0 + 1, 'req-basic-2')).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('rpm-basic', 2, T0)).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('rpm-basic', 2, T0 + 1)).resolves.toEqual({ allowed: true });
 
-    const rejected = await limiter.consume('rpm-basic', 2, T0 + 2, 'req-basic-3');
+    const rejected = await limiter.consume('rpm-basic', 2, T0 + 2);
     expect(rejected).toEqual({ allowed: false, retryAfter: expect.any(Number) });
     if (rejected.allowed) throw new Error('expected rejection');
     expect(rejected.retryAfter).toBeGreaterThanOrEqual(1);
@@ -51,15 +51,15 @@ describe('RpmLimiter.consume（真实 Redis 滑动窗口）', () => {
   });
 
   it('窗口滑过后恢复：60 秒前的成员被清理，同一 caller 再次 allowed', async () => {
-    await expect(limiter.consume('rpm-slide', 1, T0, 'req-slide-1')).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('rpm-slide', 1, T0)).resolves.toEqual({ allowed: true });
     // 窗口未滑过：即使过了 1 秒依然拒绝，且 Retry-After 指向最早成员释放时刻（秒级、不超过窗口）。
-    const rejected = await limiter.consume('rpm-slide', 1, T0 + 1_000, 'req-slide-2');
+    const rejected = await limiter.consume('rpm-slide', 1, T0 + 1_000);
     expect(rejected).toEqual({ allowed: false, retryAfter: expect.any(Number) });
     if (rejected.allowed) throw new Error('expected rejection');
     expect(rejected.retryAfter).toBeGreaterThanOrEqual(1);
     expect(rejected.retryAfter).toBeLessThanOrEqual(60);
 
-    await expect(limiter.consume('rpm-slide', 1, T0 + 60_001, 'req-slide-3')).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('rpm-slide', 1, T0 + 60_001)).resolves.toEqual({ allowed: true });
   });
 
   it('两个独立 limiter 实例（独立连接）共享同一 Redis key（spec：计数跨副本共享）', async () => {
@@ -68,15 +68,15 @@ describe('RpmLimiter.consume（真实 Redis 滑动窗口）', () => {
       await waitForAdmissionReady(redisB);
       const limiterB = new RpmLimiter({ redis: redisB });
 
-      await expect(limiter.consume('rpm-shared', 2, T0, 'req-shared-1')).resolves.toEqual({ allowed: true });
+      await expect(limiter.consume('rpm-shared', 2, T0)).resolves.toEqual({ allowed: true });
       // 另一个实例（模拟另一个服务副本）消耗同一窗口内的第二个名额。
-      await expect(limiterB.consume('rpm-shared', 2, T0 + 1, 'req-shared-2')).resolves.toEqual({ allowed: true });
+      await expect(limiterB.consume('rpm-shared', 2, T0 + 1)).resolves.toEqual({ allowed: true });
       // 任一实例都能看到共享计数已满。
-      await expect(limiter.consume('rpm-shared', 2, T0 + 2, 'req-shared-3')).resolves.toEqual({
+      await expect(limiter.consume('rpm-shared', 2, T0 + 2)).resolves.toEqual({
         allowed: false,
         retryAfter: expect.any(Number),
       });
-      await expect(limiterB.consume('rpm-shared', 2, T0 + 3, 'req-shared-4')).resolves.toEqual({
+      await expect(limiterB.consume('rpm-shared', 2, T0 + 3)).resolves.toEqual({
         allowed: false,
         retryAfter: expect.any(Number),
       });
@@ -86,48 +86,60 @@ describe('RpmLimiter.consume（真实 Redis 滑动窗口）', () => {
   });
 
   it('不同 caller 的窗口互不影响', async () => {
-    await expect(limiter.consume('rpm-x', 1, T0, 'req-x-1')).resolves.toEqual({ allowed: true });
-    await expect(limiter.consume('rpm-x', 1, T0, 'req-x-2')).resolves.toEqual({
+    await expect(limiter.consume('rpm-x', 1, T0)).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('rpm-x', 1, T0)).resolves.toEqual({
       allowed: false,
       retryAfter: expect.any(Number),
     });
-    await expect(limiter.consume('rpm-y', 1, T0, 'req-y-1')).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('rpm-y', 1, T0)).resolves.toEqual({ allowed: true });
   });
 
-  it('键与成员约定：ZSET seat:rpm:{callerId}，score 为毫秒时间（接口契约）', async () => {
-    const member = 'req-score-1';
-    await expect(limiter.consume('score-caller', 5, T0, member)).resolves.toEqual({ allowed: true });
+  it('键与成员约定：ZSET seat:rpm:{callerId}，score 为毫秒时间，member 服务端内部生成（接口契约）', async () => {
+    await expect(limiter.consume('score-caller', 5, T0)).resolves.toEqual({ allowed: true });
 
     expect(await redis.zcard('seat:rpm:score-caller')).toBe(1);
     const entries = await redis.zrange('seat:rpm:score-caller', 0, -1, 'WITHSCORES');
-    expect(entries).toEqual([member, String(T0)]);
+    expect(entries).toHaveLength(2);
+    expect(Number(entries[1])).toBe(T0);
+    // member 是服务端生成的不可预测 UUID，与任何客户端可控输入（如 X-Request-Id）无关（评审 C1 回归）。
+    expect(entries[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 });
 
 describe('RpmLimiter 故障语义（brief Step 2：超时 200ms、最多一次快速重试、错误上抛）', () => {
-  /** 构造可计数的脚本桩：前 `failuresBeforeSuccess` 次调用抛错，之后返回允许。 */
+  /**
+   * 构造可计数的脚本桩：前 `failuresBeforeSuccess` 次调用抛错，之后返回允许。
+   * 同时记录每次调用收到的 member（ARGV 第 4 个参数），用于断言 member 的服务端契约。
+   */
   function createScriptStub(failuresBeforeSuccess: number): {
-    redis: { rpmConsume: () => Promise<[number, number]> };
+    redis: { rpmConsume: (key: string, ...args: (string | number)[]) => Promise<[number, number]> };
     calls: () => number;
+    members: () => (string | number | undefined)[];
   } {
     let calls = 0;
+    const seenMembers: (string | number | undefined)[] = [];
     return {
       redis: {
-        async rpmConsume(): Promise<[number, number]> {
+        async rpmConsume(key: string, ...args: (string | number)[]): Promise<[number, number]> {
+          seenMembers.push(args[3]);
           calls += 1;
           if (calls <= failuresBeforeSuccess) throw new Error('redis script failed');
           return [1, 0];
         },
       },
       calls: () => calls,
+      members: () => seenMembers,
     };
   }
 
-  it('脚本单次失败：快速重试一次后成功（共调用两次）', async () => {
+  it('脚本单次失败：快速重试一次后成功（共调用两次，且两次复用同一 member）', async () => {
     const stub = createScriptStub(1);
     const limiter = new RpmLimiter({ redis: stub.redis as unknown as ReturnType<typeof createAdmissionRedis> });
     await expect(limiter.consume('stub-caller', 5)).resolves.toEqual({ allowed: true });
     expect(stub.calls()).toBe(2);
+    // 幂等只靠单次 consume 内部复用 member：两次尝试是同一次消费，不重复占名额（评审 C1 契约）。
+    expect(stub.members()[0]).toBe(stub.members()[1]);
+    expect(stub.members()[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 
   it('脚本持续失败：最多重试一次（共两次）后把错误向上抛', async () => {
@@ -142,6 +154,15 @@ describe('RpmLimiter 故障语义（brief Step 2：超时 200ms、最多一次�
     const limiter = new RpmLimiter({ redis: stub.redis as unknown as ReturnType<typeof createAdmissionRedis> });
     await expect(limiter.consume('stub-caller', 5)).resolves.toEqual({ allowed: true });
     expect(stub.calls()).toBe(1);
+  });
+
+  it('两次独立 consume 各自生成不同 member（计数身份不跨请求共享）', async () => {
+    const stub = createScriptStub(0);
+    const limiter = new RpmLimiter({ redis: stub.redis as unknown as ReturnType<typeof createAdmissionRedis> });
+    await limiter.consume('stub-caller', 5);
+    await limiter.consume('stub-caller', 5);
+    expect(stub.calls()).toBe(2);
+    expect(stub.members()[0]).not.toBe(stub.members()[1]);
   });
 
   it('真实 Redis 不可达：consume 快速失败（fail closed，准入层据此转 503）', async () => {

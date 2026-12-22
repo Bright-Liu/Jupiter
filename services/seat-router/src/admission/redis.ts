@@ -13,7 +13,9 @@ import { Redis } from 'ioredis';
  *   不允许无人监听的 error 事件击穿进程；结构化日志随 Task 8 的可观测性任务接入。
  */
 
-/** RPM 滑动窗口脚本内容；脚本本体是 src/admission/scripts/rpm.lua（评审与运维查看的唯一来源）。 */
+/** RPM 滑动窗口脚本内容；脚本本体是 src/admission/scripts/rpm.lua（评审与运维查看的唯一来源）。
+ *  注意：tsc build 只编译 src/**.ts，不会把 rpm.lua 复制进 dist/；构建镜像时必须同步拷贝
+ *  src/admission/scripts → dist/admission/scripts（Dockerfile 任务接管，漏拷会导致运行时 readFileSync 抛错）。 */
 const RPM_LUA = readFileSync(new URL('./scripts/rpm.lua', import.meta.url), 'utf8');
 
 /** 注册了准入 Lua 脚本命令的 Redis 客户端形态。 */
