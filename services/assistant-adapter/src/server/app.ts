@@ -18,13 +18,25 @@
  * - 上游段：路由处理器驱动 executeAssist 生成器到自然结束，产出 OpenAI 兼容的
  *   流式（SSE）或非流式（JSON）响应。
  *
+ * 只读端点（spec 3.3，第 6–8 段，全部挂在准入链段之后、不经过准入链）：
+ * - /v1/models：GET，复用共享 createCallerAuthHook 鉴权（无凭证 401，与 chat 路由
+ *   同码），响应 = caller 授权 patterns ∩ config.modelMap 键集的 OpenAI 兼容模型列表；
+ *   不挂 RPM/并发限额（spec 未要求）；
+ * - /health/live、/health/ready：共享 registerHealthRoutes，探针 = PG SELECT 1 +
+ *   Redis PING，各 1s 超时（超时在共享包内施加）；ready 任一依赖故障 503，live 恒 200；
+ *   注册位置在 correlationHook/errorHandler 之后，响应头含关联 ID；
+ * - /metrics：deps.metricsRegistry（生产与 executor 尝试指标共用同一注册表）的
+ *   prom-client exposition，另加 onResponse 钩子按准入拒绝累加
+ *   jupiter_request_rejections_total（登记口径见 observability.ts）。
+ *
  * 对外错误码纪律：准入链的 401/403/429/503 错误码由共享包产生（均在 contracts
  * AVAILABLE_ERROR_CODES 内）；上游处理错误（AdapterError）的对外码恒 internal_error，
  * 本文件不引入任何新对外码。
  *
  * 依赖注入（AdapterAppDeps）：pool/redis/config/identitySelector 由调用方提供；
  * executor 字段透传 executeAssist 依赖中不属于装配职责的部分
- * （fetchImpl/provider/onLedger/metrics），不改变 executeAssist 既有签名。
+ * （fetchImpl/provider/onLedger/metrics），不改变 executeAssist 既有签名；
+ * metricsRegistry 缺省时内部新建注册表（/metrics 仍可用，便于测试隔离）。
  */
 
 import type { OutgoingHttpHeaders } from 'node:http';
@@ -44,8 +56,11 @@ import {
   createAdmissionHook,
   createCallerAuthHook,
   errorHandler,
+  matchModelPattern,
+  registerHealthRoutes,
   type AdmissionRedis,
 } from '@jupiter/admission';
+import { Registry } from 'prom-client';
 
 import { PgAdmissionStore } from '../admission/pg-store.js';
 import type { AdapterConfig } from '../config.js';
@@ -67,6 +82,7 @@ import {
   assembleNonStreamResponse,
   type OpenAiChunk,
 } from '../protocol/openai-response.js';
+import { registerMetricsEndpoint } from './observability.js';
 
 /** buildAdapterApp 的依赖注入集合。 */
 export interface AdapterAppDeps {
@@ -83,6 +99,12 @@ export interface AdapterAppDeps {
    * selector 与 config 由上面独立字段供给，不在此重复。
    */
   executor: Pick<ExecuteDeps, 'fetchImpl' | 'provider' | 'onLedger' | 'metrics'>;
+  /**
+   * /metrics 暴露的 prom-client 注册表。生产装配把 executor 尝试指标
+   * （createAttemptMetrics）与该注册表接同一个实例，使 /metrics 同时含
+   * 尝试指标与拒绝计数；缺省时内部新建（测试隔离用）。
+   */
+  metricsRegistry?: Registry;
 }
 
 /** 流式响应头：写首帧时与 correlationHook 已写入的关联 ID 头合并下发。 */
@@ -290,6 +312,45 @@ async function handleChatCompletions(
   }
 }
 
+/** /v1/models 响应里 model 对象的 owned_by 常量（本服务统一署名）。 */
+const MODELS_OWNED_BY = 'jupiter';
+
+/** /v1/models 响应里 model 对象的 created 值来源：进程加载时刻（进程内恒定）。 */
+const MODELS_CREATED_UNIX_SECONDS = Math.floor(Date.now() / 1000);
+
+/**
+ * /v1/models 路由处理器（只读端点，spec「按已授权模型提供 /v1/models」）：
+ * 响应 = caller 授权 patterns ∩ config.modelMap 键集，OpenAI 兼容 model list 形状
+ * （{ object: 'list', data: [{ id, object: 'model', created, owned_by }] }）。
+ * 交集判定复用共享包 matchModelPattern（精确名或 `foo-*` 前缀 glob，与对话路由
+ * 的模型授权同一套语义，绝不自造匹配规则）；键按字典序排序保证响应稳定。
+ * created 取装配时刻（进程内恒定）；本服务无每模型元数据源，不虚构更精确的值。
+ * 不挂 RPM/并发限额（spec 未要求，准入链只服务对话路由）。
+ */
+function handleListModels(
+  deps: AdapterAppDeps,
+  request: FastifyRequest,
+  reply: FastifyReply
+): void {
+  // 防御性身份守卫：preHandler 是共享 createCallerAuthHook，成功路径必有身份；
+  // 缺失只会是装配被破坏，按既有 internal_error 对外语义失败，不引入新对外码。
+  const caller = request.caller;
+  if (caller === undefined) {
+    respondAdapterError(
+      reply,
+      request.correlationId,
+      new AdapterError({ kind: 'internal', detail: 'caller identity missing in route handler' })
+    );
+    return;
+  }
+  const patterns = request.callerModelPatterns ?? [];
+  const data = Object.keys(deps.config.modelMap)
+    .filter((model) => matchModelPattern(model, patterns))
+    .sort()
+    .map((model) => ({ id: model, object: 'model', created: MODELS_CREATED_UNIX_SECONDS, owned_by: MODELS_OWNED_BY }));
+  void reply.send({ object: 'list', data });
+}
+
 /**
  * 组装 assistant-adapter 的 Fastify 应用。
  * 装配顺序见模块头注释；本函数只装配，不启动监听（进程入口属 Task 8）。
@@ -305,15 +366,18 @@ export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
   // 准入依赖：PG 只读仓库（同一套 seat-router 管理面表）与共享 Redis 限流器。
   const store = new PgAdmissionStore(deps.pool);
   const concurrency = new ConcurrencyLimiter({ redis: deps.redis });
+  // 接入方鉴权钩子：对话路由准入链的第 1 步与 /v1/models 的 preHandler 共用
+  // 同一实例（同码、同来源 IP 校验），保证两个入口的鉴权语义永不漂移。
+  const callerAuth = createCallerAuthHook({
+    keys: store,
+    callers: store,
+    trustedProxyCidrs: deps.config.trustedProxyCidrs,
+  });
 
   // ── 第 3 段：准入链 preHandler（共享包内部顺序：鉴权含 IP → 模型授权 → RPM → 并发，
   //    顺序由 createAdmissionHook 实现保证，adapter 侧不重排）──
   const admission = createAdmissionHook({
-    callerAuth: createCallerAuthHook({
-      keys: store,
-      callers: store,
-      trustedProxyCidrs: deps.config.trustedProxyCidrs,
-    }),
+    callerAuth,
     rpmLimiter: new RpmLimiter({ redis: deps.redis }),
     concurrency,
   });
@@ -324,6 +388,25 @@ export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
   app.post('/v1/chat/completions', { preHandler: admission }, (request, reply) =>
     handleChatCompletions(deps, request, reply)
   );
+
+  // ── 第 6 段（只读端点）：/v1/models；鉴权复用第 3 段的 callerAuth，不经准入链 ──
+  app.get('/v1/models', { preHandler: callerAuth }, (request, reply) =>
+    handleListModels(deps, request, reply)
+  );
+
+  // ── 第 7 段（只读端点）：健康检查（匿名）；探针注入真实依赖，1s 超时在共享包内施加。
+  //    注册位置在 correlationHook/errorHandler 之后，ready 响应头同样含关联 ID。──
+  registerHealthRoutes(app, {
+    checkPostgres: async () => {
+      await deps.pool.query('SELECT 1');
+    },
+    checkRedis: async () => {
+      await deps.redis.ping();
+    },
+  });
+
+  // ── 第 8 段（只读端点）：/metrics（匿名）+ 准入拒绝计数 onResponse 钩子 ──
+  registerMetricsEndpoint(app, deps.metricsRegistry ?? new Registry());
 
   return app;
 }
