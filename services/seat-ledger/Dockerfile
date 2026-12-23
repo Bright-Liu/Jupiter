@@ -62,9 +62,9 @@ FROM node:22-slim AS runtime-deps
 WORKDIR /build
 COPY --from=ledger-client-build /build/shared /build/shared
 COPY services/seat-ledger/package.json services/seat-ledger/package-lock.json ./services/seat-ledger/
-RUN cd shared/contracts && npm install --omit=dev --no-audit --no-fund \
-    && cd ../shared/ledger-client && npm ci --omit=dev --no-audit --no-fund \
-    && cd ../services/seat-ledger && npm ci --omit=dev --no-audit --no-fund
+RUN cd /build/shared/contracts && npm install --omit=dev --no-audit --no-fund \
+    && cd /build/shared/ledger-client && npm ci --omit=dev --no-audit --no-fund \
+    && cd /build/services/seat-ledger && npm ci --omit=dev --no-audit --no-fund
 
 # ---- 阶段 5：运行镜像 ----
 FROM node:22-slim
