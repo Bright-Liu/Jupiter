@@ -1,0 +1,36 @@
+{
+  "name": "@jupiter/admission",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jupiter 准入共享包：接入方鉴权、限额、来源 IP 校验、模型匹配与错误/关联 ID 的运行时正本，自 seat-router 抽取。",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "fastify": "^5.12.10",
+    "ioredis": "^5.11.1",
+    "ipaddr.js": "^2.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
