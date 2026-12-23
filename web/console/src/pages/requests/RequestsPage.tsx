@@ -1,147 +1,195 @@
-// mock fixtures：导入即注册（design D3，页面自持 fixtures 与注册）
+// mock fixtures：导入即注册（design D3，页面自持 fixtures 与注册；requests:attempts 数据集见 data.ts 尾部）
 import "./data.js";
-import { useMemo, useState } from 'react';
+import { useState, type ReactNode } from 'react';
 
-import type { LedgerEvent } from '@jupiter/contracts';
+import {
+  AdminTokenPrompt,
+  loadRequestAttempts,
+  useAdminSession,
+  useDataset,
+  type AttemptRow,
+  type AttemptStatus,
+  type AttemptsQuery,
+  type DatasetState,
+} from '../../api/index.js';
+import { PaginatedTable, type Column, type PageSize } from '../../pagination/index.js';
 
-import { NotReadyPlaceholder, usePageData, type RequestsPageData } from '../../api/index.js';
-import { PaginatedTable, type Column } from '../../pagination/index.js';
+/**
+ * 请求监控页（add-console-ledger-live task 8）：一次上游尝试一行，取数走
+ * requests:attempts 数据集——live 走 /ledger/v1/attempts，mock 走 data.ts
+ * 注册的 fixtures 模拟器，页面不区分数据源。状态筛选与关联 ID 下钻都交给
+ * 服务端过滤，分页用服务端 total；「刷新」重发当前查询。
+ */
 
-/** 结果分类：与原型状态 chips 对齐。 */
-type StatusClass = '2xx' | '429' | '403' | '5xx' | 'timeout' | 'other';
-
-function classify(e: LedgerEvent): StatusClass {
-  if (e.result.status === 'success') return '2xx';
-  const ec = e.result.error_class ?? '';
-  if (/timeout/i.test(ec)) return 'timeout';
-  if (/RATE_LIMIT|RESOURCE_EXHAUSTED|429/i.test(ec)) return '429';
-  if (/403|TOS|NOT_ALLOWED|BANNED|FORBIDDEN/i.test(ec)) return '403';
-  if (/5XX|UNAVAILABLE|INTERNAL/i.test(ec)) return '5xx';
-  return 'other';
-}
-
-const CLASS_BADGE: Record<StatusClass, string> = {
-  '2xx': 'b-warm',
-  '429': 'b-cool',
-  '403': 'b-cool',
-  '5xx': 'b-cold',
-  timeout: 'b-cold',
-  other: 'b-cold',
-};
-
-function statusBadge(e: LedgerEvent) {
-  const c = classify(e);
-  const label =
-    c === '2xx'
-      ? '200'
-      : e.result.error_class === 'RATE_LIMIT_EXCEEDED'
-        ? '429 限速'
-        : e.result.error_class === 'RESOURCE_EXHAUSTED'
-          ? '429 配额'
-          : e.result.error_class === 'model_not_allowed'
-            ? '403 白名单'
-            : e.result.error_class === 'upstream_5xx'
-              ? '503'
-              : (e.result.error_class ?? '失败');
-  return <span className={`badge ${CLASS_BADGE[c]}`}>{label}</span>;
-}
-
-/** 失败分类说明（决定动作）。 */
-function failureNote(e: LedgerEvent): string | null {
-  const ec = e.result.error_class;
-  if (!ec) return null;
-  if (ec === 'RESOURCE_EXHAUSTED') return '→ 判用完 C，该身份进冷却中';
-  if (ec === 'RATE_LIMIT_EXCEEDED') return '→ 限速类，不判用完，身份留槽位计数';
-  if (ec === 'upstream_5xx') return '→ Google 侧故障，换身份无效，直接重试';
-  if (ec === 'model_not_allowed') return '→ 不算健康问题，身份不冷却';
-  return null;
-}
-
-/** 响应片段（脱敏）：从台账 result 字段派生，不存储、不回显原始载荷。 */
-function snippet(e: LedgerEvent): string {
-  if (e.result.status === 'success') {
-    const fc = e.result.first_chunk_ms;
-    const usage =
-      e.channel === 'channel2' ? `usage{prompt ${e.usage.prompt_tokens.toLocaleString()} …}` : '1 次查询完成';
-    return `首分片 ${fc != null ? `${(fc / 1000).toFixed(1)}s` : '—'} · ${usage}`;
-  }
-  const c = classify(e);
-  const code = c === '429' ? 429 : c === '403' ? 403 : c === '5xx' ? 503 : 500;
-  return `{"error":{"code":${code},"status":"${(e.result.error_class ?? 'ERROR').toUpperCase()}"…}}`;
-}
-
-/** 一次逻辑请求 = 同一关联 ID 下的全部尝试。 */
-interface AttemptGroup {
-  correlationId: string;
-  callerId: string;
-  model: string;
-  attempts: LedgerEvent[];
-  lastAt: string;
-}
-
-function groupAttempts(events: LedgerEvent[]): AttemptGroup[] {
-  const map = new Map<string, AttemptGroup>();
-  for (const e of events) {
-    const g = map.get(e.correlation.correlation_id) ?? {
-      correlationId: e.correlation.correlation_id,
-      callerId: e.correlation.caller_id,
-      model: e.correlation.model,
-      attempts: [],
-      lastAt: e.time.finished_at,
-    };
-    g.attempts.push(e);
-    if (e.time.finished_at > g.lastAt) g.lastAt = e.time.finished_at;
-    map.set(e.correlation.correlation_id, g);
-  }
-  return [...map.values()]
-    .map((g) => ({ ...g, attempts: [...g.attempts].sort((a, b) => a.result.attempt_no - b.result.attempt_no) }))
-    .sort((a, b) => (a.lastAt < b.lastAt ? 1 : -1));
+function fmtClock(iso: string): string {
+  return iso.slice(11, 19);
 }
 
 function shortId(id: string): string {
   return id.length > 12 ? `${id.slice(0, 9)}…` : id;
 }
 
-function fmtClock(iso: string): string {
-  return iso.slice(11, 19);
+/** 尝试行的时间归属，与台账服务端一致：coalesce(finished_at, started_at, received_at)。 */
+function effectiveTime(row: AttemptRow): string {
+  return row.finishedAt ?? row.startedAt ?? row.receivedAt;
 }
 
-/** 请求监控页：请求级明细 + 详情下钻（载荷脱敏展示）。 */
-export function RequestsPage() {
-  const result = usePageData<RequestsPageData>('requests');
-  const [statusFilter, setStatusFilter] = useState<'all' | StatusClass>('all');
-  const [selected, setSelected] = useState<string | null>(null);
+/** 结果徽标：三态枚举直接映射，started 行不依赖 finished_at 等可空列。 */
+const STATUS_BADGES: Record<AttemptStatus, { label: string; tone: string }> = {
+  started: { label: '进行中', tone: 'b-busy' },
+  success: { label: '成功', tone: 'b-warm' },
+  failed: { label: '失败', tone: 'b-frozen' },
+};
 
-  const groups = useMemo(() => {
-    if (result.status !== 'ready') return [];
-    return groupAttempts(result.data.attempts);
-  }, [result]);
+function statusBadge(row: AttemptRow): ReactNode {
+  const badge = STATUS_BADGES[row.status];
+  return <span className={`badge ${badge.tone}`}>{badge.label}</span>;
+}
 
-  if (result.status === 'not_ready') {
-    return <NotReadyPlaceholder page="请求监控" reason={result.reason} />;
-  }
-  if (result.status === 'loading') {
+/**
+ * 失败分类的处理动作说明：429 分配额类与限速类、上游 5xx 不换身份、
+ * 白名单 403 不算健康问题。台账 error_class 对 429/403 只记数字码
+ * （语义分型在路由侧派单理由里），数字码按限速类与白名单类的动作提示。
+ */
+function actionNote(errorClass: string | null): string | null {
+  if (errorClass === null) return null;
+  if (errorClass === 'RESOURCE_EXHAUSTED') return '→ 判用完 C，该身份进冷却中';
+  if (errorClass === 'RATE_LIMIT_EXCEEDED' || errorClass === '429') return '→ 限速类，不判用完，身份留槽位计数';
+  if (errorClass === 'upstream_5xx' || errorClass === '503') return '→ Google 侧故障，换身份无效，直接重试';
+  if (errorClass === 'model_not_allowed' || errorClass === '403') return '→ 白名单类 403，不算健康问题，身份不冷却';
+  return null;
+}
+
+function failureCell(row: AttemptRow): ReactNode {
+  if (row.errorClass === null) return <span className="mono">—</span>;
+  const note = actionNote(row.errorClass);
+  return (
+    <span className="req">
+      <span className="mono">{row.errorClass}</span>
+      {note && <span className="att">{note}</span>}
+    </span>
+  );
+}
+
+/** 状态筛选：all|success|failed|started 四档 chip，不带计数（计数随服务端过滤变化）。 */
+type StatusFilter = 'all' | AttemptStatus;
+
+const STATUS_CHIPS: readonly (readonly [StatusFilter, string])[] = [
+  ['all', '全部'],
+  ['success', '成功'],
+  ['failed', '失败'],
+  ['started', '进行中'],
+];
+
+/**
+ * 数据集渲染闸门：loading/error 态。401 时传输层已清凭证，这里渲染凭证
+ * 输入组件，提示优先用会话里台账文案表的拒绝原因；其余失败按台账文案表
+ * 的原因呈现，不渲染半截数据。
+ */
+function DatasetView<T>({ state, children }: { state: DatasetState<T>; children: (data: T) => ReactNode }) {
+  const session = useAdminSession();
+  if (state.status === 'loading') {
     return <div className="note">加载中…</div>;
   }
+  if (state.status === 'error') {
+    if (state.cause === 'auth') {
+      return <AdminTokenPrompt reason={session.rejection ?? state.reason} />;
+    }
+    return <div className="critbox" role="alert">{state.reason}</div>;
+  }
+  return <>{children(state.data)}</>;
+}
 
-  const d = result.data;
-  const counts = {
-    all: d.attempts.length,
-    '2xx': d.attempts.filter((e) => classify(e) === '2xx').length,
-    '429': d.attempts.filter((e) => classify(e) === '429').length,
-    '403': d.attempts.filter((e) => classify(e) === '403').length,
-    '5xx': d.attempts.filter((e) => classify(e) === '5xx').length,
-    timeout: d.attempts.filter((e) => classify(e) === 'timeout').length,
+/** 可点筛选 chip（与台账页同一形态）。 */
+function FilterChip({ label, on, onSelect }: { label: string; on: boolean; onSelect: () => void }) {
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      className={`chip clickable${on ? ' on' : ''}`}
+      onClick={onSelect}
+      onKeyDown={(e) => e.key === 'Enter' && onSelect()}
+    >
+      {label}
+    </span>
+  );
+}
+
+/** 请求监控页：请求级明细 + 关联 ID 下钻。 */
+export function RequestsPage() {
+  const session = useAdminSession();
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [drillCorrelationId, setDrillCorrelationId] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<PageSize>(20);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  const query: AttemptsQuery = {
+    page,
+    pageSize,
+    ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
+    ...(drillCorrelationId !== null ? { correlationId: drillCorrelationId } : {}),
+  };
+  const state = useDataset(() => loadRequestAttempts(query), [
+    page,
+    pageSize,
+    statusFilter,
+    drillCorrelationId,
+    reloadKey,
+    session.credentialVersion,
+  ]);
+
+  /** 筛选变化回到第一页：受控分页不自动重置，页面自行收敛。 */
+  const applyStatus = (key: StatusFilter) => {
+    if (key !== statusFilter) {
+      setStatusFilter(key);
+      setPage(1);
+    }
+  };
+  const drill = (correlationId: string) => {
+    if (correlationId !== drillCorrelationId) {
+      setDrillCorrelationId(correlationId);
+      setPage(1);
+    }
+  };
+  const clearDrill = () => {
+    setDrillCorrelationId(null);
+    setPage(1);
   };
 
-  const filteredGroups = groups.filter((g) => {
-    if (statusFilter === 'all') return true;
-    return g.attempts.some((e) => classify(e) === statusFilter);
-  });
-
-  const current = selected ?? filteredGroups[0]?.correlationId ?? null;
-  const detail = filteredGroups.find((g) => g.correlationId === current) ?? filteredGroups[0] ?? null;
-  const lastAttempt = detail ? detail.attempts[detail.attempts.length - 1] : null;
+  const columns: Column<AttemptRow>[] = [
+    { key: 'time', header: '时间', render: (r) => <span className="mono">{fmtClock(effectiveTime(r))}</span> },
+    {
+      key: 'corr',
+      header: '关联 ID',
+      render: (r) => (
+        <button
+          type="button"
+          className="btn sm"
+          aria-label={`下钻 ${r.correlationId}`}
+          onClick={() => drill(r.correlationId)}
+        >
+          <span className="mono">{shortId(r.correlationId)}</span>
+        </button>
+      ),
+    },
+    { key: 'caller', header: '接入方', render: (r) => <span className="mono">{r.callerId}</span> },
+    { key: 'model', header: '模型', render: (r) => <span className="mono">{r.model}</span> },
+    { key: 'identity', header: '身份', render: (r) => <span className="mono">{r.identityId}</span> },
+    { key: 'no', header: '尝试号', render: (r) => <span className="mono">{r.attemptNo}</span> },
+    { key: 'result', header: '结果', render: statusBadge },
+    { key: 'failure', header: '失败分类', render: failureCell },
+    {
+      key: 'firstChunk',
+      header: '首分片',
+      render: (r) => <span className="mono">{r.firstChunkMs != null ? `${(r.firstChunkMs / 1000).toFixed(1)}s` : '—'}</span>,
+    },
+    {
+      key: 'total',
+      header: '总耗时',
+      render: (r) => <span className="mono">{r.totalMs != null ? `${Math.round(r.totalMs / 1000)}s` : '—'}</span>,
+    },
+  ];
 
   return (
     <>
@@ -149,155 +197,77 @@ export function RequestsPage() {
         请求级明细 <span className="ref">台账记回合级合计，本页记每次尝试 · 借鉴 ccLoad Logs 与 Draculabo traffic</span>
       </h2>
       <div className="toolbar">
-        {([
-          ['all', `全部状态 ${counts.all}`],
-          ['2xx', `2xx ${counts['2xx']}`],
-          ['429', `429 ${counts['429']}`],
-          ['403', `403 ${counts['403']}`],
-          ['5xx', `5xx ${counts['5xx']}`],
-          ['timeout', `超时 ${counts.timeout}`],
-        ] as const).map(([k, label]) => (
-          <span
-            key={k}
-            role="button"
-            tabIndex={0}
-            className={`chip clickable${statusFilter === k ? ' on' : ''}`}
-            onClick={() => setStatusFilter(k)}
-            onKeyDown={(e) => e.key === 'Enter' && setStatusFilter(k)}
-          >
-            {label}
-          </span>
+        {STATUS_CHIPS.map(([key, label]) => (
+          <FilterChip key={key} label={label} on={statusFilter === key} onSelect={() => applyStatus(key)} />
         ))}
         <span className="sp" />
-        <span className="pos" style={{ background: '#10b981' }} />
-        <span className="note" style={{ margin: 0 }}>实时流</span>
+        <button type="button" className="btn" onClick={() => setReloadKey((k) => k + 1)}>
+          刷新
+        </button>
       </div>
       <div className="card">
-        <PaginatedTable
-          columns={attemptColumns(setSelected)}
-          rows={filteredGroups}
-          getRowKey={(g) => g.correlationId}
-          filterKey={statusFilter}
-          ariaLabel="请求明细分页"
-        />
+        <DatasetView state={state}>
+          {(d) => (
+            <PaginatedTable
+              columns={columns}
+              rows={d.items}
+              getRowKey={(r) => r.attemptId}
+              server={{
+                page,
+                pageSize,
+                total: d.total,
+                onPageChange: setPage,
+                onPageSizeChange: (size) => {
+                  // 受控分页不重置调用方状态：改页长时页面自行回到第一页
+                  setPageSize(size);
+                  setPage(1);
+                },
+              }}
+              ariaLabel="请求明细分页"
+            />
+          )}
+        </DatasetView>
         <div className="note">
-          <b>尝试链</b>展示一次请求在身份间的流转，是排障 429 与 403 的主视图。<b>失败分类</b>决定动作：
+          每行是一次上游尝试，同一关联 ID 的多次尝试按服务端排序展示。<b>失败分类</b>决定动作：
           配额类 429 判用完、限速类 429 走冷却、上游 5xx 不换身份、白名单 403 不算健康问题。
-          点击关联 ID 在下方查看详情。
+          点击关联 ID 在下方查看该请求的尝试汇总。
         </div>
       </div>
 
       <h2>
-        请求详情 <span className="ref">点击请求 ID 下钻 · 载荷脱敏</span>
+        请求详情 <span className="ref">点击关联 ID 下钻 · 载荷脱敏</span>
       </h2>
-      {detail && lastAttempt && (
-        <div className="grid g2even">
-          <div className="card">
-            <h3 className="mono">
-              {shortId(detail.correlationId)} · {detail.attempts.length} 次尝试
-            </h3>
-            <PaginatedTable
-              columns={attemptDetailColumns}
-              rows={detail.attempts}
-              getRowKey={(a) => `att-${a.result.attempt_no}`}
-              ariaLabel="尝试详情分页"
-            />
-          </div>
-          <div className="card">
-            <h3>本次请求的调度轨迹</h3>
-            <dl className="kv">
-              <dt>尝试数</dt>
-              <dd className="mono">{detail.attempts.length}（换号 {detail.attempts.filter((a) => a.result.switched_identity).length} 次）</dd>
-              <dt>最终结果</dt>
-              <dd>{lastAttempt.result.status === 'success' ? <span className="badge b-warm">成功</span> : <span className="badge b-frozen">失败 · {lastAttempt.result.error_class}</span>}</dd>
-              <dt>涉及身份</dt>
-              <dd className="mono">{detail.attempts.map((a) => (a.channel === 'channel1' ? '通道一·用户身份池' : a.seat.identity_id)).join(' → ')}</dd>
-              <dt>打分与候选明细</dt>
-              <dd>由调度 change（add-seat-pool-scheduling）提供派单理由后接线。</dd>
-            </dl>
-          </div>
-        </div>
+      {drillCorrelationId !== null && (
+        <DatasetView state={state}>
+          {(d) => {
+            // 尝试按 attempt_no 升序排：最后一行是该请求的最终落点
+            const ordered = [...d.items].sort((a, b) => a.attemptNo - b.attemptNo);
+            const last = ordered[ordered.length - 1];
+            return (
+              <div className="card">
+                <h3 className="mono">
+                  {shortId(drillCorrelationId)} · {d.total} 次尝试{' '}
+                  <button type="button" className="btn sm" onClick={clearDrill}>
+                    取消下钻
+                  </button>
+                </h3>
+                <dl className="kv">
+                  <dt>尝试数</dt>
+                  <dd className="mono">
+                    {d.total}（换号 {d.items.filter((r) => r.switchedIdentity).length} 次）
+                  </dd>
+                  <dt>最终结果</dt>
+                  <dd>{last ? statusBadge(last) : '—'}</dd>
+                  <dt>涉及身份</dt>
+                  <dd className="mono">{ordered.map((r) => r.identityId).join(' → ')}</dd>
+                  <dt>打分与候选明细</dt>
+                  <dd>由调度 change（add-seat-pool-scheduling）提供派单理由后接线。</dd>
+                </dl>
+              </div>
+            );
+          }}
+        </DatasetView>
       )}
     </>
   );
 }
-
-const attemptDetailColumns: Column<LedgerEvent>[] = [
-  { key: 'no', header: '#', render: (a) => a.result.attempt_no },
-  { key: 'identity', header: '身份', render: (a) => <span className="mono">{a.channel === 'channel1' ? '通道一·用户身份池' : a.seat.identity_id}</span> },
-  { key: 'start', header: '开始', render: (a) => <span className="mono">{a.time.started_at ? fmtClock(a.time.started_at) : '—'}</span> },
-  { key: 'end', header: '结束', render: (a) => <span className="mono">{fmtClock(a.time.finished_at)}</span> },
-  { key: 'result', header: '结果', render: statusBadge },
-  { key: 'snippet', header: '响应片段（脱敏）', render: (a) => <span className="mono">{snippet(a)}</span> },
-];
-
-const attemptColumns = (onSelect: (id: string) => void): Column<AttemptGroup>[] => [
-  { key: 'time', header: '时间', render: (g) => <span className="mono">{fmtClock(g.lastAt)}</span> },
-  {
-    key: 'corr',
-    header: '关联 ID',
-    render: (g) => (
-      <button type="button" className="btn sm" onClick={() => onSelect(g.correlationId)}>
-        <span className="mono">{shortId(g.correlationId)}</span>
-      </button>
-    ),
-  },
-  { key: 'caller', header: '接入方', render: (g) => <span className="mono">{g.callerId}</span> },
-  { key: 'model', header: '模型', render: (g) => <span className="mono">{g.model.replace('agy-gemini-4-', '').replace('ge-assistant-', 'assistant-')}</span> },
-  {
-    key: 'chain',
-    header: '尝试链',
-    render: (g) => (
-      <span className="req">
-        {g.attempts.map((a, i) => (
-          <span key={a.result.attempt_no}>
-            {i > 0 && ' → '}
-            <span className="mono">{a.channel === 'channel1' ? '通道一·用户身份池' : a.seat.identity_id}</span>{' '}
-            {statusBadge(a)}
-          </span>
-        ))}
-      </span>
-    ),
-  },
-  {
-    key: 'result',
-    header: '结果',
-    render: (g) => {
-      const last = g.attempts[g.attempts.length - 1];
-      const switched = g.attempts.some((a) => a.result.switched_identity);
-      if (last.result.status === 'success' && switched) return <span className="badge b-warm">成功 · 已换身份</span>;
-      if (last.result.status === 'success') return <span className="badge b-warm">成功</span>;
-      return <span className="badge b-frozen">失败{switched ? ' · 已换身份' : ' · 未换身份'}</span>;
-    },
-  },
-  {
-    key: 'failure',
-    header: '失败分类',
-    render: (g) => {
-      const failed = g.attempts.find((a) => a.result.error_class);
-      if (!failed) return <span className="mono">—</span>;
-      return (
-        <span className="req">
-          <span className="mono">{failed.result.error_class}</span>
-          {failureNote(failed) && <span className="att">{failureNote(failed)}</span>}
-        </span>
-      );
-    },
-  },
-  {
-    key: 'firstChunk',
-    header: '首分片',
-    render: (g) => {
-      const ok = g.attempts.find((a) => a.result.first_chunk_ms != null);
-      return <span className="mono">{ok?.result.first_chunk_ms != null ? `${(ok.result.first_chunk_ms / 1000).toFixed(1)}s` : '—'}</span>;
-    },
-  },
-  {
-    key: 'total',
-    header: '总耗时',
-    render: (g) => {
-      const last = g.attempts[g.attempts.length - 1];
-      return <span className="mono">{last.result.total_ms != null ? `${Math.round(last.result.total_ms / 1000)}s` : '—'}</span>;
-    },
-  },
-];

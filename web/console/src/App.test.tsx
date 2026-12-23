@@ -70,8 +70,9 @@ describe('App 九页签与深链（mock 模式）', () => {
   });
 
   it('live 模式未接线页面显示未就绪占位，不伪造数据', async () => {
-    // live 适配层尚未接线任何页：加载直接拒绝；占位组件按设计渲染原因
-    await expect(liveLoad('ledger')).rejects.toBeInstanceOf(BackendNotReadyError);
+    // 台账/请求监控已改数据集取数，没有整页加载语义，误经 liveLoad 按协议错误拒绝；
+    // 未接线页面加载直接拒绝，占位组件按设计渲染原因
+    await expect(liveLoad('ledger')).rejects.toMatchObject({ name: 'AdminProtocolError' });
     render(<NotReadyPlaceholder page="坐席池" reason="测试原因" />);
     expect(screen.getByTestId('not-ready')).toHaveTextContent('后端未接线');
     expect(screen.getByTestId('not-ready')).toHaveTextContent('测试原因');

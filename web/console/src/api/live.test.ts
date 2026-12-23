@@ -2,14 +2,16 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { TABS } from '../router/route.js';
 import { ADMIN_TOKEN, OPS_TOKEN, errorBody, installFakeAdminApi, jsonResponse, requestsTo } from '../testing/fakeAdminApi.js';
-import { AdminApiError, AdminTokenRequiredError, CallerCreatedKeyFailedError } from './admin-errors.js';
+import { AdminApiError, AdminProtocolError, AdminTokenRequiredError, CallerCreatedKeyFailedError } from './admin-errors.js';
 import { getAdminSession, resetAdminSession, setAdminToken } from './admin-session.js';
 import { AUDIT_QUERY_LIMIT, liveCallersActions, loadLiveCallers } from './live-callers.js';
 import { BackendNotReadyError, LIVE_READY_PAGES, NOT_READY_REASONS, liveLoad } from './live.js';
 
 /**
- * live 适配层（task 2.2）：接入方页接真实管理 API，其余页面保持未就绪占位。
- * 用假管理 API（行为对齐 admin/routes.ts）替换全局 fetch，不发真实网络请求。
+ * live 适配层（task 2.2 + task 8）：接入方页接真实管理 API；台账与请求监控
+ * 改走台账数据集取数，没有整页加载语义，误经 liveLoad 按协议错误拒绝；其余
+ * 页面保持未就绪占位。用假管理 API（行为对齐 admin/routes.ts）替换全局
+ * fetch，不发真实网络请求。
  */
 let api: ReturnType<typeof installFakeAdminApi>;
 
@@ -22,17 +24,23 @@ afterEach(() => {
   resetAdminSession();
 });
 
-describe('接线范围：只有接入方页', () => {
-  it('已接线页键恰为 callers', () => {
-    expect(LIVE_READY_PAGES).toEqual(['callers']);
+describe('接线范围：接入方页 + 台账与请求监控两页', () => {
+  it('已接线页键恰为 callers、ledger、requests', () => {
+    expect(LIVE_READY_PAGES).toEqual(['callers', 'ledger', 'requests']);
   });
 
-  it('其余八页在 live 模式下仍抛 BackendNotReadyError，不伪造数据', async () => {
+  it('未接线六页在 live 模式下仍抛 BackendNotReadyError，不伪造数据', async () => {
     for (const tab of TABS) {
-      if (tab.key === 'callers') continue;
+      if ((LIVE_READY_PAGES as readonly string[]).includes(tab.key)) continue;
       const load = liveLoad(tab.key);
       await expect(load).rejects.toBeInstanceOf(BackendNotReadyError);
     }
+    expect(api.requests).toHaveLength(0);
+  });
+
+  it('ledger/requests 改数据集取数：误经 liveLoad 按协议错误拒绝', async () => {
+    await expect(liveLoad('ledger')).rejects.toBeInstanceOf(AdminProtocolError);
+    await expect(liveLoad('requests')).rejects.toBeInstanceOf(AdminProtocolError);
     expect(api.requests).toHaveLength(0);
   });
 
