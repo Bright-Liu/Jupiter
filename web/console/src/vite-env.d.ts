@@ -6,4 +6,6 @@ interface ImportMetaEnv {
   readonly VITE_API_MODE?: string;
   /** 管理 API 的路径前缀；未配置时按同源相对路径请求。 */
   readonly VITE_ADMIN_API_BASE?: string;
+  /** 台账 API（seat-ledger）的路径前缀；未配置时按同源相对路径请求。 */
+  readonly VITE_LEDGER_API_BASE?: string;
 }

@@ -22,6 +22,12 @@ export default defineConfig({
         target: process.env.SEAT_ROUTER_URL ?? 'http://127.0.0.1:3000',
         changeOrigin: true,
       },
+      // 台账 API 是独立进程 seat-ledger（缺省 3100 端口，可用 SEAT_LEDGER_URL 改指），
+      // 不提供 CORS 头；dev server 把 /ledger/v1 转发过去，浏览器侧按同源相对路径请求。
+      '/ledger/v1': {
+        target: process.env.SEAT_LEDGER_URL ?? 'http://127.0.0.1:3100',
+        changeOrigin: true,
+      },
     },
   },
   test: {

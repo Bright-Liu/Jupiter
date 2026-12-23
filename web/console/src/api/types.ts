@@ -455,3 +455,172 @@ export interface CallersActions {
   /** 吊销 key。单向操作，吊销后不可恢复。 */
   revokeKey: (callerId: string, keyId: string) => Promise<void>;
 }
+
+// ---------- 台账数据集（add-console-ledger-live） ----------
+//
+// seat-ledger（services/seat-ledger，直查 seat_ledger 库的台账查询服务）的
+// /ledger/v1 响应是 snake_case，api/ledger-client.ts 在边界处转成这里的
+// camelCase。列形态与投影源码逐列对齐：bigint 列（token 与对账数值列）线
+// 格式是字符串，integer 计数列是数字，timestamptz 列是 ISO 字符串。
+// 台账明细行不用 contracts 的 LedgerEvent（缺 attempt_id/new_api_request_id
+// 等列且 status 枚举不全）；mock 页面数据仍以 contracts 事件为准，由
+// contracts-align.test.ts 校验。
+
+/** 尝试状态：started 进行中，success 成功，failed 失败。 */
+export type AttemptStatus = 'started' | 'success' | 'failed';
+
+/** 尝试明细行：GET /ledger/v1/attempts 的一行（attempts 表 28 列投影）。 */
+export interface AttemptRow {
+  attemptId: string;
+  correlationId: string;
+  /** New API 侧请求 ID；上游未回传时为 null。 */
+  newApiRequestId: string | null;
+  /** 同一 correlation 内的第 N 次尝试，从 1 起。 */
+  attemptNo: number;
+  callerId: string;
+  model: string;
+  channel: 'channel1' | 'channel2';
+  identityId: string;
+  scope: string;
+  /** 承载该尝试的 pod；未记录时为 null。 */
+  pod: string | null;
+  /** pod 内槽位号；未落位时为 null。 */
+  slot: number | null;
+  internalSessionId: string;
+  /** 本次尝试是否切换过坐席身份。 */
+  switchedIdentity: boolean;
+  status: AttemptStatus;
+  /** 失败分类（如 429、403 的数字串）；成功或未分类时为 null。 */
+  errorClass: string | null;
+  /** 工具查询次数（通道一按次计量）；通道二或尚未发生时为 null。 */
+  queryCount: number | null;
+  promptTokens: string | null;
+  candidatesTokens: string | null;
+  thoughtsTokens: string | null;
+  cachedTokens: string | null;
+  totalTokens: string | null;
+  /** New API 的额度类型原值；未回传时为 null。 */
+  quotatype: string | null;
+  /** 首包耗时（毫秒）；未结束时为 null。 */
+  firstChunkMs: number | null;
+  /** 总耗时（毫秒）；未结束时为 null。 */
+  totalMs: number | null;
+  receivedAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  /** 官方额度窗口重置时刻；官方未给出时为 null。 */
+  windowResetAt: string | null;
+}
+
+/** 尝试明细查询条件。查询参数在线格式里是 snake_case，由客户端转换。 */
+export interface AttemptsQuery {
+  page: number;
+  pageSize: number;
+  correlationId?: string;
+  callerId?: string;
+  channel?: 'channel1' | 'channel2';
+  status?: AttemptStatus;
+  from?: string;
+  to?: string;
+}
+
+/** 模型用量聚合行：GET /ledger/v1/aggregate/models 的一行。 */
+export interface ModelUsageRow {
+  model: string;
+  attemptsCount: number;
+  successCount: number;
+  queryCount: number;
+  status429Count: number;
+  status403Count: number;
+  promptTokens: string;
+  candidatesTokens: string;
+  thoughtsTokens: string;
+  cachedTokens: string;
+  totalTokens: string;
+}
+
+export type ModelUsageQuery = {
+  page: number;
+  pageSize: number;
+  channel?: 'channel1' | 'channel2';
+  from?: string;
+  to?: string;
+};
+
+/**
+ * 坐席身份用量聚合行：GET /ledger/v1/aggregate/identities 的一行。
+ * ledgerKind 直接用线格式字符串：daily/weekly 之外，日账分支还含保留维度
+ * functional 的行，客户端不收窄枚举。
+ */
+export interface IdentityAggregateRow {
+  identityId: string;
+  ledgerKind: string;
+  windowStart: string;
+  model: string;
+  attemptsCount: number;
+  successCount: number;
+  failedCount: number;
+  queryCount: number;
+  status429Count: number;
+  status403Count: number;
+  promptTokens: string;
+  candidatesTokens: string;
+  thoughtsTokens: string;
+  cachedTokens: string;
+  totalTokens: string;
+  lastUsedAt: string | null;
+}
+
+export type IdentityUsageQuery = {
+  identityId?: string;
+  kinds?: ('daily' | 'weekly')[];
+  since?: string;
+  until?: string;
+};
+
+/** 对账报告类型：quota_diff 坐席额度差异，aggregate_check 聚合总量核对。 */
+export type ReconciliationReportType = 'quota_diff' | 'aggregate_check';
+
+/** 对账结论：flagged 差异超阈值，ok 一致，aggregate_only 待回填的候选行。 */
+export type ReconciliationStatus = 'flagged' | 'ok' | 'aggregate_only';
+
+/** 对账报告行：GET /ledger/v1/reconciliation 的一行。 */
+export interface ReconciliationRow {
+  reportId: string;
+  reportType: ReconciliationReportType;
+  identityId: string | null;
+  ledgerKind: string | null;
+  /** aggregate_check 候选行可无通道，为 null。 */
+  channel: string | null;
+  model: string | null;
+  windowStart: string;
+  windowEnd: string;
+  platformValue: string | null;
+  officialValue: string | null;
+  diffValue: string | null;
+  /** 差异判定阈值（percent），线格式随 numeric 列是字符串。 */
+  thresholdPct: string;
+  platformRequests: number | null;
+  officialRequests: number | null;
+  platformSuccesses: number | null;
+  officialSuccesses: number | null;
+  status: ReconciliationStatus;
+  note: string | null;
+  createdAt: string;
+}
+
+export type ReconciliationQuery = {
+  reportType: ReconciliationReportType;
+  channel?: 'channel1' | 'channel2';
+  model?: string;
+  page: number;
+  pageSize: number;
+};
+
+/** 分页数据集响应：seat-ledger 的 { items, total, page, page_size } 转 camelCase。 */
+export interface DatasetResult<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
