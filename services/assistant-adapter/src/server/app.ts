@@ -1,0 +1,329 @@
+/**
+ * assistant-adapter 的 Fastify 应用装配（spec 3.2 / design.md D6 准入复用）。
+ *
+ * 装配顺序是 spec 铁律（openspec change add-assistant-adapter tasks 3.2），本文件用
+ * 分段注释钉住，顺序不得重排：
+ *
+ *   关联 ID → 鉴权（含 IP）→ 模型授权 → RPM → 并发 → 上游
+ *
+ * - 关联 ID：全局 onRequest 钩子挂共享包 correlationHook（采纳合法 X-Request-Id，
+ *   否则生成 req_<uuid>，并写入 x-request-id / x-oneapi-request-id 双响应头）；
+ * - 错误响应：setErrorHandler 挂共享包 errorHandler（AppError → 稳定错误码 +
+ *   request_id 的 OpenAI 兼容错误体；Fastify 框架自身错误同样收敛于此）；
+ * - 准入链：/v1/chat/completions 的 preHandler 用共享包 createAdmissionHook 组装。
+ *   其内部顺序（callerAuth 鉴权含来源 IP → modelAuthGuard 模型授权 → RPM → 并发租约）
+ *   由共享包实现保证，adapter 侧不重排、不复刻任何一步；
+ * - 租约释放：attachLeaseReleaseHooks 把并发租约的 onResponse/onError/onRequestAbort
+ *   幂等释放挂到实例级（对无租约的请求是一次 O(1) 空检查）；
+ * - 上游段：路由处理器驱动 executeAssist 生成器到自然结束，产出 OpenAI 兼容的
+ *   流式（SSE）或非流式（JSON）响应。
+ *
+ * 对外错误码纪律：准入链的 401/403/429/503 错误码由共享包产生（均在 contracts
+ * AVAILABLE_ERROR_CODES 内）；上游处理错误（AdapterError）的对外码恒 internal_error，
+ * 本文件不引入任何新对外码。
+ *
+ * 依赖注入（AdapterAppDeps）：pool/redis/config/identitySelector 由调用方提供；
+ * executor 字段透传 executeAssist 依赖中不属于装配职责的部分
+ * （fetchImpl/provider/onLedger/metrics），不改变 executeAssist 既有签名。
+ */
+
+import type { OutgoingHttpHeaders } from 'node:http';
+
+import type { Pool } from 'pg';
+
+import Fastify, {
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from 'fastify';
+import {
+  ConcurrencyLimiter,
+  RpmLimiter,
+  attachLeaseReleaseHooks,
+  correlationHook,
+  createAdmissionHook,
+  createCallerAuthHook,
+  errorHandler,
+  type AdmissionRedis,
+} from '@jupiter/admission';
+
+import { PgAdmissionStore } from '../admission/pg-store.js';
+import type { AdapterConfig } from '../config.js';
+import {
+  AdapterError,
+  responseStatusFor,
+  toErrorBody,
+  type AdapterErrorBody,
+} from '../errors.js';
+import {
+  executeAssist,
+  type ExecuteDeps,
+  type ExecuteInput,
+  type ExecutorEvent,
+} from '../executor/assist-executor.js';
+import type { IdentitySelector } from '../identity/types.js';
+import { parseChatRequest, type ChatRequest } from '../protocol/openai-request.js';
+import {
+  assembleNonStreamResponse,
+  type OpenAiChunk,
+} from '../protocol/openai-response.js';
+
+/** buildAdapterApp 的依赖注入集合。 */
+export interface AdapterAppDeps {
+  /** control-plane PostgreSQL 连接池（PgAdmissionStore 的只读查询用）。 */
+  pool: Pool;
+  /** 准入共享 Redis 客户端（须已注册 rpmConsume/concurrencyAcquire/concurrencyRenew 脚本命令）。 */
+  redis: AdmissionRedis;
+  /** 服务运行配置（modelMap、maxRetries、trustedProxyCidrs 等被装配段与执行段消费）。 */
+  config: AdapterConfig;
+  /** 身份选择端口（executeAssist 每次尝试 select/release）。 */
+  identitySelector: IdentitySelector;
+  /**
+   * executeAssist 依赖中不属于本文件装配职责的部分，原样透传；
+   * selector 与 config 由上面独立字段供给，不在此重复。
+   */
+  executor: Pick<ExecuteDeps, 'fetchImpl' | 'provider' | 'onLedger' | 'metrics'>;
+}
+
+/** 流式响应头：写首帧时与 correlationHook 已写入的关联 ID 头合并下发。 */
+const SSE_HEADERS: OutgoingHttpHeaders = {
+  'content-type': 'text/event-stream; charset=utf-8',
+  'cache-control': 'no-cache',
+};
+
+/** chunkToSse/doneFrame 的序列化形态前缀与结束载荷（openai-response.ts）。 */
+const SSE_DATA_PREFIX = 'data: ';
+const SSE_DONE_PAYLOAD = '[DONE]';
+
+/** 构造 AdapterError 的对外错误体：对外码恒 internal_error，补 request_id 关联。 */
+function adapterErrorBody(error: AdapterError, correlationId: string): AdapterErrorBody {
+  const body = toErrorBody(error);
+  body.error.request_id = correlationId;
+  return body;
+}
+
+/** 未劫持路径的 AdapterError 响应：HTTP 状态按 kind 映射，关联 ID 头已由 correlationHook 写入。 */
+function respondAdapterError(reply: FastifyReply, correlationId: string, error: AdapterError): void {
+  void reply.status(responseStatusFor(error)).send(adapterErrorBody(error, correlationId));
+}
+
+/**
+ * 非流式响应：完整消费生成器，把执行器的 SSE 帧聚合为单个 chat.completion JSON。
+ * 聚合规则对齐裁决 1（整段 chunk + finish chunk，无 role 首帧）：文本取
+ * delta.content/reasoning_content，元数据取帧内 id/created/model。
+ */
+async function respondNonStream(
+  reply: FastifyReply,
+  correlationId: string,
+  generator: AsyncGenerator<ExecutorEvent>,
+): Promise<void> {
+  let chatId: string | undefined;
+  let created: number | undefined;
+  let model: string | undefined;
+  let text = '';
+  let thought = '';
+  let error: AdapterError | undefined;
+
+  for await (const event of generator) {
+    if (event.type === 'error') {
+      // 记录后继续消费到 end：生成器必须走到自然终止（加固项 b 的路由层纪律）。
+      error = event.error;
+      continue;
+    }
+    if (event.type !== 'chunk') continue; // end：生成器自然终止，循环随即结束
+    const payload = event.data.startsWith(SSE_DATA_PREFIX)
+      ? event.data.slice(SSE_DATA_PREFIX.length).trim()
+      : event.data.trim();
+    if (payload === SSE_DONE_PAYLOAD) continue;
+    let chunk: OpenAiChunk;
+    try {
+      chunk = JSON.parse(payload) as OpenAiChunk;
+    } catch (err) {
+      // 帧本应永远由 chunkToSse 序列化；解析失败说明内部序列化被破坏，按 internal
+      // 归类后继续消费（不因单个坏帧放弃生成器收尾）。
+      error = new AdapterError({ kind: 'internal', detail: 'malformed executor chunk frame', cause: err });
+      continue;
+    }
+    const delta = chunk.choices[0]?.delta;
+    if (delta?.role !== undefined) continue; // 首帧 role 不进聚合（防御：非流式路径不产出）
+    if (delta?.content !== undefined) text += delta.content;
+    if (delta?.reasoning_content !== undefined) thought += delta.reasoning_content;
+    chatId ??= chunk.id;
+    created ??= chunk.created;
+    model ??= chunk.model;
+  }
+
+  if (error !== undefined) {
+    respondAdapterError(reply, correlationId, error);
+    return;
+  }
+  if (chatId === undefined || created === undefined || model === undefined) {
+    // 无帧且无错误：生成器在输出前被取消（客户端断开），连接已不存在。
+    // 劫持后显式收尾，不伪造成功响应，也避免 Fastify 以 undefined 返回值告警。
+    reply.hijack();
+    reply.raw.end();
+    return;
+  }
+  void reply.send(assembleNonStreamResponse(chatId, created, model, text, thought));
+}
+
+/**
+ * 流式响应：完整消费生成器，把执行器已序列化的 SSE 帧直写响应流。
+ * 劫持是惰性的：第一个 chunk 前失败仍可走 Fastify 的正常错误响应（可设 HTTP 状态）；
+ * 一旦首帧写出，后续错误只能以 SSE 数据帧承载（已生成内容保留，spec「输出开始后断流」）。
+ */
+async function respondStream(
+  reply: FastifyReply,
+  correlationId: string,
+  generator: AsyncGenerator<ExecutorEvent>,
+): Promise<void> {
+  let headersSent = false;
+
+  for await (const event of generator) {
+    if (event.type === 'chunk') {
+      if (!headersSent) {
+        // 劫持后响应流归本函数管理；写入错误（客户端已断开）只吞掉，
+        // 生成器仍消费到自然结束（加固项 b）。
+        reply.hijack();
+        reply.raw.on('error', () => {});
+        // getHeaders 含 correlationHook 写入的 x-request-id / x-oneapi-request-id，
+        // 手写状态行时必须一并带上（spec：流式响应结束时携带统一关联响应头）。
+        reply.raw.writeHead(200, { ...reply.getHeaders(), ...SSE_HEADERS } as OutgoingHttpHeaders);
+        headersSent = true;
+      }
+      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.write(event.data);
+      continue;
+    }
+    if (event.type !== 'error') continue; // end：生成器自然终止，循环随即结束
+    if (!headersSent) {
+      // 未输出任何帧就失败：走 HTTP 错误响应（对外码恒 internal_error，状态按 kind 映射）。
+      respondAdapterError(reply, correlationId, event.error);
+      continue;
+    }
+    // 输出已开始：错误作为最后一个 SSE 数据帧下发。
+    if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+      reply.raw.write(`data: ${JSON.stringify(adapterErrorBody(event.error, correlationId))}\n\n`);
+    }
+  }
+
+  if (headersSent) {
+    if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
+    return;
+  }
+  // 无帧且无错误：生成器在输出前被取消（客户端断开），连接已不存在，显式收尾。
+  reply.hijack();
+  reply.raw.end();
+}
+
+/** 路由处理器（上游段）：解析请求 → 断开信号接线 → 驱动 executeAssist 到自然结束。 */
+async function handleChatCompletions(
+  deps: AdapterAppDeps,
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<void> {
+  const correlationId = request.correlationId;
+
+  // 防御性身份守卫：准入链保证 caller 存在（缺失时并发步已按 internal_error fail closed）；
+  // 此处缺失只会是装配被破坏，按既有 internal_error 对外语义失败，不引入新对外码。
+  const caller = request.caller;
+  if (caller === undefined) {
+    respondAdapterError(
+      reply,
+      correlationId,
+      new AdapterError({ kind: 'internal', detail: 'caller identity missing in route handler' })
+    );
+    return;
+  }
+
+  // 上游段第 1 步：请求解析（非法请求 → 既有 invalid_request 路径：AdapterError →
+  // 对外码恒 internal_error 的 OpenAI 兼容错误体，HTTP 状态 400）。解析结果只用于
+  // 本处理器的路由决策（stream/model）；executeAssist 仍接收原始 body 并自行解析。
+  let req: ChatRequest;
+  try {
+    req = parseChatRequest(request.body, deps.config);
+  } catch (err) {
+    const error = err instanceof AdapterError
+      ? err
+      : new AdapterError({ kind: 'invalid_request', detail: String(err), cause: err });
+    respondAdapterError(reply, correlationId, error);
+    return;
+  }
+
+  // 客户端断开 → 取消上游与生成器。三条互补信号收敛到同一个 AbortController：
+  // - reply.raw 'close' 且响应未写完：跨版本可靠的断开信号（与共享包 admissionHook
+  //   同款判定；pipeline.ts 实证了请求侧信号在 body 被消费完后不再可靠）；
+  // - request.raw 'aborted'：请求流提前终止（正常完成不触发）；
+  // - request.raw 'error'：请求流错误（真实 socket 级故障覆盖此路径）。
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  const onReplyClosed = (): void => {
+    if (!reply.raw.writableEnded) abort();
+  };
+  reply.raw.on('close', onReplyClosed);
+  request.raw.on('aborted', abort);
+  request.raw.on('error', abort);
+
+  const input: ExecuteInput = {
+    callerId: caller.callerId,
+    model: req.model,
+    body: request.body,
+    correlationId,
+    signal: controller.signal,
+  };
+  const generator = executeAssist(
+    { ...deps.executor, selector: deps.identitySelector, config: deps.config },
+    input
+  );
+
+  // 加固项 b 的路由层纪律：以 for await 把生成器完整驱动到自然结束，不提前
+  // break/return 逃逸；finally 摘除请求侧监听器，保证取消/错误路径下 attempt
+  // 收尾（selector.release、台账）与并发租约释放（实例级生命周期钩子）都走到。
+  try {
+    if (req.stream) {
+      await respondStream(reply, correlationId, generator);
+    } else {
+      await respondNonStream(reply, correlationId, generator);
+    }
+  } finally {
+    request.raw.off('aborted', abort);
+    request.raw.off('error', abort);
+  }
+}
+
+/**
+ * 组装 assistant-adapter 的 Fastify 应用。
+ * 装配顺序见模块头注释；本函数只装配，不启动监听（进程入口属 Task 8）。
+ */
+export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
+  const app = Fastify();
+
+  // ── 第 1 段：关联 ID（onRequest 全局钩子，含错误路径的双响应头兜底）──
+  app.addHook('onRequest', correlationHook);
+  // ── 第 2 段：错误响应（共享包 errorHandler：AppError 稳定错误码 + request_id）──
+  app.setErrorHandler(errorHandler);
+
+  // 准入依赖：PG 只读仓库（同一套 seat-router 管理面表）与共享 Redis 限流器。
+  const store = new PgAdmissionStore(deps.pool);
+  const concurrency = new ConcurrencyLimiter({ redis: deps.redis });
+
+  // ── 第 3 段：准入链 preHandler（共享包内部顺序：鉴权含 IP → 模型授权 → RPM → 并发，
+  //    顺序由 createAdmissionHook 实现保证，adapter 侧不重排）──
+  const admission = createAdmissionHook({
+    callerAuth: createCallerAuthHook({
+      keys: store,
+      callers: store,
+      trustedProxyCidrs: deps.config.trustedProxyCidrs,
+    }),
+    rpmLimiter: new RpmLimiter({ redis: deps.redis }),
+    concurrency,
+  });
+  // ── 第 4 段：并发租约生命周期释放（onResponse/onError/onRequestAbort 幂等释放）──
+  attachLeaseReleaseHooks(app, concurrency);
+
+  // ── 第 5 段（上游段）：对话路由；preHandler 之后 handler 驱动 executeAssist ──
+  app.post('/v1/chat/completions', { preHandler: admission }, (request, reply) =>
+    handleChatCompletions(deps, request, reply)
+  );
+
+  return app;
+}
