@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AdminApiError } from './admin-errors.js';
-import { getAdminToken, resetAdminSession, setAdminToken } from './admin-session.js';
+import { getAdminSession, getAdminToken, resetAdminSession, setAdminToken } from './admin-session.js';
 import {
   fetchAttempts,
   fetchIdentityUsage,
@@ -9,56 +9,56 @@ import {
   fetchReconciliation,
   ledgerApiBaseUrl,
 } from './ledger-client.js';
+import {
+  ADMIN_TOKEN,
+  installFakeLedgerApi,
+  type FakeLedgerApi,
+  type FakeWireAttempt,
+} from '../testing/fakeLedgerApi.js';
 
 /**
- * 台账 API 客户端（add-console-ledger-live task 3）。
+ * 台账 API 客户端（add-console-ledger-live task 3/4）。
  *
  * 钉住三件事：线格式映射（bigint 列保持字符串、可空列保留 null、枚举校验）、
- * query 参数的 snake_case 映射（undefined 省略）、错误响应转 AdminApiError。
- * 线格式事实来源是 services/seat-ledger 的投影源码（attempts.ts 28 列、
- * aggregate.ts、reconciliation/quota-diff.ts）。
+ * query 参数的 snake_case 映射（undefined 省略）、错误响应转 AdminApiError 并
+ * 联动会话（401 清凭证）。线格式事实来源是 services/seat-ledger 的投影源码
+ * （attempts.ts 28 列、aggregate.ts、reconciliation/quota-diff.ts）。
  *
- * 当前用临时桩替换全局 fetch，恒返回构造好的 Response；task 4 换成行为
- * 完整的假台账 API 时只需替换 stubLedgerFetch，用例本身不动。
+ * 请求由 testing/fakeLedgerApi 的假台账 API 接管（替换全局 fetch，行为对齐
+ * seat-ledger：过滤/排序/分页/total 由 seed 数据现算），测试只负责往
+ * api.attempts 等数组灌 seed，不发真实网络请求。
  */
 
-/** 已发出的请求 URL 原样字符串，按顺序记录。 */
-const requestedUrls: string[] = [];
+/** 当前测试的假台账 API 句柄。 */
+let api: FakeLedgerApi;
 
-/** 临时桩：全局 fetch 恒以给定状态与响应体应答，并记录请求 URL。 */
-function stubLedgerFetch(status: number, body: unknown): void {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
-      requestedUrls.push(String(input));
-      return new Response(JSON.stringify(body), {
-        status,
-        headers: { 'content-type': 'application/json' },
-      });
-    }),
-  );
+/** 最近一次请求的 URL；未发过请求时断言失败。由替身的请求记录重建。 */
+function lastRequest(): URL {
+  expect(api.requests.length, '应已发出至少一次请求').toBeGreaterThan(0);
+  const recorded = api.requests[api.requests.length - 1]!;
+  const search = recorded.query.toString();
+  return new URL(`${recorded.path}${search.length > 0 ? `?${search}` : ''}`, 'http://console.local');
 }
 
-/** 最近一次请求的 URL；未发过请求时断言失败。 */
-function lastRequest(): URL {
-  expect(requestedUrls.length, '应已发出至少一次请求').toBeGreaterThan(0);
-  return new URL(requestedUrls[requestedUrls.length - 1]!, 'http://console.local');
+/** 原地替换替身 seed 数组内容（替身按引用读取，重新赋值无效）。 */
+function reseed<T>(target: T[], ...rows: T[]): void {
+  target.splice(0, target.length, ...rows);
 }
 
 beforeEach(() => {
-  requestedUrls.length = 0;
-  setAdminToken('test-ledger-token');
+  api = installFakeLedgerApi();
+  setAdminToken(ADMIN_TOKEN);
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  api.uninstall();
   resetAdminSession();
 });
 
-// ---------- 线格式 fixture（snake_case，对齐 seat-ledger 投影） ----------
+// ---------- 线格式 seed（snake_case，对齐 seat-ledger 投影） ----------
 
 /** attempts 表一行：bigint token 列是字符串，integer 计数列是数字。 */
-function successAttemptWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function successAttemptWire(overrides: Partial<FakeWireAttempt> = {}): FakeWireAttempt {
   return {
     attempt_id: 'att_0001',
     correlation_id: 'corr_0001',
@@ -139,19 +139,29 @@ const reconciliationWire: Record<string, unknown> = {
 
 describe('fetchAttempts 线格式映射', () => {
   it('bigint token 列保持字符串；started 行 finishedAt 为 null；total 取服务端', async () => {
-    stubLedgerFetch(200, {
-      items: [successAttemptWire(), successAttemptWire({ status: 'started', attempt_no: 2, finished_at: null, query_count: null, prompt_tokens: null, candidates_tokens: null, thoughts_tokens: null, cached_tokens: null, total_tokens: null, first_chunk_ms: null, total_ms: null })],
-      total: 57,
-      page: 1,
-      page_size: 20,
-    });
+    // 57 行 seed：首页两条特殊行 + 55 条更早的填充行；服务端按过滤后条数算 total
+    reseed(
+      api.attempts,
+      successAttemptWire(),
+      successAttemptWire({ status: 'started', attempt_no: 2, finished_at: null, query_count: null, prompt_tokens: null, candidates_tokens: null, thoughts_tokens: null, cached_tokens: null, total_tokens: null, first_chunk_ms: null, total_ms: null }),
+      ...Array.from({ length: 55 }, (_, i): FakeWireAttempt =>
+        successAttemptWire({
+          attempt_id: `att_${String(i + 3).padStart(4, '0')}`,
+          correlation_id: `corr_${String(i + 3).padStart(4, '0')}`,
+          new_api_request_id: `req_newapi_${String(i + 3).padStart(4, '0')}`,
+          internal_session_id: `sess_${String(i + 3).padStart(4, '0')}`,
+          received_at: `2026-12-22T00:${String(55 - i).padStart(2, '0')}:00.000Z`,
+        }),
+      ),
+    );
 
     const result = await fetchAttempts({ page: 1, pageSize: 20 });
 
     expect(result.total).toBe(57);
     expect(result.page).toBe(1);
     expect(result.pageSize).toBe(20);
-    expect(result.items).toHaveLength(2);
+    // 首页是排序后的前 page_size 条，而不是全部 seed
+    expect(result.items).toHaveLength(20);
 
     const [success, started] = result.items;
     // bigint 列线格式是字符串：映射后仍是字符串，不得被转成数字
@@ -168,7 +178,8 @@ describe('fetchAttempts 线格式映射', () => {
   });
 
   it('query 映射 snake_case，undefined 的参数不出现在 URL', async () => {
-    stubLedgerFetch(200, { items: [], total: 0, page: 2, page_size: 20 });
+    // seed 一条不匹配 status=failed 过滤的行：过滤后为空集
+    reseed(api.attempts, successAttemptWire());
 
     await fetchAttempts({ page: 2, pageSize: 20, status: 'failed', callerId: 'caller-x' });
 
@@ -189,26 +200,28 @@ describe('fetchAttempts 线格式映射', () => {
 
 describe('fetchModelUsage', () => {
   it('计数列是数字、token 列是字符串；channel 传入时进 query', async () => {
-    stubLedgerFetch(200, {
-      items: [
-        {
-          model: 'agy-gemini-2.5-pro',
-          attempts_count: 12,
-          success_count: 10,
-          query_count: 9,
-          status_429_count: 1,
-          status_403_count: 1,
-          prompt_tokens: '111',
-          candidates_tokens: '222',
-          thoughts_tokens: '33',
-          cached_tokens: '44',
-          total_tokens: '555',
-        },
-      ],
-      total: 1,
-      page: 1,
-      page_size: 50,
-    });
+    // 12 条 channel2 行（11 成功 + 1 条 error_class=429 失败），聚合成单模型行：
+    // attempts_count=12、status_429_count=1、total_tokens=11*45+60=555
+    reseed(
+      api.attempts,
+      ...Array.from({ length: 12 }, (_, i): FakeWireAttempt =>
+        successAttemptWire({
+          attempt_id: `att_mu_${String(i + 1).padStart(4, '0')}`,
+          correlation_id: `corr_mu_${String(i + 1).padStart(4, '0')}`,
+          new_api_request_id: null,
+          channel: 'channel2',
+          query_count: null,
+          prompt_tokens: '9',
+          candidates_tokens: '18',
+          thoughts_tokens: '2',
+          cached_tokens: '3',
+          total_tokens: '45',
+          ...(i === 11
+            ? { status: 'failed' as const, error_class: '429', prompt_tokens: '12', candidates_tokens: '24', thoughts_tokens: '11', cached_tokens: '11', total_tokens: '60', first_chunk_ms: null, total_ms: 900 }
+            : {}),
+        }),
+      ),
+    );
 
     const result = await fetchModelUsage({ page: 1, pageSize: 50, channel: 'channel2' });
 
@@ -234,7 +247,11 @@ describe('fetchModelUsage', () => {
 
 describe('fetchIdentityUsage', () => {
   it('kinds 逗号连接进 query；{ items } 响应映射成数组，不分页', async () => {
-    stubLedgerFetch(200, { items: [identityUsageWire] });
+    // 替身缺省查近 7 天（since 缺省 now-7d）：window_start 取相对当前时刻，避免测试随日期漂移失效
+    reseed(api.identities, {
+      ...identityUsageWire,
+      window_start: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+    });
 
     const rows = await fetchIdentityUsage({ identityId: 'seat-001', kinds: ['daily', 'weekly'] });
 
@@ -260,7 +277,7 @@ describe('fetchIdentityUsage', () => {
 
 describe('fetchReconciliation', () => {
   it('对账计数列转成数字、数值列保持字符串；channel 为 null 保留 null', async () => {
-    stubLedgerFetch(200, { items: [reconciliationWire], total: 1, page: 1, page_size: 20 });
+    reseed(api.reconQuotaDiff, { ...reconciliationWire });
 
     const result = await fetchReconciliation({ reportType: 'quota_diff', page: 1, pageSize: 20 });
 
@@ -294,32 +311,38 @@ describe('fetchReconciliation', () => {
 
 describe('错误响应', () => {
   it('400 invalid_page_size 抛 AdminApiError 且带该错误码与关联 ID', async () => {
-    stubLedgerFetch(400, {
-      error: {
-        code: 'invalid_page_size',
-        message: 'page_size must be between 1 and 100',
-        request_id: 'req_x',
-      },
-    });
-
+    // page_size 超上限由替身按 seat-ledger 分页规则拒绝（400 invalid_page_size）
     await expect(fetchAttempts({ page: 1, pageSize: 200 })).rejects.toBeInstanceOf(AdminApiError);
     await expect(fetchAttempts({ page: 1, pageSize: 200 })).rejects.toMatchObject({
       status: 400,
       code: 'invalid_page_size',
-      requestId: 'req_x',
+      requestId: expect.stringMatching(/^req_fake_/),
     });
   });
 
   it('401 admin_auth_required 联动清凭证，回到重新输入', async () => {
-    stubLedgerFetch(401, {
-      error: { code: 'admin_auth_required', message: 'admin credentials required', request_id: 'req_y' },
-    });
+    // 不是 ADMIN_TOKEN/OPS_TOKEN 的 token：替身按台账面语义回 401 admin_auth_required
+    setAdminToken('not-a-valid-token');
 
     await expect(fetchModelUsage({ page: 1, pageSize: 20 })).rejects.toMatchObject({
       status: 401,
       code: 'admin_auth_required',
     });
     expect(getAdminToken()).toBeNull();
+  });
+
+  it('错误 token 调 fetchAttempts 后 getAdminSession 回到未输入态（台账 401 必须清凭证）', async () => {
+    setAdminToken('totally-wrong-token');
+
+    // 只调一次：401 后凭证已被清除，再调只会抛 AdminTokenRequiredError
+    const failure = await fetchAttempts({ page: 1, pageSize: 20 }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AdminApiError);
+    expect(failure).toMatchObject({
+      status: 401,
+      code: 'admin_auth_required',
+    });
+    // 401 后凭证已从会话清除，页面回到重新输入
+    expect(getAdminSession().hasToken).toBe(false);
   });
 });
 
