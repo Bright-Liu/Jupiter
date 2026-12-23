@@ -1,0 +1,14 @@
+# BuildKit 按 Dockerfile 路径自动加载本文件（deploy/docker/web-console.Dockerfile
+# → deploy/docker/web-console.Dockerfile.dockerignore），把仓库根 context 裁剪到
+# 根 workspace 安装与 console 构建实际需要的路径。
+**
+!package.json
+!package-lock.json
+!shared/contracts/package.json
+!shared/contracts/tsconfig.json
+!shared/contracts/src/**
+!web/console/package.json
+!web/console/tsconfig.json
+!web/console/vite.config.ts
+!web/console/index.html
+!web/console/src/**
