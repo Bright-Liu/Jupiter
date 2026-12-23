@@ -1,14 +1,16 @@
-import type { Channel1LedgerEvent, Channel2LedgerEvent } from '@jupiter/contracts';
+import type { Channel1LedgerEvent, Channel2LedgerEvent, LedgerEvent } from '@jupiter/contracts';
 
-import type { IdentityAggregateRow, LedgerPageData, ReconciliationRow } from '../../api/index.js';
-import { registerLedgerMockDatasets, registerMock } from '../../api/index.js';
+import type { IdentityAggregateRow, ReconciliationRow } from '../../api/index.js';
+import { registerLedgerMockDatasets } from '../../api/index.js';
 
 /**
  * 台账页 fixtures。
  *
  * events 直接采用 contracts 台账事件类型（Channel1/Channel2 判别联合），
  * test/ledger.test.ts 会用 contracts 的 ledgerEventSchema 校验本文件，
- * 保证 fixtures 与跨服务契约不漂移。
+ * 保证 fixtures 与跨服务契约不漂移。台账分页数据集（ledger:attempts、
+ * ledger:models）由 events 派生，聚合数据集用文件尾部的 IDENTITY/RECON
+ * fixtures；页面取数走数据集（LedgerPage → useDataset），没有整页 loader。
  */
 
 /** 通道二事件（一次上游尝试一条，换号另记一条）。 */
@@ -100,7 +102,8 @@ const ch1 = (overrides: Ch1Overrides): Channel1LedgerEvent => ({
   usage: { query_count: 1 },
 });
 
-export const LEDGER: LedgerPageData = {
+/** 台账事件 fixtures：contracts 台账事件数组，派生台账分页数据集的行。 */
+export const LEDGER: { events: LedgerEvent[] } = {
   events: [
     ch2({}),
     ch2({
@@ -125,47 +128,12 @@ export const LEDGER: LedgerPageData = {
       result: { status: 'failed', error_class: 'model_not_allowed', first_chunk_ms: null, total_ms: 200 },
     }),
   ],
-  byModel: [
-    { model: 'agy-gemini-4-carbon', turns: 8412, tokens: '182.4M', sharePct: 71, usd: '$68.4' },
-    { model: 'agy-gemini-4-hydrogen', turns: 5102, tokens: '48.2M', sharePct: 19, usd: '$12.1' },
-    { model: 'agy-gemini-4-neon', turns: 1203, tokens: '26.6M', sharePct: 10, usd: '$15.9' },
-  ],
-  byCaller: [
-    { callerId: 'caller-jiujiang', turns: 10204, tokens: '201.8M', sharePct: '79%', limit: '600 RPM / 40 并发' },
-    { callerId: 'caller-research', turns: 3901, tokens: '55.4M', sharePct: '21%', limit: '120 RPM / 8 并发' },
-  ],
-  bySeat: [
-    { identityId: 'seat-0187', period: '本周', turns: 214, tokens: '4.1M', usd: '$6.92', sharePct: 92, duration: '2h 14m', exitReason: '在岗' },
-    { identityId: 'seat-0203', period: '本周', turns: 198, tokens: '4.5M', usd: '$7.50', sharePct: 100, duration: '2h 31m', exitReason: '用完 A' },
-    { identityId: 'seat-0091', period: '本周', turns: 231, tokens: '4.4M', usd: '$7.50', sharePct: 100, duration: '2h 05m', exitReason: '用完 A' },
-    { identityId: 'seat-0104', period: '上周', turns: 224, tokens: '4.3M', usd: '$7.50', sharePct: 100, duration: '2h 20m', exitReason: '用完 A' },
-  ],
-  reconcile: {
-    official: [
-      ['坐席台账合计（通道二折额度）', '$96.40'],
-      ['Google 推理日志（Metadata logging）', '$97.10'],
-      ['官方 agy -p /usage 累计扣减', '$96.85'],
-      ['偏差', '0.7%（阈值内）'],
-    ],
-    newapi: [
-      { callerId: 'caller-jiujiang', channelReq: 842, received: 839, diff: '3（超时未达）' },
-      { callerId: 'caller-research', channelReq: 301, received: 301, diff: '0' },
-    ],
-  },
-  pricing: [
-    { model: 'agy-gemini-4-carbon', prompt: '$1.25', candidates: '$10.00', thoughts: '$10.00', cached: '$0.125', source: 'E3 占位' },
-    { model: 'agy-gemini-4-hydrogen', prompt: '$0.30', candidates: '$2.50', thoughts: '$2.50', cached: '$0.03', source: 'E3 占位' },
-    { model: 'agy-gemini-4-neon', prompt: '$0.15', candidates: '$1.20', thoughts: '$1.20', cached: '$0.015', source: 'E3 占位' },
-  ],
 };
-
-registerMock('ledger', async () => LEDGER);
 
 // ---------- 台账数据集 fixtures（add-console-ledger-live task 5） ----------
 //
-// 旧静态字段（byModel/byCaller/bySeat/reconcile/pricing）保留到 LedgerPage
-// 改造为数据集取数为止（task 8 统一清理）；分页数据集的行由此处的聚合
-// fixtures 提供，取数与过滤语义在 api/ledger-mock.ts 里模拟服务端行为。
+// 聚合与对账数据集的行 fixtures；分页数据集的取数与过滤语义在
+// api/ledger-mock.ts 里模拟服务端行为。
 
 /**
  * 坐席身份用量聚合 fixtures：与 LEDGER.events 同一世界（seat-0187/0211/0203/0240，

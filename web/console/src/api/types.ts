@@ -4,10 +4,10 @@
  * api/ 只定义类型与取数管道；mock 实现由各页面目录提供并注册（fixtures 在
  * pages/<页>/ 内自持，api/ 目录在骨架任务后冻结）。类型对齐 shared/contracts：
  * - 坐席身份状态用 IdentityState（七态枚举）与 IDENTITY_STATE_LABELS 展示名；
- * - 台账与请求监控的记录行直接用 LedgerEvent（channel1/channel2 判别联合）；
+ * - 台账与请求监控的明细行走台账数据集类型（AttemptRow 等，见文件尾部）；
  * - 错误提示语义用错误码目录（error-codes）。
  */
-import type { IdentityState, LedgerEvent } from '@jupiter/contracts';
+import type { IdentityState } from '@jupiter/contracts';
 
 /** 徽标配色（对应原型 .b-* class）。 */
 export type BadgeTone = 'cold' | 'warm' | 'busy' | 'cool' | 'frozen' | 'reserve' | 'cd' | 'locked';
@@ -238,65 +238,7 @@ export interface ChannelsData {
   paygEnabled: boolean;
 }
 
-// ---------- 台账 ----------
-
-export interface ByModelRow {
-  model: string;
-  turns: number;
-  tokens: string;
-  sharePct: number;
-  usd: string;
-}
-
-export interface ByCallerRow {
-  callerId: string;
-  turns: number;
-  tokens: string;
-  sharePct: string;
-  limit: string;
-}
-
-export interface BySeatRow {
-  identityId: string;
-  period: string;
-  turns: number;
-  tokens: string;
-  usd: string;
-  /** 占周上限百分比（0-100）。 */
-  sharePct: number;
-  duration: string;
-  exitReason: string;
-}
-
-export interface LedgerPageData {
-  /** 上游请求台账：直接使用 contracts 台账事件类型。 */
-  events: LedgerEvent[];
-  byModel: ByModelRow[];
-  byCaller: ByCallerRow[];
-  /** 按坐席身份聚合（轮换策略核心视图）。 */
-  bySeat: BySeatRow[];
-  reconcile: {
-    official: [string, string][];
-    newapi: { callerId: string; channelReq: number; received: number; diff: string }[];
-  };
-  pricing: {
-    model: string;
-    prompt: string;
-    candidates: string;
-    thoughts: string;
-    cached: string;
-    source: string;
-  }[];
-}
-
-// ---------- 请求监控 ----------
-
-export interface RequestsPageData {
-  /** 请求级明细：一次上游尝试一条台账事件（contracts 语义）。 */
-  attempts: LedgerEvent[];
-}
-
-// ---------- 告警与熔断 ----------
+// ---------- 台账数据集（add-console-ledger-live） ----------
 
 export interface AlertsData {
   breaker: {
