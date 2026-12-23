@@ -175,8 +175,11 @@ describe('attachLeaseReleaseHooks 租约生命周期', () => {
     await hook(request, reply);
     expect(calls).toContain('metrics.up');
 
-    await hooks.onError(request);
-    await hooks.onResponse(request);
+    const onError = hooks.onError;
+    const onResponse = hooks.onResponse;
+    if (!onError || !onResponse) throw new Error('lifecycle hooks not registered');
+    await onError(request);
+    await onResponse(request);
 
     expect(calls.filter((c) => c === 'concurrency.release')).toHaveLength(1);
     expect(calls.filter((c) => c === 'metrics.down')).toHaveLength(1);
@@ -192,7 +195,9 @@ describe('attachLeaseReleaseHooks 租约生命周期', () => {
     attachLeaseReleaseHooks(app, deps.concurrency, metrics);
 
     const request = stubRequest({ concurrencyLease: undefined });
-    await hooks.onResponse(request);
+    const onResponse = hooks.onResponse;
+    if (!onResponse) throw new Error('lifecycle hooks not registered');
+    await onResponse(request);
 
     expect(calls).toEqual([]);
   });
