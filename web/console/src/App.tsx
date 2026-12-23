@@ -1,4 +1,5 @@
 import { getApiMode } from './api/client.js';
+import { AdminSessionPill } from './api/index.js';
 import { TABS } from './router/route.js';
 import { useHashRoute } from './router/useHashRoute.js';
 import { AlertsPage } from './pages/alerts/AlertsPage.js';
@@ -23,6 +24,7 @@ export function App() {
       <header className="app-header">
         <h1>坐席池化平台 · 管理控制台</h1>
         <span className="pill" data-testid="api-mode">{mode === 'live' ? '数据源 · live' : '数据源 · mock'}</span>
+        {mode === 'live' && <AdminSessionPill />}
         <span className="pill">轮换策略 · 试点</span>
         <span className="pill">3 Pod × 12 槽位</span>
         <span className="right">对照文档：seat_pool_production_design.md</span>

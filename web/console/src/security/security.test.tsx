@@ -7,8 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { App } from '../App.js';
 import { TABS } from '../router/route.js';
 
-import '../pages/callers/data.js';
-import { mockCreateCaller } from '../pages/callers/data.js';
+import { mockCreateCaller, resetMockStore } from '../pages/callers/data.js';
 
 afterEach(() => {
   window.location.hash = '';
@@ -111,21 +110,27 @@ describe('凭证安全', () => {
   });
 
   it('一次性 key 后：列表只显示前缀，明文不出现在页面与存储快照', async () => {
-    const plaintext = mockCreateCaller({
-      callerId: 'caller-sec-check',
-      instanceName: '安全检查',
-      instanceUrl: 'https://sec.example',
-      allowedModels: ['agy-gemini-*'],
-      rpm: 10,
-      concurrency: 2,
-    });
+    resetMockStore();
+    const issued = mockCreateCaller(
+      'caller-sec-check',
+      {
+        displayName: '安全检查',
+        owner: '平台组',
+        modelPatterns: ['agy-gemini-*'],
+        rpmLimit: 10,
+        maxConcurrency: 2,
+        allowedCidrs: [],
+      },
+      {},
+    );
+    const plaintext = issued.secret;
     expect(plaintext).toMatch(/^sk-seat-/);
     window.location.hash = '#tab=callers';
     render(<App />);
     // 等列表加载完成，再断言明文残留
     await screen.findByText('caller-sec-check');
     expect(document.body.textContent).not.toContain(plaintext);
-    // store 只保留尾 4 位前缀（对应真实实现「数据库只存哈希」）
-    expect(screen.getByText(`sk-seat-…${plaintext.slice(-4)}`)).toBeInTheDocument();
+    // store 只保留展示前缀（对应真实实现「数据库只存哈希」）
+    expect(screen.getByText(issued.prefix)).toBeInTheDocument();
   });
 });

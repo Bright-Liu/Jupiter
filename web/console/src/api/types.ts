@@ -327,40 +327,131 @@ export interface AlertsData {
 }
 
 // ---------- 接入方与 APIKey ----------
+//
+// 记录形态对齐 shared/contracts/openapi/admin-api.yaml：snake_case 响应在
+// api/admin-client.ts 转成 camelCase，这里用的就是转换后的字段名。
+// mock 与 live 两种数据源都产出同一组类型，页面只认类型、不认数据源（design.md D3）。
+
+/** key 状态：active 有效，revoked 已吊销。pending-revoke 只在 mock 里出现，表示轮换窗口内待吊销的旧 key。 */
+export type CallerKeyStatus = 'active' | 'pending-revoke' | 'revoked';
 
 export interface CallerKeyRecord {
   keyId: string;
+  /** 展示前缀，如 sk-seat-Ab3dEf9x。不含明文。 */
   prefix: string;
-  status: 'active' | 'pending-revoke' | 'revoked';
-  createdBy: string;
+  status: CallerKeyStatus;
+  /** 创建时间（展示用）。 */
   createdAt: string;
+  /** 最近使用（展示用）。 */
   lastUsed: string;
+  /** 过期时刻（ISO 8601）；null 表示永不过期。 */
+  expiresAt: string | null;
 }
 
 export interface CallerRecord {
   callerId: string;
-  instanceName: string;
-  instanceUrl: string;
+  /** 显示名称（管理 API 字段 display_name）。 */
+  displayName: string;
+  /** 负责人（管理 API 字段 owner）。 */
+  owner: string;
   keys: CallerKeyRecord[];
+  /** 模型授权列表：精确模型名或以 * 结尾的前缀。空列表表示全部拒绝。 */
   allowedModels: string[];
+  /** 每分钟请求数上限（管理 API 字段 rpm_limit）。 */
   rpm: number;
+  /** 并发回合数上限（管理 API 字段 max_concurrency）。 */
   concurrency: number;
-  ipAllowlist?: string;
-  todayRequests: number;
-  rejected429: number;
-  rejected401: number;
-  lastUsed: string;
+  /** 来源 IP 白名单（精确 IP 或 CIDR）。空数组表示不限制。 */
+  allowedCidrs: string[];
   enabled: boolean;
+  /** 最近一次使用时间（展示用）；名下 key 从未使用时为 undefined。 */
+  lastUsed?: string;
+  /** 仅 mock 演示用：New API 实例地址。管理 API 没有这个字段。 */
+  instanceUrl?: string;
+  /**
+   * 以下三个是流量指标，管理 API 不提供。live 模式下为 undefined，
+   * 页面显示占位而不伪造数字，待台账 change 接线后补齐。
+   */
+  todayRequests?: number;
+  rejected429?: number;
+  rejected401?: number;
+}
+
+/** 管理操作审计事件（管理 API GET /admin/v1/audit 的一行）。 */
+export interface AdminAuditRecord {
+  auditId: string;
+  /** 操作者标识（角色加 token 摘要前 8 位），不含凭证本体。 */
+  actor: string;
+  actorRole: string;
+  /** 已知取值：caller.create、caller.update、key.create、key.revoke。 */
+  action: string;
+  callerId: string | null;
+  keyId: string | null;
+  correlationId: string | null;
+  sourceIp: string | null;
+  createdAt: string;
 }
 
 export interface CallersPageData {
-  stats: { instances: number; activeKeys: number; todayRequests: number; rejected: number };
+  stats: {
+    instances: number;
+    activeKeys: number;
+    /** 今日上游请求数；管理 API 不提供时为 undefined。 */
+    todayRequests?: number;
+    /** 因接入方限流或鉴权被拒的请求数；管理 API 不提供时为 undefined。 */
+    rejected?: number;
+  };
   callers: CallerRecord[];
+  /**
+   * 管理操作审计。live 且 admin 角色时为事件列表；live 且 ops 角色时为 null，
+   * 因为审计查询仅 admin 可用；mock 不产生审计，为 undefined。
+   */
+  audit?: AdminAuditRecord[] | null;
 }
 
 /** key 状态中文展示名。 */
-export const CALLER_KEY_STATUS_LABELS: Record<CallerKeyRecord['status'], string> = {
+export const CALLER_KEY_STATUS_LABELS: Record<CallerKeyStatus, string> = {
   active: '有效',
   'pending-revoke': '待吊销',
   revoked: '已吊销',
 };
+
+/** 接入方创建与编辑共用的字段，名称与契约的 CreateCallerInput 一致（camelCase）。 */
+export interface CallerInput {
+  displayName: string;
+  owner: string;
+  modelPatterns: string[];
+  rpmLimit: number;
+  maxConcurrency: number;
+  allowedCidrs: string[];
+}
+
+/** 签发 key 的入参：expiresAt 可省略（永不过期），给出时为带时区的未来时刻。 */
+export interface IssueKeyInput {
+  expiresAt?: string;
+}
+
+/** 签发 key 的一次性结果。secret 只在返回值出现一次，页面只把它渲染进一次性区域。 */
+export interface IssuedKey {
+  keyId: string;
+  prefix: string;
+  secret: string;
+  expiresAt: string | null;
+}
+
+/**
+ * 接入方页的写操作集。mock 与 live 各提供一份实现，页面按当前数据源选用，
+ * 不直接依赖任何一端。
+ */
+export interface CallersActions {
+  /** 创建接入方并生成第一把 key。 */
+  createCaller: (callerId: string, input: CallerInput, key: IssueKeyInput) => Promise<IssuedKey>;
+  /** 编辑接入方的名称、负责人、模型授权、限额与白名单。 */
+  updateCaller: (callerId: string, input: CallerInput) => Promise<void>;
+  /** 启用或停用接入方。停用后该接入方的请求在准入层被拒。 */
+  setCallerEnabled: (callerId: string, enabled: boolean) => Promise<void>;
+  /** 为既有接入方签发一把新 key，即轮换的第一步。 */
+  issueKey: (callerId: string, key: IssueKeyInput) => Promise<IssuedKey>;
+  /** 吊销 key。单向操作，吊销后不可恢复。 */
+  revokeKey: (callerId: string, keyId: string) => Promise<void>;
+}

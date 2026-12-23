@@ -14,6 +14,16 @@ export default defineConfig({
       'node:crypto': fileURLToPath(new URL('./src/shims/node-crypto.ts', import.meta.url)),
     },
   },
+  server: {
+    proxy: {
+      // live 模式本地冒烟：管理 API 与 OpenAI 兼容接口同在 seat-router 进程（缺省 3000 端口）。
+      // dev server 把 /admin/v1 转发过去，浏览器侧按同源相对路径请求即可，避免跨域。
+      '/admin/v1': {
+        target: process.env.SEAT_ROUTER_URL ?? 'http://127.0.0.1:3000',
+        changeOrigin: true,
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

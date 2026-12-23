@@ -12,11 +12,19 @@ export function getApiMode(): ApiMode {
   return import.meta.env.VITE_API_MODE === 'live' ? 'live' : 'mock';
 }
 
-/** 页面数据加载结果：ready 带数据；not_ready 带原因；loading 中间态。 */
+/**
+ * 页面不可用的原因分类：
+ * - backend：后端尚未接线，只可能出现在 live 模式；
+ * - auth：缺少或丢失管理员凭证，页面改为渲染 token 输入；
+ * - request：管理 API 请求失败或响应不符契约。
+ */
+export type PageUnavailableCause = 'backend' | 'auth' | 'request';
+
+/** 页面数据加载结果：ready 带数据；not_ready 带原因分类与说明；loading 中间态。 */
 export type PageResult<T> =
   | { status: 'loading' }
   | { status: 'ready'; data: T }
-  | { status: 'not_ready'; reason: string };
+  | { status: 'not_ready'; cause: PageUnavailableCause; reason: string };
 
 export async function loadPageData<T>(key: PageKey): Promise<T> {
   if (getApiMode() === 'live') {

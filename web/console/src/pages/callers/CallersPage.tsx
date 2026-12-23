@@ -1,103 +1,139 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import {
-  CALLER_KEY_STATUS_LABELS,
+  AdminTokenPrompt,
+  CallerCreatedKeyFailedError,
   NotReadyPlaceholder,
+  describeAdminError,
+  getApiMode,
+  liveCallersActions,
+  useAdminSession,
   usePageData,
+  type CallersActions,
   type CallersPageData,
-  type CallerKeyRecord,
   type CallerRecord,
+  type IssuedKey,
 } from '../../api/index.js';
 import { PaginatedTable, type Column } from '../../pagination/index.js';
 import { SubviewNav, type PageProps } from '../../router/SubviewNav.js';
 
+import { CallerForm, type CallerFormMode } from './CallerForm.js';
+import { mockCallersActions } from './data.js';
+import { KeyAuditTables } from './KeyTables.js';
+import { OnboardDoc } from './OnboardDoc.js';
 import {
-  mockCreateCaller,
-  mockRevokeKey,
-  mockRotateKey,
-  mockSetCallerEnabled,
-  mockUpdateCaller,
-} from './data.js';
+  EMPTY_FORM,
+  formFromCaller,
+  parseExpiry,
+  toCallerInput,
+  validateCallerForm,
+  type CallerFormState,
+} from './form.js';
 
-type Role = 'admin' | 'ops';
+/**
+ * 接入方与 APIKey 页（task 2.1、2.2）：接入方列表、创建与轮换 APIKey、New API 接入说明。
+ *
+ * 数据源按 VITE_API_MODE 二选一：mock 用本目录注册的 fixtures 与 mockCallersActions，
+ * live 用管理 API 的 liveCallersActions；两者实现同一组类型与 CallersActions，
+ * 页面组件不区分数据源。live 模式下未输入凭证时由 usePageData 得到 auth 原因，
+ * 页面改为渲染 token 输入。
+ */
 
-interface FormState {
-  callerId: string;
-  instanceName: string;
-  instanceUrl: string;
-  channels: { ch1: boolean; ch2: boolean };
-  rpm: string;
-  concurrency: string;
-  ipAllowlist: string;
+/** 按当前模式取写操作集。 */
+function useCallersActions(): CallersActions {
+  return getApiMode() === 'live' ? liveCallersActions : mockCallersActions;
 }
 
-const EMPTY_FORM: FormState = {
-  callerId: '',
-  instanceName: '',
-  instanceUrl: '',
-  channels: { ch1: true, ch2: true },
-  rpm: '120',
-  concurrency: '8',
-  ipAllowlist: '',
-};
+function StatCard({ num, sub }: { num: string; sub: string }) {
+  return (
+    <div className="card stat">
+      <div className="num">{num}</div>
+      <div className="sub">{sub}</div>
+    </div>
+  );
+}
 
 const callerColumns = (
-  role: Role,
+  canWrite: boolean,
+  busy: boolean,
   onEdit: (c: CallerRecord) => void,
-  onToggle: (c: CallerRecord) => void,
   onRotate: (c: CallerRecord) => void,
-  onRevoke: (c: CallerRecord, keyId: string) => void,
+  onToggle: (c: CallerRecord) => void,
+  onRevokeKey: (c: CallerRecord, keyId: string) => void,
 ): Column<CallerRecord>[] => [
   { key: 'callerId', header: 'caller_id', cellClass: 'mono' },
   {
     key: 'instance',
-    header: 'New API 实例',
+    header: '显示名称 / 负责人',
     render: (c) => (
       <>
-        {c.instanceName}
+        {c.displayName}
         <br />
-        <span className="note" style={{ margin: 0 }}>{c.instanceUrl}</span>
+        <span className="note" style={{ margin: 0 }}>{c.owner}</span>
       </>
     ),
   },
   {
     key: 'keys',
     header: 'APIKey',
+    render: (c) => {
+      const shown = c.keys.filter((k) => k.status !== 'revoked');
+      if (shown.length === 0) return '—';
+      return (
+        <span className="mono">
+          {shown.map((k) => (
+            <div key={k.keyId}>{k.prefix}</div>
+          ))}
+        </span>
+      );
+    },
+  },
+  {
+    key: 'models',
+    header: '允许模型',
     render: (c) => (
       <span className="mono">
-        {c.keys.filter((k) => k.status !== 'revoked').map((k) => k.prefix).join('<br />') || '—'}
+        {c.allowedModels.length === 0 ? '—' : c.allowedModels.map((m) => <div key={m}>{m}</div>)}
       </span>
     ),
   },
-  { key: 'models', header: '允许模型', render: (c) => <span className="mono">{c.allowedModels.join('<br />')}</span> },
   { key: 'limits', header: 'RPM / 并发', render: (c) => <span className="mono">{c.rpm} / {c.concurrency}</span> },
-  { key: 'today', header: '今日请求', cellClass: 'mono' },
-  { key: 'reject', header: '429 / 401', render: (c) => <span className="mono">{c.rejected429} / {c.rejected401}</span> },
-  { key: 'lastUsed', header: '最近使用' },
+  {
+    key: 'today',
+    header: '今日请求',
+    render: (c) => (c.todayRequests === undefined ? '—' : c.todayRequests.toLocaleString()),
+  },
+  {
+    key: 'reject',
+    header: '429 / 401',
+    cellClass: 'mono',
+    render: (c) =>
+      c.rejected429 === undefined || c.rejected401 === undefined ? '—' : `${c.rejected429} / ${c.rejected401}`,
+  },
+  { key: 'lastUsed', header: '最近使用', render: (c) => c.lastUsed ?? '从未' },
   {
     key: 'status',
     header: '状态',
     render: (c) =>
-      c.enabled ? (
-        <span className="badge b-warm">启用</span>
-      ) : (
-        <span className="badge b-cold">已停用</span>
-      ),
+      c.enabled ? <span className="badge b-warm">启用</span> : <span className="badge b-cold">已停用</span>,
   },
   {
     key: 'actions',
     header: '动作',
     render: (c) => {
-      if (role === 'ops') return <span className="note" style={{ margin: 0 }}>只读</span>;
+      // ops 只读是展示层优化，服务端权限始终是权威
+      if (!canWrite) return <span className="note" style={{ margin: 0 }}>只读</span>;
       const pendingKey = c.keys.find((k) => k.status === 'pending-revoke');
       return (
         <>
-          <button type="button" className="btn sm" onClick={() => onEdit(c)}>编辑</button>{' '}
+          <button type="button" className="btn sm" disabled={busy} onClick={() => onEdit(c)}>编辑</button>{' '}
           {pendingKey && (
-            <button type="button" className="btn sm" onClick={() => onRevoke(c, pendingKey.keyId)}>吊销旧 key</button>
+            <button type="button" className="btn sm" disabled={busy} onClick={() => onRevokeKey(c, pendingKey.keyId)}>
+              吊销旧 key
+            </button>
           )}{' '}
-          <button type="button" className="btn sm" onClick={() => onRotate(c)}>轮换</button>{' '}
-          <button type="button" className="btn sm" onClick={() => onToggle(c)}>
+          <button type="button" className="btn sm" disabled={busy} onClick={() => onRotate(c)}>轮换</button>{' '}
+          <button type="button" className="btn sm" disabled={busy} onClick={() => onToggle(c)}>
             {c.enabled ? '停用' : '启用'}
           </button>
         </>
@@ -106,130 +142,201 @@ const callerColumns = (
   },
 ];
 
-type AuditRow = { callerId: string; key: CallerKeyRecord };
-const auditColumns: Column<AuditRow>[] = [
-  { key: 'callerId', header: 'caller_id', cellClass: 'mono' },
-  { key: 'keyId', header: 'key 标识', render: (r) => <span className="mono">{r.key.keyId}</span> },
-  { key: 'prefix', header: '前缀', render: (r) => <span className="mono">{r.key.prefix}</span> },
-  { key: 'createdBy', header: '创建人' },
-  { key: 'createdAt', header: '创建时间', cellClass: 'mono' },
-  { key: 'lastUsed', header: '最近使用' },
-  { key: 'status', header: '状态', render: (r) => <span className="badge b-cool">{CALLER_KEY_STATUS_LABELS[r.key.status]}</span> },
-];
-
-/** 一次性 key 结果区域（design.md D5）：明文只在这里渲染，关闭即清除组件状态。 */
-function OneTimeKeyArea({ plaintext, onClose }: { plaintext: string; onClose: () => void }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(plaintext);
-      setCopied(true);
-    } catch {
-      // 无 Clipboard 权限时允许手动选择复制
-      setCopied(false);
-    }
-  };
-  return (
-    <div className="onetime" style={{ marginTop: 12 }} data-testid="one-time-key">
-      <b>APIKey 只显示这一次</b>
-      <div className="keyval">{plaintext}</div>
-      <button type="button" className="btn pri sm" onClick={copy}>复制</button>{' '}
-      {copied && <span className="note" style={{ margin: 0 }}>已复制到剪贴板</span>}{' '}
-      <button type="button" className="btn sm" onClick={onClose}>我已保存，关闭</button>
-      <div className="note">关闭后无法再次查看；数据库只存哈希。请立即把它配置到 New API 渠道。</div>
-    </div>
-  );
+/** 一次性 key 的明文只属于当前所在的子视图：离开后不可再查看。 */
+function useClearIssuedKeyOnLeave(current: string, clear: () => void): void {
+  useEffect(() => {
+    if (current !== 'request') clear();
+  }, [current, clear]);
 }
 
 /** 接入方与 APIKey 页三子视图：接入方列表、创建与轮换 APIKey、New API 接入说明。 */
 export function CallersPage({ view, navigate }: PageProps) {
-  const [role, setRole] = useState<Role>('admin');
+  const current = view ?? 'me';
+  const actions = useCallersActions();
+  const isMock = getApiMode() === 'mock';
+  const session = useAdminSession();
+
+  const [mockRole, setMockRole] = useState<'admin' | 'ops'>('admin');
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
   const [version, setVersion] = useState(0);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState<FormState>(EMPTY_FORM);
-  const [oneTimeKey, setOneTimeKey] = useState<string | null>(null);
+  const [formMode, setFormMode] = useState<CallerFormMode>('create');
+  const [targetId, setTargetId] = useState<string | null>(null);
+  const [form, setForm] = useState<CallerFormState>(EMPTY_FORM);
+  const [expiry, setExpiry] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [issuedKey, setIssuedKey] = useState<IssuedKey | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  const result = usePageData<CallersPageData>('callers', version);
+  const clearIssuedKey = () => setIssuedKey(null);
+  useClearIssuedKeyOnLeave(current, clearIssuedKey);
+
+  // 凭证的设置与清除（credentialVersion 部分）与页面内写操作后的重取（version 部分）都会触发重新加载；
+  // 降级为只读不改变 credentialVersion，不触发重取
+  const result = usePageData<CallersPageData>('callers', `${session.credentialVersion}.${version}`);
+  const canWrite = isMock ? mockRole === 'admin' : session.role === 'admin';
+  const refresh = () => setVersion((v) => v + 1);
+
+  const resetForm = () => {
+    setFormMode('create');
+    setTargetId(null);
+    setForm(EMPTY_FORM);
+    setExpiry('');
+    setIssuedKey(null);
+    setFormError(null);
+  };
+
+  const startCreate = () => {
+    resetForm();
+    navigate('callers', 'request');
+  };
+
+  const startEdit = (c: CallerRecord) => {
+    setFormMode('edit');
+    setTargetId(c.callerId);
+    setForm(formFromCaller(c));
+    setExpiry('');
+    setIssuedKey(null);
+    setFormError(null);
+    navigate('callers', 'request');
+  };
+
+  const startRotate = (c: CallerRecord) => {
+    setFormMode('rotate');
+    setTargetId(c.callerId);
+    setForm(EMPTY_FORM);
+    setExpiry('');
+    setIssuedKey(null);
+    setFormError(null);
+    navigate('callers', 'request');
+  };
+
+  /** 列表动作（启停、吊销旧 key）：失败提示挂在列表视图。 */
+  const runListAction = (job: () => Promise<void>) => {
+    if (busy) return;
+    setActionError(null);
+    setBusy(true);
+    job().then(
+      () => {
+        setBusy(false);
+        refresh();
+      },
+      (err: unknown) => {
+        setBusy(false);
+        setActionError(describeAdminError(err));
+      },
+    );
+  };
+
+  const submitForm = () => {
+    if (busy) return;
+    setFormError(null);
+    // 轮换只签 key，不涉及接入方字段；创建与编辑才做表单校验
+    if (formMode !== 'rotate') {
+      const check = validateCallerForm(form, { requireCallerId: formMode === 'create' });
+      if (!check.ok) {
+        setFormError(check.error);
+        return;
+      }
+    }
+    let expiresAt: string | undefined;
+    if (formMode !== 'edit') {
+      const expiryCheck = parseExpiry(expiry);
+      if (!expiryCheck.ok) {
+        setFormError(expiryCheck.error);
+        return;
+      }
+      expiresAt = expiryCheck.expiresAt;
+    }
+    const input = toCallerInput(form);
+    const keyInput = expiresAt === undefined ? {} : { expiresAt };
+    setBusy(true);
+    const finish = (issued: IssuedKey | null) => {
+      setBusy(false);
+      if (issued !== null) setIssuedKey(issued);
+      if (formMode === 'edit') {
+        setFormMode('create');
+        setTargetId(null);
+        setForm(EMPTY_FORM);
+        setExpiry('');
+      } else if (formMode === 'create') {
+        setForm(EMPTY_FORM);
+        setExpiry('');
+      }
+      refresh();
+    };
+    const fail = (err: unknown) => {
+      setBusy(false);
+      if (err instanceof CallerCreatedKeyFailedError) {
+        setFormError(`${describeAdminError(err.cause)}；接入方 ${err.callerId} 已创建，请稍后用「轮换」补发 key`);
+        // 接入方已落库：重取让列表与密钥表反映服务端真实状态
+        refresh();
+      } else {
+        setFormError(describeAdminError(err));
+      }
+    };
+    if (formMode === 'edit' && targetId !== null) {
+      actions.updateCaller(targetId, input).then(() => finish(null), fail);
+    } else if (formMode === 'create') {
+      actions.createCaller(form.callerId.trim(), input, keyInput).then(finish, fail);
+    } else if (formMode === 'rotate' && targetId !== null) {
+      actions.issueKey(targetId, keyInput).then(finish, fail);
+    }
+  };
+
+  const subnav = <SubviewNav tab="callers" active={current} onSelect={(v) => navigate('callers', v)} />;
+
+  if (current === 'onboard') {
+    // 接入说明是静态文档，不依赖管理 API，没有凭证也能查看
+    return (
+      <>
+        {subnav}
+        <OnboardDoc />
+      </>
+    );
+  }
+
   if (result.status === 'not_ready') {
-    return <NotReadyPlaceholder page="接入方与 APIKey" reason={result.reason} />;
+    if (result.cause === 'auth') {
+      return (
+        <>
+          {subnav}
+          <AdminTokenPrompt reason={session.rejection ?? result.reason} />
+        </>
+      );
+    }
+    if (result.cause === 'backend') {
+      return <NotReadyPlaceholder page="接入方与 APIKey" reason={result.reason} />;
+    }
+    return (
+      <>
+        {subnav}
+        <div className="critbox" role="alert">{result.reason}</div>
+        <div style={{ marginTop: 10 }}>
+          <button type="button" className="btn" onClick={refresh}>重试</button>
+        </div>
+      </>
+    );
   }
   if (result.status === 'loading') {
-    return <div className="note">加载中…</div>;
+    return (
+      <>
+        {subnav}
+        <div className="note">加载中…</div>
+      </>
+    );
   }
-  const d = result.data;
-  const current = view ?? 'me';
-  const canWrite = role === 'admin';
 
+  const d = result.data;
   const callers = d.callers.filter((c) => {
     if (statusFilter === 'enabled') return c.enabled;
     if (statusFilter === 'disabled') return !c.enabled;
     return true;
   });
 
-  const startEdit = (c: CallerRecord) => {
-    setEditingId(c.callerId);
-    setForm({
-      callerId: c.callerId,
-      instanceName: c.instanceName,
-      instanceUrl: c.instanceUrl,
-      channels: {
-        ch1: c.allowedModels.some((m) => m.startsWith('ge-assistant')),
-        ch2: c.allowedModels.some((m) => m.startsWith('agy-gemini')),
-      },
-      rpm: String(c.rpm),
-      concurrency: String(c.concurrency),
-      ipAllowlist: c.ipAllowlist ?? '',
-    });
-    navigate('callers', 'request');
-  };
-
-  const submitForm = () => {
-    setFormError(null);
-    const models = [
-      ...(form.channels.ch2 ? ['agy-gemini-*'] : []),
-      ...(form.channels.ch1 ? ['ge-assistant-*'] : []),
-    ];
-    if (!form.callerId.trim()) {
-      setFormError('caller_id 必填');
-      return;
-    }
-    try {
-      if (editingId) {
-        mockUpdateCaller(editingId, {
-          instanceName: form.instanceName,
-          instanceUrl: form.instanceUrl,
-          allowedModels: models,
-          rpm: Number(form.rpm) || 0,
-          concurrency: Number(form.concurrency) || 0,
-          ipAllowlist: form.ipAllowlist || undefined,
-        });
-        setEditingId(null);
-        setForm(EMPTY_FORM);
-      } else {
-        const key = mockCreateCaller({
-          callerId: form.callerId.trim(),
-          instanceName: form.instanceName,
-          instanceUrl: form.instanceUrl,
-          allowedModels: models,
-          rpm: Number(form.rpm) || 0,
-          concurrency: Number(form.concurrency) || 0,
-          ipAllowlist: form.ipAllowlist || undefined,
-        });
-        setOneTimeKey(key);
-      }
-      setVersion((v) => v + 1);
-    } catch (e) {
-      setFormError(e instanceof Error ? e.message : '操作失败');
-    }
-  };
-
-  const auditRows: AuditRow[] = d.callers.flatMap((c) => c.keys.map((k) => ({ callerId: c.callerId, key: k })));
-
   return (
     <>
-      <SubviewNav tab="callers" active={current} onSelect={(v) => navigate('callers', v)} />
+      {subnav}
 
       {current === 'me' && (
         <div>
@@ -237,23 +344,32 @@ export function CallersPage({ view, navigate }: PageProps) {
             接入方列表 <span className="ref">每个 New API 实例是一个 caller · 不是员工账号</span>
           </h2>
           <div className="toolbar">
-            <span style={{ color: 'var(--muted)' }}>角色（mock 演示）</span>
-            <div className="seg" role="group" aria-label="角色切换">
-              <button type="button" className={role === 'admin' ? 'active' : ''} onClick={() => setRole('admin')}>admin</button>
-              <button type="button" className={role === 'ops' ? 'active' : ''} onClick={() => setRole('ops')}>ops</button>
-            </div>
+            {isMock && (
+              <>
+                <span style={{ color: 'var(--muted)' }}>角色（mock 演示）</span>
+                <div className="seg" role="group" aria-label="角色切换">
+                  <button type="button" className={mockRole === 'admin' ? 'active' : ''} onClick={() => setMockRole('admin')}>admin</button>
+                  <button type="button" className={mockRole === 'ops' ? 'active' : ''} onClick={() => setMockRole('ops')}>ops</button>
+                </div>
+              </>
+            )}
             <span className="sp" />
             {canWrite && (
-              <button type="button" className="btn pri" onClick={() => { setEditingId(null); setForm(EMPTY_FORM); navigate('callers', 'request'); }}>
-                + 登记 New API 实例
-              </button>
+              <button type="button" className="btn pri" onClick={startCreate}>+ 登记 New API 实例</button>
             )}
           </div>
+          {actionError && <div className="critbox" role="alert" style={{ marginTop: 10 }}>{actionError}</div>}
           <div className="grid g4">
-            <div className="card stat"><div className="num">{d.stats.instances}</div><div className="sub">已接入 New API 实例</div></div>
-            <div className="card stat"><div className="num">{d.stats.activeKeys}</div><div className="sub">有效 APIKey（含轮换双 key）</div></div>
-            <div className="card stat"><div className="num">{d.stats.todayRequests.toLocaleString()}</div><div className="sub">今日上游请求</div></div>
-            <div className="card stat"><div className="num">{d.stats.rejected}</div><div className="sub">因接入方限流或鉴权被拒的请求</div></div>
+            <StatCard num={String(d.stats.instances)} sub="已接入 New API 实例" />
+            <StatCard num={String(d.stats.activeKeys)} sub="有效 APIKey（含轮换双 key）" />
+            <StatCard
+              num={d.stats.todayRequests === undefined ? '—' : d.stats.todayRequests.toLocaleString()}
+              sub="今日上游请求"
+            />
+            <StatCard
+              num={d.stats.rejected === undefined ? '—' : String(d.stats.rejected)}
+              sub="因接入方限流或鉴权被拒的请求"
+            />
           </div>
           <div className="toolbar" style={{ marginTop: 14 }}>
             {([
@@ -276,11 +392,12 @@ export function CallersPage({ view, navigate }: PageProps) {
           <div className="card">
             <PaginatedTable
               columns={callerColumns(
-                role,
+                canWrite,
+                busy,
                 startEdit,
-                (c) => { mockSetCallerEnabled(c.callerId, !c.enabled); setVersion((v) => v + 1); },
-                (c) => { setOneTimeKey(mockRotateKey(c.callerId)); setVersion((v) => v + 1); navigate('callers', 'request'); },
-                (c, keyId) => { mockRevokeKey(c.callerId, keyId); setVersion((v) => v + 1); },
+                startRotate,
+                (c) => runListAction(() => actions.setCallerEnabled(c.callerId, !c.enabled)),
+                (c, keyId) => runListAction(() => actions.revokeKey(c.callerId, keyId)),
               )}
               rows={callers}
               getRowKey={(c) => c.callerId}
@@ -302,73 +419,25 @@ export function CallersPage({ view, navigate }: PageProps) {
           </h2>
           {!canWrite && (
             <div className="warnbox">
-              当前角色为 ops（只读）：创建、编辑、轮换与吊销操作已禁用。服务端权限始终是权威，此处仅为展示层优化。
+              当前凭证是 ops 只读角色：创建、编辑、轮换与吊销操作已禁用。服务端权限始终是权威，此处仅为展示层优化。
             </div>
           )}
+          {formError && <div className="critbox" role="alert" style={{ marginTop: 10 }}>{formError}</div>}
           <div className="grid g2even" style={{ marginTop: 12 }}>
-            <div className="card">
-              <h3>{editingId ? `编辑接入方 · ${editingId}` : '登记接入方'}</h3>
-              <div className="fieldrow">
-                <label htmlFor="f-callerId">caller_id</label>
-                <input id="f-callerId" value={form.callerId} disabled={!!editingId || !canWrite}
-                  onChange={(e) => setForm({ ...form, callerId: e.target.value })} placeholder="caller-xxx" />
-              </div>
-              <div className="fieldrow">
-                <label htmlFor="f-instance">实例名称与地址</label>
-                <input id="f-instance" value={form.instanceName ? `${form.instanceName} · ${form.instanceUrl}` : ''}
-                  disabled={!canWrite}
-                  onChange={(e) => {
-                    const [name, url] = e.target.value.split(' · ');
-                    setForm({ ...form, instanceName: name ?? '', instanceUrl: url ?? '' });
-                  }}
-                  placeholder="名称 · https://newapi-xxx.corp.example" />
-              </div>
-              <div className="fieldrow">
-                <label>允许通道</label>
-                <span
-                  role="button"
-                  tabIndex={0}
-                  className={`chip clickable${form.channels.ch2 ? ' on' : ''}`}
-                  onClick={() => canWrite && setForm({ ...form, channels: { ...form.channels, ch2: !form.channels.ch2 } })}
-                  onKeyDown={(e) => e.key === 'Enter' && canWrite && setForm({ ...form, channels: { ...form.channels, ch2: !form.channels.ch2 } })}
-                >
-                  通道二 agy-gemini-*
-                </span>{' '}
-                <span
-                  role="button"
-                  tabIndex={0}
-                  className={`chip clickable${form.channels.ch1 ? ' on' : ''}`}
-                  onClick={() => canWrite && setForm({ ...form, channels: { ...form.channels, ch1: !form.channels.ch1 } })}
-                  onKeyDown={(e) => e.key === 'Enter' && canWrite && setForm({ ...form, channels: { ...form.channels, ch1: !form.channels.ch1 } })}
-                >
-                  通道一 ge-assistant-*
-                </span>
-              </div>
-              <div className="fieldrow">
-                <label htmlFor="f-rpm">RPM 上限</label>
-                <input id="f-rpm" value={form.rpm} disabled={!canWrite} onChange={(e) => setForm({ ...form, rpm: e.target.value })} />
-              </div>
-              <div className="fieldrow">
-                <label htmlFor="f-conc">并发回合上限</label>
-                <input id="f-conc" value={form.concurrency} disabled={!canWrite} onChange={(e) => setForm({ ...form, concurrency: e.target.value })} />
-              </div>
-              <div className="fieldrow">
-                <label htmlFor="f-ip">来源 IP / 网段（可选）</label>
-                <input id="f-ip" value={form.ipAllowlist} disabled={!canWrite}
-                  onChange={(e) => setForm({ ...form, ipAllowlist: e.target.value })} placeholder="10.20.0.0/16，留空表示不限制" />
-              </div>
-              {formError && <div className="critbox" style={{ marginTop: 8 }}>{formError}</div>}
-              <div style={{ marginTop: 10 }}>
-                <button type="button" className="btn pri" disabled={!canWrite} onClick={submitForm}>
-                  {editingId ? '保存编辑' : '生成 APIKey'}
-                </button>{' '}
-                {editingId && (
-                  <button type="button" className="btn" onClick={() => { setEditingId(null); setForm(EMPTY_FORM); }}>取消编辑</button>
-                )}
-                <span className="note" style={{ marginLeft: 8 }}>创建后可继续编辑授权与限额</span>
-              </div>
-              {oneTimeKey && <OneTimeKeyArea plaintext={oneTimeKey} onClose={() => setOneTimeKey(null)} />}
-            </div>
+            <CallerForm
+              mode={formMode}
+              targetId={targetId}
+              form={form}
+              onFormChange={setForm}
+              expiry={expiry}
+              onExpiryChange={setExpiry}
+              canWrite={canWrite}
+              busy={busy}
+              issuedKey={issuedKey}
+              onSubmit={submitForm}
+              onCancel={resetForm}
+              onCloseKey={clearIssuedKey}
+            />
             <div className="card">
               <h3>轮换流程 · 不停服</h3>
               <table>
@@ -387,91 +456,28 @@ export function CallersPage({ view, navigate }: PageProps) {
               </div>
             </div>
           </div>
-          <div className="card" style={{ marginTop: 14 }}>
-            <h3>密钥与审计记录</h3>
-            <PaginatedTable columns={auditColumns} rows={auditRows} getRowKey={(r) => r.callerId + r.key.keyId} ariaLabel="密钥审计分页" />
-          </div>
+          <KeyAuditTables
+            data={d}
+            canWrite={canWrite}
+            busy={busy}
+            onRevoke={(callerId, keyId) => {
+              if (busy) return;
+              setFormError(null);
+              setBusy(true);
+              actions.revokeKey(callerId, keyId).then(
+                () => {
+                  setBusy(false);
+                  refresh();
+                },
+                (err: unknown) => {
+                  setBusy(false);
+                  setFormError(describeAdminError(err));
+                },
+              );
+            }}
+          />
         </div>
       )}
-
-      {current === 'onboard' && <OnboardDoc />}
     </>
-  );
-}
-
-/** New API 接入说明（静态文档）。错误语义使用 contracts 错误码目录。 */
-function OnboardDoc() {
-  return (
-    <div>
-      <h2 style={{ marginTop: 0 }}>
-        New API 接入说明 <span className="ref">员工侧配置不变，这里是网关管理员的渠道配置</span>
-      </h2>
-      <div className="grid g3">
-        <div className="card">
-          <h3>1 · 登记接入方</h3>
-          在「创建与轮换 APIKey」创建 <span className="mono">caller_id</span> 与 APIKey，勾选允许模型，设置 RPM、并发和可选 IP 白名单。
-        </div>
-        <div className="card">
-          <h3>2 · 配置两个渠道</h3>
-          在 New API 分别添加 <span className="mono">ge-assistant-*</span> 与 <span className="mono">agy-gemini-*</span> 渠道，
-          Base URL 指向对应上游，密钥填本项目签发的 APIKey。
-        </div>
-        <div className="card">
-          <h3>3 · 验证与关联</h3>
-          用 New API 的测试功能发一次请求。确认本项目请求监控出现同一调用，并检查响应头{' '}
-          <span className="mono">X-Oneapi-Request-Id</span> 是否写入 New API 的 <span className="mono">upstream_request_id</span>。
-        </div>
-      </div>
-
-      <h2>渠道配置</h2>
-      <pre>{`# 通道二上游（OpenAI 兼容）
-Base URL: https://seat-router.corp.example/v1
-模型: agy-gemini-4-carbon, agy-gemini-4-hydrogen, agy-gemini-4-neon
-密钥: sk-seat-本项目签发的 APIKey
-
-# 通道一上游（OpenAI 兼容）
-Base URL: https://assistant-adapter.corp.example/v1
-模型: ge-assistant-carbon, ge-assistant-hydrogen
-密钥: sk-seat-同一个或另一个接入方 APIKey`}</pre>
-
-      <h2>上游调用示例</h2>
-      <pre>{`curl https://seat-router.corp.example/v1/chat/completions \\
-  -H "Authorization: Bearer $SEAT_UPSTREAM_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"agy-gemini-4-carbon","messages":[{"role":"user","content":"hello"}]}'
-
-# $SEAT_UPSTREAM_KEY 是 New API 接入方密钥，不是员工的 New API 令牌。`}</pre>
-
-      <h2>错误与关联约定</h2>
-      <div className="card kv">
-        <dl>
-          <dt>401</dt>
-          <dd>
-            <span className="mono">caller_api_key_required / caller_api_key_invalid</span>：APIKey 未携带、无效或已吊销。
-          </dd>
-          <dt>403</dt>
-          <dd>
-            <span className="mono">caller_disabled</span> 接入方被停用；<span className="mono">model_not_allowed</span>{' '}
-            该 caller 未获得这个模型的授权；<span className="mono">source_ip_not_allowed</span> 来源不在白名单网段。
-          </dd>
-          <dt>429</dt>
-          <dd>
-            先看 <span className="mono">Retry-After</span>。<span className="mono">caller_rpm_limit_exceeded</span> 与{' '}
-            <span className="mono">caller_concurrency_limit_exceeded</span> 是接入方限额，坐席侧限速由请求监控区分。
-          </dd>
-          <dt>请求关联</dt>
-          <dd>
-            本项目为逻辑请求生成关联 ID，并通过上游响应头 <span className="mono">X-Oneapi-Request-Id</span> 回传。
-            New API 将它存为 <span className="mono">upstream_request_id</span>，可在 New API 日志中反查员工请求。
-          </dd>
-          <dt>内部尝试</dt>
-          <dd>
-            一次逻辑请求可能换过多个坐席。每次尝试有独立 <span className="mono">attempt_id</span>，全部挂在同一个关联 ID 下。
-          </dd>
-          <dt>员工侧能力归属</dt>
-          <dd>员工注册、令牌、额度、模型价格、扣费、账单、员工用量与日志都在 New API。本页不提供这些功能。</dd>
-        </dl>
-      </div>
-    </div>
   );
 }

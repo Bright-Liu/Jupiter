@@ -20,6 +20,8 @@ header.app-header { background: #111827; color: #f9fafb; padding: 14px 24px; dis
 header.app-header h1 { font-size: 17px; margin: 0; font-weight: 600; }
 .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: #374151; color: #d1d5db; }
 .pill.warn { background: #7c2d12; color: #fed7aa; }
+/* 凭证 pill 内的「清除凭证」小按钮 */
+.pill .btn { margin-left: 6px; vertical-align: middle; }
 header.app-header .right { margin-left: auto; font-size: 12px; color: #9ca3af; }
 nav.app-nav { position: sticky; top: 0; z-index: 5; background: var(--card); border-bottom: 1px solid var(--line);
       padding: 0 24px; display: flex; gap: 4px; }

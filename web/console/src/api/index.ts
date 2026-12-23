@@ -1,6 +1,32 @@
-export { getApiMode, loadPageData, type ApiMode, type PageResult } from './client.js';
-export { BackendNotReadyError, LIVE_READY_PAGES } from './live.js';
+export { getApiMode, loadPageData, type ApiMode, type PageResult, type PageUnavailableCause } from './client.js';
+export { BackendNotReadyError, LIVE_READY_PAGES, NOT_READY_REASONS } from './live.js';
 export { NotReadyPlaceholder } from './NotReady.js';
 export { registerMock, resetMockRegistry } from './registry.js';
 export * from './types.js';
 export { usePageData } from './usePageData.js';
+export {
+  ADMIN_API_AUDIT_LIMIT_MAX,
+  ADMIN_OPERATIONS,
+  adminApiBaseUrl,
+} from './admin-client.js';
+export {
+  ADMIN_PLANE_ERROR_TEXT,
+  AdminApiError,
+  AdminNetworkError,
+  AdminProtocolError,
+  AdminTokenRequiredError,
+  CallerCreatedKeyFailedError,
+  describeAdminError,
+  isAdminApiError,
+} from './admin-errors.js';
+export { AdminTokenPrompt, AdminSessionPill } from './AdminTokenPrompt.js';
+export {
+  clearAdminToken,
+  demoteToReadOnly,
+  getAdminSession,
+  setAdminToken,
+  useAdminSession,
+  type AdminRole,
+  type AdminSessionView,
+} from './admin-session.js';
+export { AUDIT_QUERY_LIMIT, formatAdminTime, liveCallersActions } from './live-callers.js';
