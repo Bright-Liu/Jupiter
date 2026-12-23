@@ -132,7 +132,7 @@ git commit -m "chore: 调度开发隔离 compose（jupiter-scheduling 项目，5
   - `channel text NOT NULL` CHECK `IN ('channel1','channel2')`；
   - `project_ref text NOT NULL`（项目/许可域）；
   - `credential_ref text NOT NULL` CHECK `char_length(credential_ref) <= 256`（凭据卷/密钥引用，绝不存明文——表注释写明红线）；
-  - `allowed_models text[] NOT NULL` CHECK `array_length(allowed_models, 1) >= 1`（空模型范围在库层即拒绝）；
+  - `allowed_models text[] NOT NULL` CHECK `cardinality(allowed_models) >= 1`（空模型范围在库层即拒绝；用 cardinality 而非 array_length——后者对空数组返回 NULL，CHECK 对 NULL 放行，拦不住空数组。2026-12-24 实施裁定）；
   - `max_concurrency integer NOT NULL` CHECK `> 0`；
   - `enabled boolean NOT NULL DEFAULT true`（管理启停，独立于七态）；
   - `tos_frozen boolean NOT NULL DEFAULT false`（条款类 403 永久标记）；
