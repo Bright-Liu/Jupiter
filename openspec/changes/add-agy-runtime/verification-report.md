@@ -5,9 +5,9 @@
 
 ## 1. 结论
 
-- tasks.md 1.1–4.1、4.3 已实施并通过 SDD 逐任务审查（Task 1–11 各有独立审查，审查包在 `.superpowers/sdd/2026-12-22-add-agy-runtime/`）。
-- 全量测试、两服务 typecheck、`openspec validate add-agy-runtime --strict` 全部通过（数字见 §2）。
-- 4.2（容器镜像与 runbook）实施进行中，完成后需补验；4.4 按范围约定跳过（控制台接线，属 add-admin-console 领地）。
+- tasks.md 1.1–4.3 全部实施并通过 SDD 逐任务审查（Task 1–12 各有独立审查，审查包在 `.superpowers/sdd/2026-12-22-add-agy-runtime/`）。
+- 全量测试、两服务 typecheck、容器构建冒烟、`openspec validate add-agy-runtime --strict` 全部通过（数字见 §2）。
+- 4.4 按范围约定跳过（控制台接线，属 add-admin-console 领地）。
 - E1 等外部验收项全部未执行，见 §4。本报告不把 fake-agy 结果标为真实 agy/E1 验收。
 
 ## 2. 测试与静态检查结果
@@ -20,6 +20,7 @@
 | seat-agent typecheck | `npm run typecheck --prefix services/seat-agent` | 干净 |
 | agy-shell typecheck | `npm run typecheck --prefix services/agy-shell` | 干净 |
 | OpenSpec 校验 | `npx openspec validate add-agy-runtime --strict` | valid |
+| 容器构建冒烟（Task 12） | 仓库根 context 构建两镜像 + 容器内复核 | 通过：uid=1000(node) 非 root、运行层无 typescript 等开发依赖文件、contracts/fastify/zod/dsh-* import 成功、无配置启动按预期 ConfigError fail-fast、writeReceipt 用 fake-agy 夹具端到端实测且宿主 sha256 与收据逐位一致。实施者与本任务审查员各自独立复跑均成功 |
 
 POC 03 验收标准「原离线断言在新工程全部通过」由 `services/agy-shell/test/unit/poc-offline.test.ts` 满足：healthz、/v1/models、非流式 usage、流式帧序、热会话复用、并行 tool_calls、429 首停+冷却、TOS 冻结、Bearer 鉴权、breaker 单元十项一一对应。
 
@@ -50,7 +51,7 @@ MUST NOT 项（日志不含凭据/完整令牌/提示词正文/MCP 令牌）由 
 1. 真实 agy 二进制的安装校验与 SHA-256 收据生成（runbook 有步骤，未在真实产物上跑过）。
 2. `--gemini-dir`/`--app-data-dir` 对真实 agy 的隔离效果复核（夹具忽略未知参数，真实二进制行为未验证）。
 3. `AGY_CLI_DISABLE_AUTO_UPDATE` 对真实 agy 的生效性。
-4. Linux 容器镜像的真实构建与运行（Task 12 产出的 Dockerfile 属静态交付；E1 容器基线验证单列）。
+4. Linux 容器：本机构建冒烟已通过（§2），但 compose 端到端、真实 agy 在容器内的运行与 E1 容器基线验证未执行（runbook 第 8 节逐项标注）。
 5. ACP 协议与真实 agy 版本的兼容性（vendor 来源 dsh-agy-native `a93fb2b`，实际发布物版本待 E1 确认）。
 
 ## 5. 指标与错误码待注册清单
@@ -72,10 +73,12 @@ MUST NOT 项（日志不含凭据/完整令牌/提示词正文/MCP 令牌）由 
 7. **MCP 超时计数 fallback**：简报预授权；生产代码无自增点，见 §5 待注册项。
 8. **SIGTERM 排空编排未接线**：计划未要求；main.ts 注释已更新披露，归属调度/部署面。
 9. **last_activity_at 为近似会话绑定**：以回合活动时间近似，spec「未过期会话绑定」的精确语义待后续核对（Task 9 审查裁定遗留核对项）。
+10. **Task 12 构建层完整 `npm ci`**：计划原文「`npm ci --omit=dev` + tsc」字面跑不通（typescript 在 devDeps），构建层全量装、运行层 omit=dev；`npm ci` 对 `file:` 相对依赖只建链不装其依赖，contracts 的 zod 由 contracts 目录自装补齐（Docker 实测实锤）。
+11. **Task 12 context 改仓库根**：单目录 context 覆盖不到 `shared/contracts`，改仓库根 context + 每 Dockerfile 同名 `.dockerignore` 白名单，镜像内 /srv 布局保持相对 symlink 深度成立。
+12. **Task 12 `EXPOSE 8790`**：计划写「seat-agent 实际用 port 0」——核实 port 0 实为 seat-agent 拉起的 agy-shell 子进程（shell-process.ts 强制 `AGY_SHELL_PORT='0'`），seat-agent 自身 AGENT_PORT 缺省 8790，EXPOSE 按源码修正。
 
 ## 7. 遗留阻塞与待办
 
-- 4.2 容器镜像与 runbook：实施 agent 进行中，完成后按 SDD 审查并补验本报告 §2 表格（容器构建冒烟视本机 Docker 可用性）。
+- 4.2 已落地并通过审查（commit `a706f6f`）：容器冒烟通过；seat-agent 镜像不含 agy-shell 运行树的缺口由 runbook 共享卷方案补齐且如实标注「未经端到端实测」，更稳的 bake 方案列入 runbook 遗留建议供 E1 轮采纳。
 - 4.4 控制台接线：按范围约定跳过，归 add-admin-console。
-- 全部 parked minors（24 条）记录于 `.superpowers/sdd/2026-12-22-add-agy-runtime/progress.md`，多数归属 add-seat-pool-scheduling（drain 重试复位口、start 逃逸窗口、podHealth draining 口径、SIGTERM 编排）与运维面（RSS 序列过期、/healthz 明细暴露、restartOnCrash 退避）。
-- 最终全分支审查（MERGE_BASE..HEAD）待 4.2 落地后执行。
+- 全部 parked minors（26 条）记录于 `.superpowers/sdd/2026-12-22-add-agy-runtime/progress.md`，多数归属 add-seat-pool-scheduling（drain 重试复位口、start 逃逸窗口、podHealth draining 口径、SIGTERM 编排）与运维面（RSS 序列过期、/healthz 明细暴露、restartOnCrash 退避、runbook compose 独立 agy-shell 容器挂载说明）。
