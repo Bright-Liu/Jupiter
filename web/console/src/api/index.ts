@@ -5,6 +5,17 @@ export { registerMock, resetMockRegistry } from './registry.js';
 export * from './types.js';
 export { usePageData } from './usePageData.js';
 export {
+  loadAttempts,
+  loadIdentityUsage,
+  loadModelUsage,
+  loadReconciliation,
+  loadRequestAttempts,
+  useDataset,
+  type DatasetKey,
+  type DatasetState,
+} from './ledger-data.js';
+export { registerLedgerMockDatasets, registerRequestsMockDataset } from './ledger-mock.js';
+export {
   ADMIN_API_AUDIT_LIMIT_MAX,
   ADMIN_OPERATIONS,
   adminApiBaseUrl,

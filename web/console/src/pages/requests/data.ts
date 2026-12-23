@@ -1,7 +1,7 @@
 import type { Channel1LedgerEvent, Channel2LedgerEvent } from '@jupiter/contracts';
 
 import type { RequestsPageData } from '../../api/index.js';
-import { registerMock } from '../../api/index.js';
+import { registerMock, registerRequestsMockDataset } from '../../api/index.js';
 
 /**
  * 请求监控页 fixtures。
@@ -156,4 +156,7 @@ export const REQUESTS: RequestsPageData = {
   ],
 };
 
+// 整页取数注册保留到 RequestsPage 改造为数据集取数为止（task 8 统一清理）；
+// requests:attempts 数据集由同一批事件派生，见 api/ledger-mock.ts。
 registerMock('requests', async () => REQUESTS);
+registerRequestsMockDataset(REQUESTS.attempts);

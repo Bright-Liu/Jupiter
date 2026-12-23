@@ -1,7 +1,7 @@
 import type { Channel1LedgerEvent, Channel2LedgerEvent } from '@jupiter/contracts';
 
-import type { LedgerPageData } from '../../api/index.js';
-import { registerMock } from '../../api/index.js';
+import type { IdentityAggregateRow, LedgerPageData, ReconciliationRow } from '../../api/index.js';
+import { registerLedgerMockDatasets, registerMock } from '../../api/index.js';
 
 /**
  * 台账页 fixtures。
@@ -160,3 +160,188 @@ export const LEDGER: LedgerPageData = {
 };
 
 registerMock('ledger', async () => LEDGER);
+
+// ---------- 台账数据集 fixtures（add-console-ledger-live task 5） ----------
+//
+// 旧静态字段（byModel/byCaller/bySeat/reconcile/pricing）保留到 LedgerPage
+// 改造为数据集取数为止（task 8 统一清理）；分页数据集的行由此处的聚合
+// fixtures 提供，取数与过滤语义在 api/ledger-mock.ts 里模拟服务端行为。
+
+/**
+ * 坐席身份用量聚合 fixtures：与 LEDGER.events 同一世界（seat-0187/0211/0203/0240，
+ * agy-gemini-4-carbon/hydrogen），daily 与 weekly 两种账种各两行。
+ */
+export const IDENTITY_FIXTURES: IdentityAggregateRow[] = [
+  {
+    identityId: 'seat-0187',
+    ledgerKind: 'daily',
+    windowStart: '2026-12-22T00:00:00.000Z',
+    model: 'agy-gemini-4-carbon',
+    attemptsCount: 214,
+    successCount: 205,
+    failedCount: 9,
+    queryCount: 0,
+    status429Count: 5,
+    status403Count: 2,
+    promptTokens: '3867210',
+    candidatesTokens: '291544',
+    thoughtsTokens: '87536',
+    cachedTokens: '2751476',
+    totalTokens: '4165680',
+    lastUsedAt: '2026-12-22T14:02:53.000+08:00',
+  },
+  {
+    identityId: 'seat-0211',
+    ledgerKind: 'daily',
+    windowStart: '2026-12-22T00:00:00.000Z',
+    model: 'agy-gemini-4-hydrogen',
+    attemptsCount: 128,
+    successCount: 121,
+    failedCount: 7,
+    queryCount: 0,
+    status429Count: 4,
+    status403Count: 1,
+    promptTokens: '1204430',
+    candidatesTokens: '110848',
+    thoughtsTokens: '26024',
+    cachedTokens: '770816',
+    totalTokens: '1315292',
+    lastUsedAt: '2026-12-22T13:44:12.000+08:00',
+  },
+  {
+    identityId: 'seat-0203',
+    ledgerKind: 'weekly',
+    windowStart: '2026-12-15T00:00:00.000Z',
+    model: 'agy-gemini-4-carbon',
+    attemptsCount: 892,
+    successCount: 861,
+    failedCount: 31,
+    queryCount: 0,
+    status429Count: 18,
+    status403Count: 6,
+    promptTokens: '16124880',
+    candidatesTokens: '1216864',
+    thoughtsTokens: '365512',
+    cachedTokens: '11478620',
+    totalTokens: '17356256',
+    lastUsedAt: '2026-12-22T11:20:45.000+08:00',
+  },
+  {
+    identityId: 'seat-0240',
+    ledgerKind: 'weekly',
+    windowStart: '2026-12-15T00:00:00.000Z',
+    model: 'agy-gemini-4-hydrogen',
+    attemptsCount: 503,
+    successCount: 480,
+    failedCount: 23,
+    queryCount: 0,
+    status429Count: 9,
+    status403Count: 3,
+    promptTokens: '4733270',
+    candidatesTokens: '435596',
+    thoughtsTokens: '102361',
+    cachedTokens: '3031110',
+    totalTokens: '5171776',
+    lastUsedAt: null,
+  },
+];
+
+/** 坐席额度差异报告 fixtures：一 flagged 一 ok，数值与坐席日账同量级。 */
+export const RECON_QUOTA_DIFF_FIXTURES: ReconciliationRow[] = [
+  {
+    reportId: 'recon-qd-1222-seat-0187',
+    reportType: 'quota_diff',
+    identityId: 'seat-0187',
+    ledgerKind: 'daily',
+    channel: 'channel2',
+    model: 'agy-gemini-4-carbon',
+    windowStart: '2026-12-22T00:00:00.000Z',
+    windowEnd: '2026-12-23T00:00:00.000Z',
+    platformValue: '214',
+    officialValue: '209',
+    diffValue: '5',
+    thresholdPct: '1',
+    platformRequests: 214,
+    officialRequests: 209,
+    platformSuccesses: 205,
+    officialSuccesses: 201,
+    status: 'flagged',
+    note: '坐席日账 query_count 与官方对账单差异超阈值',
+    createdAt: '2026-12-23T01:05:00.000+08:00',
+  },
+  {
+    reportId: 'recon-qd-1222-seat-0211',
+    reportType: 'quota_diff',
+    identityId: 'seat-0211',
+    ledgerKind: 'daily',
+    channel: 'channel2',
+    model: 'agy-gemini-4-hydrogen',
+    windowStart: '2026-12-22T00:00:00.000Z',
+    windowEnd: '2026-12-23T00:00:00.000Z',
+    platformValue: '128',
+    officialValue: '128',
+    diffValue: '0',
+    thresholdPct: '1',
+    platformRequests: 128,
+    officialRequests: 128,
+    platformSuccesses: 121,
+    officialSuccesses: 121,
+    status: 'ok',
+    note: '坐席日账 query_count 与官方对账单一致',
+    createdAt: '2026-12-23T01:05:00.000+08:00',
+  },
+];
+
+/** 聚合总量核对报告 fixtures：一 flagged 一 ok，按通道核对请求与成功数合计。 */
+export const RECON_AGGREGATE_FIXTURES: ReconciliationRow[] = [
+  {
+    reportId: 'recon-ag-1222-channel2',
+    reportType: 'aggregate_check',
+    identityId: null,
+    ledgerKind: null,
+    channel: 'channel2',
+    model: 'agy-gemini-4-carbon',
+    windowStart: '2026-12-22T00:00:00.000Z',
+    windowEnd: '2026-12-23T00:00:00.000Z',
+    platformValue: '10276',
+    officialValue: '9876',
+    diffValue: '400',
+    thresholdPct: '2',
+    platformRequests: 842,
+    officialRequests: 839,
+    platformSuccesses: 830,
+    officialSuccesses: 828,
+    status: 'flagged',
+    note: '通道二聚合总量核对：平台侧合计与官方对账单差异超阈值',
+    createdAt: '2026-12-23T01:10:00.000+08:00',
+  },
+  {
+    reportId: 'recon-ag-1222-channel1',
+    reportType: 'aggregate_check',
+    identityId: null,
+    ledgerKind: null,
+    channel: 'channel1',
+    model: 'ge-assistant-carbon',
+    windowStart: '2026-12-22T00:00:00.000Z',
+    windowEnd: '2026-12-23T00:00:00.000Z',
+    platformValue: '1024',
+    officialValue: '1024',
+    diffValue: '0',
+    thresholdPct: '2',
+    platformRequests: 301,
+    officialRequests: 301,
+    platformSuccesses: 298,
+    officialSuccesses: 298,
+    status: 'ok',
+    note: '通道一按次计量核对一致',
+    createdAt: '2026-12-23T01:10:00.000+08:00',
+  },
+];
+
+// 台账分页数据集注册：attempts/models 由 LEDGER.events 派生，聚合行用上面的 fixtures。
+registerLedgerMockDatasets({
+  events: LEDGER.events,
+  identities: IDENTITY_FIXTURES,
+  reconQuotaDiff: RECON_QUOTA_DIFF_FIXTURES,
+  reconAggregate: RECON_AGGREGATE_FIXTURES,
+});
