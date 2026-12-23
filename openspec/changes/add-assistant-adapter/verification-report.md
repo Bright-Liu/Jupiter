@@ -211,12 +211,59 @@ Task 8 brief 原文要求「onResponse 小钩子按 rejectionCode 累加，label
 
 以下事项在本阶段有意留待后续，均有明确承接点。编号供任务追踪引用。
 
-1. 4.2 真实 streamAssist 实弹与 4.3 控制台接线：实弹查询消耗真实 Google 配额，未经用户确认不执行；执行时须记录身份、项目、消耗与关联 ID 作为证据。4.3 修改 web/console 前端，依赖 3.3 端点（已就绪）。4.4 的 README 收尾章节（单身份限制、回滚步骤、外部验收状态）随验证报告归档时一并补齐；本 change 范围内 `services/assistant-adapter/README.md` 已做镜像适配（与 seat-router 同口径），收尾项未做。
+1. 4.2 真实 streamAssist 实弹与 4.3 控制台接线：实弹查询消耗真实 Google 配额，未经用户确认不执行；执行时须记录身份、项目、消耗与关联 ID 作为证据。4.3 修改 web/console 前端，依赖 3.3 端点（已就绪）。4.4 的 README 收尾章节（单身份限制、回滚步骤、外部验收状态）由收尾轮（2026-12-24）完成：`services/assistant-adapter/README.md` 由该轮从零新建，三节内容见本报告末尾「收尾轮验证报告（4.3/4.4）」；本文此前所称「README.md 已做镜像适配（与 seat-router 同口径）」为误记，当时该文件并不存在。
 2. 断流场景的集成与路由层断言缺口：tasks.md 4.1 列有「断流」，Task 9 brief 场景清单未含，集成套未加专用用例；unit 层 assist-executor/sse-parse 已覆盖断流（输出后）语义，集成取消用例也覆盖了「出帧后客户端消失」的服务器侧行为。路由层「流式 error 首帧前/后」分支未专测（progress.md 台账 Task 7 minor deferred）。后续如需补「输出开始后上游断流 → SSE 错误帧」集成用例，成本低。
 3. seat-router 单测防枚举 flake：既有问题，非本 change 引入（防枚举用例对 key 做随机变异，碰撞概率约 1/16）。本轮全量验证首轮即绿未触发。处置纪律不变：红了先重跑一次，重跑绿即 flake 并披露；禁改 seat-router test/。
 4. seat-router README「no vitest」核对口径与 `--omit=dev` 残留空 scope 目录不符：README 第 213/216 行的镜像内检查按 `node_modules/vitest/package.json` 不存在判定，本地 worktree 的 node_modules 则残留 @types/chai 等空 scope 目录。既有问题，非本 diff 引入；镜像内行为以 Task 5 的 docker build 验证为准。
 5. contracts 登记口径的两项长期解法：a) 拒绝指标若要以稳定码字符串作 reason label，须先走 contracts 增补 REJECTION_REASONS 值域；b) 文本钉路径（sync-with-seat-router.test.ts 等把 seat-router 源文件当文本读取）的长期解法是将来契约变更时把同步测试锚从 seat-router 文本迁到共享包。
 6. 加固项 c（未达上游的失败尝试按 query_count=1 入账）：ledger-event schema 的 `query_count: z.literal(1)` 放行 0 需走 OpenSpec 契约变更，本 change 不动 shared/contracts；对账设计时需决定是否按尝试是否发出置 0。
 7. E6 现场联调：docker build 已在 Task 5 完成本地镜像验证，无 build 侧遗留；但 E6（真实部署环境联调）仍是阶段一登记的全局遗留，不属于本 change 的验收范围。
-8. SDD 台账遗留项移交：`.superpowers/sdd/2026-12-23-add-assistant-adapter-phase2/progress.md` 中 30 条 `minor (deferred)` 记录移交最终全分支审查 triage（审查阶段给出的 26 条口径与此处的实测计数 30 条有出入，以台账文件为准），本报告不逐条抄录。
+8. SDD 台账遗留项移交：`.superpowers/sdd/2026-12-23-add-assistant-adapter-phase2/progress.md` 中 `minor (deferred)` 记录为台账 32 行 = 31 条唯一（1 条为去重引用），移交最终全分支审查 triage，本报告不逐条抄录。本文先前所称「实测计数 30 条」与「26 条口径出入」的表述作废；台账其后另记的 Task 4.3 两条 minor 属 4.3 审查范围，不并入本移交计数。
 9. 完整 channel1 事件组装未闭环：执行器 onLedger 端口只透出 AttemptLedgerDraft（无 correlationId），进程入口 index.ts 现把台账草稿以单行结构化 JSON 落日志，字段无提示词与凭证，但事件缺关联 ID。spec「查询计量」要求事件含关联 ID，该 gap 在 Task 8 之前即存在（Task 8 审查要求登记跟踪）。承接点：随请求日志接入扩展 onLedger 端口或做请求级包装。
+
+---
+
+# assistant-adapter 收尾轮验证报告（4.3/4.4）
+
+验证日期：2026-12-24。
+验证对象：tasks.md 的 4.3（控制台通道与模型页 assistant-adapter live 适配，提交 cc9720e → cbc60c5 → dc0691d）与 4.4（收尾门禁与 README 收尾章节）。本文同时修正上文阶段二遗留清单两处文档问题（见「文档纠正」）。
+门禁范围按主会话指令执行：typecheck + web/console 与 adapter 两侧单元测试 + `openspec validate add-assistant-adapter --strict`。集成测试本轮不跑（容器已由主会话清理；4.1 的 14/14 已在阶段二轮验证并登记，见阶段二门禁表）。
+结论：4.3、4.4 已完成并勾选。4.2 真实 streamAssist 实弹未执行、保持未勾选，等用户批准。
+
+## Verification Evidence（收尾轮门禁）
+
+| 门禁 | 命令（在仓库根或包目录执行） | 预期 | 实际 |
+| :--- | :--- | :--- | :--- |
+| typecheck | `npm run typecheck --prefix web/console` | 退出码 0、无输出 | 退出码 0、无输出 |
+| console 单测 | `npm test --prefix web/console` | 222 通过（17 文件） | Test Files 17 passed (17)、Tests 222 passed (222) |
+| typecheck | `npm run typecheck --prefix services/assistant-adapter` | 退出码 0、无输出 | 退出码 0、无输出 |
+| adapter 单测 | `npm test --prefix services/assistant-adapter` | 234 通过 | Test Files 16 passed (16)、Tests 234 passed (234) |
+| OpenSpec 校验 | `npx openspec validate add-assistant-adapter --strict` | 输出 valid、退出码 0 | 输出 `Change 'add-assistant-adapter' is valid`，退出码 0，无警告 |
+| 工作区干净度 | `git status --porcelain` | 除本任务产物外无未跟踪/未提交产物 | 仅本任务新建的 `services/assistant-adapter/README.md`（未跟踪，属本任务交付物） |
+
+## 4.3 交付摘要
+
+控制台通道页与模型页（同一页 channels）接入 assistant-adapter live 数据，提交 cc9720e、cbc60c5、dc0691d，diff 15 个文件全部在 web/console 内：
+
+- 独立 adapter 凭证平面：/v1/models 需要 sk-seat- caller key，与管理 token 是两套体系；镜像 admin-session/AdminTokenPrompt 建立 adapter-session/AdapterTokenPrompt，401 清除内存 key 并回到输入态。
+- 健康直连：GET /health/ready 匿名探测（不携带任何凭证），200 就绪体、503 依赖故障均如实显示，不伪造。
+- 模型走 caller key：GET /v1/models 响应按 caller 授权 patterns 过滤后展示。
+- 版本恒占位：adapter 的健康与模型端点都没有版本字段，页面占位并注明原因，不伪造版本值。
+- PAYG 开关状态、模型表的通道/上游/计费/用途说明等 fixture 专属字段，live 模式显示「—」，不从演示数据抄值。
+- 测试：新增 10 个测试（live 接线浏览器级测试等）；console 全量 222/222（17 文件）。
+
+场景追踪：本收尾轮无新增 spec 场景；全部 14 个 spec 场景的追踪已在阶段一（库形态）与阶段二（路由层 + 集成）建立，本轮两侧单元测试全绿表明既有覆盖未回退。README 收尾章节（单身份限制、回滚步骤、外部验收状态，更新日期 2026-12-24）已写入 `services/assistant-adapter/README.md`，事实出处均标注到代码与既有文档。
+
+## 文档纠正（最终全分支审查点名两处）
+
+1. 阶段二遗留清单第 1 条：原文「本 change 范围内 `services/assistant-adapter/README.md` 已做镜像适配（与 seat-router 同口径），收尾项未做」与事实不符——当时该文件不存在。已改为如实表述：README 由本收尾轮（4.4）从零新建，三节内容见该文件。
+2. 阶段二遗留清单第 8 条：原「30 条 `minor (deferred)` 记录」改为「台账 32 行 = 31 条唯一（1 条为去重引用）」，与台账文件及最终全分支审查 triage 记录一致；原「26 条口径出入」的表述一并删除。
+
+## Deferred Items（收尾轮增补）
+
+10. adapter 版本信息无暴露面：health 载荷在 `shared/admission/src/health/routes.ts` 注释钉死只含状态枚举（status + dependencies），控制台版本位因此恒占位。将来给 health 载荷加 version 字段需走 adapter 侧改动（共享包 health 路由与两服务的响应体守卫/测试同步）；如涉及 contracts 契约形状，需先走契约变更。
+11. k8s web-console 的 nginx 未配 /adapter location：`deploy/k8s/web-console.yaml` 的 nginx ConfigMap 只有 /admin/v1/ 反代；adapter 无部署清单（deploy/k8s 无本服务文件），adapter 部署时须在该 ConfigMap 一并加 /adapter 反代（或以 VITE_ADAPTER_API_BASE 直连），否则 k8s 环境下控制台的 adapter 探测不可达。
+
+## 4.2 状态重申
+
+4.2 真实 streamAssist 实弹查询未执行：该步骤消耗真实 Google 配额，按用户指令等明确批准后才执行，tasks.md 该项保持未勾选。批准执行时须按阶段二遗留清单第 1 条记录身份、项目、消耗与关联 ID 作为证据。
