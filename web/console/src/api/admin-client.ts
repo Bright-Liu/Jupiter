@@ -1,11 +1,15 @@
-import { clearAdminToken, demoteToReadOnly, getAdminToken } from './admin-session.js';
+import { AdminProtocolError, describeAdminError } from './admin-errors.js';
 import {
-  AdminApiError,
-  AdminNetworkError,
-  AdminProtocolError,
-  AdminTokenRequiredError,
-  describeAdminError,
-} from './admin-errors.js';
+  bearerJsonRequest,
+  expectArray,
+  expectNumber,
+  expectOneOf,
+  expectOptionalString,
+  expectRecord,
+  expectString,
+  expectStringArray,
+  type PlaneRules,
+} from './transport.js';
 
 /**
  * 管理 API 客户端（task 2.2）。
@@ -15,6 +19,9 @@ import {
  * - 请求体字段是 camelCase（callerId、rpmLimit、expiresAt），响应体是 snake_case，
  *   响应在本文件边界处转成 camelCase；
  * - 物理删除恒返回 409 caller_delete_not_allowed，客户端不提供也不发起该操作。
+ *
+ * Bearer 请求骨架、错误响应解析与形态守卫在 transport.ts（与台账面共用）；
+ * 本文件只保留管理面特有的路径模板、错误码语义（ADMIN_PLANE_RULES）与响应映射。
  */
 
 /** 审计查询条数上限。契约规定 limit 缺省 50、最大 200。 */
@@ -147,116 +154,35 @@ function fillPath(template: string, params: Record<string, string> = {}): string
   });
 }
 
-function buildUrl(path: string, query?: Record<string, string>): string {
-  const search = query !== undefined ? new URLSearchParams(query).toString() : '';
-  const prefix = adminApiBaseUrl();
-  return `${prefix}${path}${search.length > 0 ? `?${search}` : ''}`;
-}
-
-async function readJson(response: Response): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch {
-    throw new AdminProtocolError('成功响应不是 JSON');
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** 把错误响应转成 AdminApiError，并联动会话：401 清凭证，ops 越权降为只读。 */
-async function toAdminApiError(response: Response): Promise<AdminApiError> {
-  let body: unknown = null;
-  try {
-    body = await response.json();
-  } catch {
-    // 错误体不是 JSON（如网关返回的 HTML 页）：按没有错误码处理，状态照常保留
-  }
-  const error = isRecord(body) && isRecord(body.error) ? body.error : null;
-  const code = typeof error?.code === 'string' ? error.code : null;
-  const serverMessage = typeof error?.message === 'string' ? error.message : '';
-  const requestId =
-    typeof error?.request_id === 'string' ? error.request_id : response.headers.get('x-request-id');
-  const failure = new AdminApiError(response.status, code, requestId, serverMessage);
-
-  if (failure.status === 401 && failure.code === 'admin_unauthorized') {
-    // 凭证被管理 API 拒绝：立刻从内存清除，页面回到重新输入
-    clearAdminToken(describeAdminError(failure));
-  } else if (failure.code === 'admin_forbidden') {
-    // ops 凭证触碰了仅 admin 可用的操作：降级为只读视图
-    demoteToReadOnly();
-  }
-  return failure;
-}
+/**
+ * 管理面的错误语义（传输层据此联动会话，码值按 admin-api.yaml）：
+ * - 401 admin_unauthorized：凭证被拒，清凭证回到重新输入，拒绝原因走 describeAdminError；
+ * - admin_forbidden：ops 凭证触碰了仅 admin 可用的操作，降级为只读视图。
+ */
+const ADMIN_PLANE_RULES: PlaneRules = {
+  authRejected: (e) => e.status === 401 && e.code === 'admin_unauthorized',
+  readOnlyDemoted: (e) => e.code === 'admin_forbidden',
+  describeError: describeAdminError,
+};
 
 async function adminRequest(
   operation: (typeof ADMIN_OPERATIONS)[keyof typeof ADMIN_OPERATIONS],
   options: RequestOptions = {},
 ): Promise<unknown> {
-  const token = getAdminToken();
-  if (token === null) throw new AdminTokenRequiredError();
-
-  const url = buildUrl(fillPath(operation.path, options.pathParams), options.query);
-  const hasBody = options.body !== undefined;
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: operation.method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/json',
-        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
-      },
-      body: hasBody ? JSON.stringify(options.body) : undefined,
-      // 凭证只来自 Bearer 头；带一次性明文的响应不得进入缓存
-      credentials: 'omit',
-      cache: 'no-store',
-    });
-  } catch (cause) {
-    throw new AdminNetworkError(cause);
-  }
-  if (!response.ok) {
-    throw await toAdminApiError(response);
-  }
-  return readJson(response);
+  return bearerJsonRequest({
+    baseUrl: adminApiBaseUrl(),
+    method: operation.method,
+    path: fillPath(operation.path, options.pathParams),
+    query: options.query,
+    body: options.body,
+    rules: ADMIN_PLANE_RULES,
+  });
 }
 
 // ---------- 响应形态守卫 ----------
 
-function expectRecord(value: unknown, what: string): Record<string, unknown> {
-  if (!isRecord(value)) throw new AdminProtocolError(`${what} 不是 JSON 对象`);
-  return value;
-}
-
-function expectArray(value: unknown, what: string): unknown[] {
-  if (!Array.isArray(value)) throw new AdminProtocolError(`${what} 不是数组`);
-  return value;
-}
-
-function expectString(value: unknown, field: string): string {
-  if (typeof value !== 'string') throw new AdminProtocolError(`字段 ${field} 缺失或不是字符串`);
-  return value;
-}
-
-function expectOptionalString(value: unknown, field: string): string | null {
-  return value === null ? null : expectString(value, field);
-}
-
-function expectNumber(value: unknown, field: string): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) throw new AdminProtocolError(`字段 ${field} 缺失或不是数字`);
-  return value;
-}
-
-function expectStringArray(value: unknown, field: string): string[] {
-  return expectArray(value, `字段 ${field}`).map((item) => expectString(item, field));
-}
-
-function expectOneOf<T extends string>(value: unknown, field: string, allowed: readonly T[]): T {
-  const text = expectString(value, field);
-  if (!(allowed as readonly string[]).includes(text)) throw new AdminProtocolError(`字段 ${field} 的取值 ${text} 不在契约枚举内`);
-  return text as T;
-}
+// 守卫实现（expectRecord/expectArray/expectString/expectOptionalString/
+// expectNumber/expectStringArray/expectOneOf）在 transport.ts，各 API 面共用。
 
 const CALLER_STATUSES: readonly CallerStatus[] = ['enabled', 'disabled'];
 const KEY_STATUSES: readonly KeyStatus[] = ['active', 'revoked'];
