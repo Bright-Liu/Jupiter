@@ -1,0 +1,204 @@
+# seat-agent 部署模板（add-k8s-deployment）。
+#
+# 组件职责：坐席执行面，逐身份管理 agy CLI 子进程；运行在池节点上（每池节点
+# 一个 Pod，用 nodeSelector 绑定）。端口 8790（AGENT_PORT）；健康端点
+# GET /healthz（探针面、无认证），与 services/seat-agent/src/server.ts 对齐。
+#
+# ⚠️ 运行树灌入方案未经端到端实测：agy-shell 运行树由 initContainer 从
+# agy-shell 镜像拷入 emptyDir（每次 Pod 重建重灌，天然消除 compose 命名卷
+# 「空卷首挂载才灌入」的升级陷阱）。该供给链路属 E1 真机联调范围；若失败，
+# 回退方案是把 agy-shell 运行树打进 seat-agent 镜像（runbook §9）。
+#
+# 监听语义：AGENT_SERVICE_TOKEN 未配置时服务强制监听 127.0.0.1（kubelet 探针
+# 打 Pod IP 将全部失败）。本模板把 token 设为 Secret 必填项、AGENT_LISTEN_HOST
+# 固定 0.0.0.0；Secret 不填 token 会导致 Pod 起来但探针全挂，属预期 fail 行为。
+#
+# 主机前置（九江现场，README 有步骤）：
+# - /data/identities 存在且属主 uid 1000、权限 0700（hostPath 不受 fsGroup 管，
+#   k8s 不会代为 chown，runbook §4）；
+# - /opt/agy 放 agy 发布物（二进制 + 安装收据）。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: seat-agent-secret
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-agent
+    app.kubernetes.io/part-of: jupiter
+type: Opaque
+stringData:
+  # 服务间认证令牌；未设置则 agent 强制 127.0.0.1 监听（见文件头）。
+  agent-service-token: "<AGENT_SERVICE_TOKEN>"
+  # GE 凭证文件（ADC）。挂载为只读文件 /etc/jupiter/ge/adc.json，
+  # 由 GOOGLE_APPLICATION_CREDENTIALS 指向，agy/gemini CLI 原生识别。
+  adc.json: |
+    <ADC_JSON_CONTENT_PLACEHOLDER>
+  # 以下四个键为 agy 授权占位：agy CLI 实际消费点在 vendor 代码内，
+  # 现场接线前按 E8 设计核对键名与取值（design D3）。
+  gemini-api-key: "<GEMINI_API_KEY_IF_USED>"
+  google-api-key: "<GOOGLE_API_KEY_IF_USED>"
+  agy-adc-auth: "<AGY_ADC_AUTH_IF_USED>"
+  dsh-agy-local-key: "<DSH_AGY_LOCAL_KEY_IF_USED>"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seat-agent
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-agent
+    app.kubernetes.io/part-of: jupiter
+spec:
+  # 初值 1（试点单池节点）；扩池节点时每个节点一条同构 Deployment/改用
+  # DaemonSet 归后续 change，README 遗留项有登记。
+  replicas: 1
+  # hostPath 身份卷同一节点独占，滚动期不留双写窗口。
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seat-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seat-agent
+        app.kubernetes.io/part-of: jupiter
+    spec:
+      # 替换为池节点标签，如 kubernetes.io/hostname: jiujiang-pool-01
+      nodeSelector:
+        <POOL_NODE_LABEL_KEY>: <POOL_NODE_LABEL_VALUE>
+      # runbook §4：身份目录与 agy 子进程均按 uid 1000 运行。
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+        # 灌 agy-shell 运行树：cp 镜像内 /srv/services/agy-shell 全量到 emptyDir。
+        # 成功判据 dist/main.js 存在；失败即 Pod 卡 init，属预期 fail-fast。
+        - name: seed-agy-shell
+          image: <REGISTRY>/<PROJECT>/agy-shell:<GIT_SHA>
+          command:
+            - sh
+            - -c
+            # 折叠成一行执行：灌入 → 验收 main.js → 打标。
+            - >-
+              cp -a /srv/services/agy-shell/. /seed/ &&
+              test -f /seed/dist/main.js &&
+              echo seeded
+          volumeMounts:
+            - name: agy-shell-runtime
+              mountPath: /seed
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      containers:
+        - name: seat-agent
+          image: <REGISTRY>/<PROJECT>/seat-agent:<GIT_SHA>
+          ports:
+            - name: http
+              containerPort: 8790
+          env:
+            - name: AGENT_IDENTITY_ROOT
+              value: /data/identities
+            - name: AGENT_PORT
+              value: "8790"
+            # 仅在 AGENT_SERVICE_TOKEN 已配置时允许非回环监听（config 校验）。
+            - name: AGENT_LISTEN_HOST
+              value: 0.0.0.0
+            - name: AGENT_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: agent-service-token
+            # agy-shell 运行树经 emptyDir 供给（initContainer 已灌入）。
+            - name: AGY_AGENT_SHELL_ENTRY
+              value: /srv/services/agy-shell/dist/main.js
+            # agy 发布物与安装收据在主机 /opt/agy；文件名现场核对（README）。
+            - name: AGY_AGENT_AGY_BIN
+              value: /opt/agy/agy
+            - name: AGY_AGENT_RECEIPT_PATH
+              value: /opt/agy/<RECEIPT_FILE_NAME>
+            # ADC 标准环境变量指向 Secret 挂载文件。
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: /etc/jupiter/ge/adc.json
+            # agy 授权键占位，消费点核对归 E8（见 Secret 注释）。
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: gemini-api-key
+                  optional: true
+            - name: GOOGLE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: google-api-key
+                  optional: true
+            - name: AGY_ADC_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: agy-adc-auth
+                  optional: true
+            - name: DSH_AGY_LOCAL_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: dsh-agy-local-key
+                  optional: true
+          volumeMounts:
+            - name: agy-shell-runtime
+              mountPath: /srv/services/agy-shell
+            - name: identities
+              mountPath: /data/identities
+            - name: agy-bin
+              mountPath: /opt/agy
+              readOnly: true
+            - name: ge-credentials
+              mountPath: /etc/jupiter/ge
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          # /healthz 200 只代表进程在；healthy:0（刚启动无身份）属正常语义，
+          # readiness 不据此打 503（README 排查节有说明）。
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          # 资源初值为保守估计；agy CLI 子进程与 agent 同 Pod cgroup，
+          # limits 是 agent + 全部活跃 agy 子进程的合计上限，待压测校准。
+      volumes:
+        - name: agy-shell-runtime
+          emptyDir: {}
+        - name: identities
+          hostPath:
+            path: /data/identities
+            type: DirectoryOrCreate
+        - name: agy-bin
+          hostPath:
+            path: /opt/agy
+            type: Directory
+        - name: ge-credentials
+          secret:
+            secretName: seat-agent-secret
+            items:
+              - key: adc.json
+                path: adc.json
+            optional: false

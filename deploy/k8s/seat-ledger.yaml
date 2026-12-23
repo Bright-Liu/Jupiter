@@ -1,0 +1,145 @@
+# seat-ledger 部署模板（add-k8s-deployment）。
+#
+# 组件职责：调用与用量台账（append-only 流水、hung 扫描、对账），依赖现场提供的 PG。
+# 端口 3100（PORT）；健康端点 GET /health/live（恒 200）、GET /health/ready
+# （SELECT 1 + 迁移 pending 检查），与 services/seat-ledger/src/routes/health.ts 对齐。
+#
+# 迁移：startLedgerServer 启动时自动跑迁移（src/server.ts 现状行为），不需要
+# migrate Job。⚠️ 多副本并发迁移未验证——副本数固定 1；扩副本的前置条件是
+# 迁移记账表并发写经过验证（design D5），不要直接把 replicas 调大。
+#
+# 镜像与地址占位符全部进 deploy/k8s/README.md 的替换清单。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: seat-ledger-config
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-ledger
+    app.kubernetes.io/part-of: jupiter
+data:
+  PORT: "3100"
+  # hung 记录判定阈值与扫描间隔（毫秒），保持服务缺省语义，现场可调。
+  HUNG_TIMEOUT_MS: "300000"
+  HUNG_SCAN_INTERVAL_MS: "60000"
+  # 对账差异告警阈值（百分比）。
+  RECONCILIATION_DIFF_THRESHOLD_PCT: "1"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: seat-ledger-secret
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-ledger
+    app.kubernetes.io/part-of: jupiter
+type: Opaque
+stringData:
+  # schema 用 seat_ledger（与 router 共库不同 schema，见 README 数据库约定节）。
+  DATABASE_URL: "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>?schema=seat_ledger"
+  ADMIN_TOKENS: "<ADMIN_TOKENS_COMMA_SEPARATED>"
+  OPS_TOKENS: "<OPS_TOKENS_COMMA_SEPARATED>"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seat-ledger
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-ledger
+    app.kubernetes.io/part-of: jupiter
+spec:
+  replicas: 1
+  # ⚠️ 扩副本前置条件见文件头；当前用 Recreate 避免滚动期双实例同时跑迁移。
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seat-ledger
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seat-ledger
+        app.kubernetes.io/part-of: jupiter
+    spec:
+      containers:
+        - name: seat-ledger
+          image: <REGISTRY>/<PROJECT>/seat-ledger:<GIT_SHA>
+          ports:
+            - name: http
+              containerPort: 3100
+          env:
+            - name: PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: PORT
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: seat-ledger-secret
+                  key: DATABASE_URL
+            - name: ADMIN_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: seat-ledger-secret
+                  key: ADMIN_TOKENS
+            - name: OPS_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: seat-ledger-secret
+                  key: OPS_TOKENS
+            - name: HUNG_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: HUNG_TIMEOUT_MS
+            - name: HUNG_SCAN_INTERVAL_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: HUNG_SCAN_INTERVAL_MS
+            - name: RECONCILIATION_DIFF_THRESHOLD_PCT
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: RECONCILIATION_DIFF_THRESHOLD_PCT
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            # 启动先迁移后监听，给足启动宽限。
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          # 资源初值为保守估计，待真机压测后校准（README 遗留项）。
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: seat-ledger
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-ledger
+    app.kubernetes.io/part-of: jupiter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: seat-ledger
+  ports:
+    - name: http
+      port: 3100
+      targetPort: http

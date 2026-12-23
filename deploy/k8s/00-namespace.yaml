@@ -1,0 +1,8 @@
+# 命名空间（add-k8s-deployment）。
+# 全部后续资源都落在这个命名空间；README 清单要求先替换 <NAMESPACE>。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter

@@ -1,0 +1,203 @@
+# ⚠️ 仅试点（add-k8s-deployment）：in-cluster PG/Redis。
+#
+# 主路径是九江现场提供 PG 16 与 Redis 7（design D7）：本文件只在现场没有
+# 现成实例时，给试点环境快速起一套。局限必须在申请使用时讲清：
+# - 单副本、无备份、无监控，数据盘随节点；
+# - StatefulSet 删除不会删 PVC，但误删 PVC 即数据丢失；
+# - 生产使用前必须迁移到现场数据库服务。
+#
+# 用法：kubectl apply -f postgres-redis-incluster.yaml 后，
+# seat-router/seat-ledger 的 Secret 里 DATABASE_URL/REDIS_URL 按本文件尾注
+# 的服务地址填写（README 替换清单有对照）。
+#
+# 镜像均为 Docker Hub 官方源（约束 C3：出网只经官方源）。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-incluster-secret
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: postgres-incluster
+    app.kubernetes.io/part-of: jupiter
+type: Opaque
+stringData:
+  POSTGRES_DB: jupiter
+  POSTGRES_USER: jupiter
+  POSTGRES_PASSWORD: "<POSTGRES_PASSWORD>"
+---
+# headless service：StatefulSet 稳定网络标识（postgres-0.<service>.<ns>.svc）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: postgres-incluster
+    app.kubernetes.io/part-of: jupiter
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: postgres-incluster
+  ports:
+    - name: pg
+      port: 5432
+      targetPort: pg
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: postgres-incluster
+    app.kubernetes.io/part-of: jupiter
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-incluster
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres-incluster
+        app.kubernetes.io/part-of: jupiter
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - name: pg
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-incluster-secret
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-incluster-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-incluster-secret
+                  key: POSTGRES_PASSWORD
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "jupiter"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "jupiter"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          # 资源初值为保守估计，待真机压测后校准（README 遗留项）。
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+        # 现场存储类未知；集群默认 StorageClass 可用则留空即可，
+        # 否则填 <STORAGE_CLASS_NAME>。
+        # storageClassName: <STORAGE_CLASS_NAME>
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: redis-incluster
+    app.kubernetes.io/part-of: jupiter
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: redis-incluster
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: redis-incluster
+    app.kubernetes.io/part-of: jupiter
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis-incluster
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis-incluster
+        app.kubernetes.io/part-of: jupiter
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          command: ["redis-server", "--appendonly", "yes"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+        # storageClassName: <STORAGE_CLASS_NAME>
+---
+# 填 seat-router Secret 示例（in-cluster 版，host 是 postgres.<ns>.svc 域名）：
+#   DATABASE_URL: postgres://jupiter:<POSTGRES_PASSWORD>@<PG_HOST>:5432/jupiter
+#     ?schema=seat_control
+# 其中 <PG_HOST> = postgres.<NAMESPACE>.svc.cluster.local
+#   REDIS_URL: redis://redis.<NAMESPACE>.svc.cluster.local:6379/0
+# seat-ledger 的 DATABASE_URL 同地址、schema=seat_ledger。
+# 注意：jupiter 用户由 postgres 镜像在首启建库时创建；seat_control/seat_ledger
+# 两个 schema 由各自的迁移创建（node-pg-migrate 无 schema 时 migrate 前需确认，
+# README 数据库约定节有说明）。
