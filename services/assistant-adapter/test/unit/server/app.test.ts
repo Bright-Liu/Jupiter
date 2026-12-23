@@ -497,6 +497,10 @@ describe('对话路由上游段（parseChatRequest → 断开接线 → 完整�
     expect(harness.upstreamCalls[0]?.init?.signal?.aborted).toBe(true);
     expect(harness.ledgers).toHaveLength(1);
     expect(harness.ledgers[0]?.status).toBe('cancelled');
+    // 并发租约也已释放：attachLeaseReleaseHooks 的 abort 路径与成功路径同样把假 Redis
+    // 租约集合排空（abort 触发的异步释放没有精确完成信号，用轮询断言）。
+    await waitFor(() => (harness.redisState.leases.get('seat:conc:caller-1')?.size ?? 0) === 0);
+    expect(harness.redisState.leases.get('seat:conc:caller-1')?.size ?? 0).toBe(0);
     // 取消路径不产出 [DONE] 结束标记（客户端侧要么已中断读流，要么只收到部分分片）。
     expect(clientBody === 'aborted' || !clientBody.includes('data: [DONE]')).toBe(true);
 
