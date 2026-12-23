@@ -159,7 +159,7 @@ function fillPath(template: string, params: Record<string, string> = {}): string
  * - 401 admin_unauthorized：凭证被拒，清凭证回到重新输入，拒绝原因走 describeAdminError；
  * - admin_forbidden：ops 凭证触碰了仅 admin 可用的操作，降级为只读视图。
  */
-const ADMIN_PLANE_RULES: PlaneRules = {
+export const ADMIN_PLANE_RULES: PlaneRules = {
   authRejected: (e) => e.status === 401 && e.code === 'admin_unauthorized',
   readOnlyDemoted: (e) => e.code === 'admin_forbidden',
   describeError: describeAdminError,
