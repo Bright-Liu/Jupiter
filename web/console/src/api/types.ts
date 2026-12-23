@@ -1,0 +1,366 @@
+/**
+ * 各页面数据接口（design.md D3）。
+ *
+ * api/ 只定义类型与取数管道；mock 实现由各页面目录提供并注册（fixtures 在
+ * pages/<页>/ 内自持，api/ 目录在骨架任务后冻结）。类型对齐 shared/contracts：
+ * - 坐席身份状态用 IdentityState（七态枚举）与 IDENTITY_STATE_LABELS 展示名；
+ * - 台账与请求监控的记录行直接用 LedgerEvent（channel1/channel2 判别联合）；
+ * - 错误提示语义用错误码目录（error-codes）。
+ */
+import type { IdentityState, LedgerEvent } from '@jupiter/contracts';
+
+/** 徽标配色（对应原型 .b-* class）。 */
+export type BadgeTone = 'cold' | 'warm' | 'busy' | 'cool' | 'frozen' | 'reserve' | 'cd' | 'locked';
+
+/** 进度条配色（对应原型 .bar i.ok/.warn/.bad/.res）。 */
+export type BarTone = 'ok' | 'warn' | 'bad' | 'res';
+
+/** 告警级别（对应原型 .lv-* class）。 */
+export type AlertLevel = 'info' | 'warn' | 'high' | 'crit';
+
+/** 统计卡数字项。 */
+export interface StatItem {
+  value: string;
+  sub: string;
+  /** 数字强调色：默认主题色。 */
+  numTone?: 'ok' | 'warn' | 'bad';
+}
+
+// ---------- 总览 ----------
+
+export interface OverviewData {
+  runShape: {
+    reserve: number;
+    active: number;
+    slots: number;
+    cooldown: number;
+    frozen: number;
+    dailyActive: number;
+    dailyExhausted: number;
+  };
+  keyNumbers: StatItem[];
+  forecast: { label: string; covered: boolean; today: boolean }[];
+  podRows: {
+    pod: string;
+    slots: number;
+    busy: number;
+    warm: number;
+    cold: number;
+    rateLimited: number;
+    memory: string;
+  }[];
+  admission: { code: string; content: string; status: string; tone: BadgeTone }[];
+}
+
+// ---------- 坐席池 ----------
+
+export interface ActiveIdentityRow {
+  id: string;
+  pod: string;
+  slot: string;
+  state: IdentityState;
+  /** 本周额度（美元）。 */
+  weekUsedUsd: number;
+  weekCapUsd: number;
+  /** 5 小时桶待 E3 确认，确认前不显示数值。 */
+  hourlyBucketKnown: boolean;
+  durationMinutes: number;
+  sessions: number;
+  rate429: number;
+  verdict: string;
+  verdictTone: BadgeTone;
+  action: 'swap' | 'wait-exit' | 'release';
+}
+
+export interface DailyPoolRow {
+  id: string;
+  used: number;
+  cap: number;
+  sessions: number;
+  rate429: number;
+  status: string;
+  statusTone: BadgeTone;
+  recovery: string;
+}
+
+export interface ReserveRow {
+  id: string;
+  kind: string;
+  dept: string;
+  licenseExpiry: string;
+  licenseExpiring: boolean;
+  lastCooldownEnd: string;
+  exhaustedCycles: number;
+  warmup: string;
+  warmupTone: BadgeTone;
+  tags: string[];
+}
+
+export interface CooldownRow {
+  id: string;
+  exitedAt: string;
+  reason: string;
+  consumedUsd: string;
+  cooldownUntil: string;
+  remaining: string;
+  /** CD 来源：official=官方 reset_time；fallback=退出时刻 + 7 天兜底。 */
+  cdSource: 'official' | 'fallback';
+  status: string;
+  statusTone: BadgeTone;
+}
+
+export interface FrozenRow {
+  id: string;
+  type: 'tos' | 'admin';
+  triggeredAt: string;
+  reason: string;
+  credentialVolume: string;
+  googleSession: string;
+}
+
+export interface LifecycleCycle {
+  period: string;
+  loginAt: string;
+  duration: string;
+  consumedUsd: string;
+  exitReason: string;
+  cdUntil: string;
+  warmup: string;
+}
+
+export interface PoolData {
+  active: ActiveIdentityRow[];
+  dailyPool: DailyPoolRow[];
+  reserve: ReserveRow[];
+  cooldown: CooldownRow[];
+  frozen: FrozenRow[];
+  lifecycle: {
+    identityId: string;
+    cycles: LifecycleCycle[];
+    cdDistribution: { until: string; count: number; meaning: string }[];
+    /** 冷却截止全部落在同一时刻＝按项目算的信号。 */
+    uniformCdSignal: boolean;
+  };
+}
+
+// ---------- 调度策略（固定参照表不分页，派单理由列表分页） ----------
+
+export interface PolicyData {
+  mode: 'rotation' | 'resident';
+  rotationParams: [string, string][];
+  residentParams: [string, string][];
+  channel1Params: [string, string][];
+  unifiedParams: [string, string][];
+  signals: {
+    key: 'A' | 'B' | 'C';
+    title: string;
+    badge: string;
+    items: [string, string][];
+    action: string;
+    cardTone: 'warn' | 'ok' | 'bad';
+  }[];
+  rate429Rows: { type: string; identify: string; handling: string; relation: string }[];
+  cooldownRules: [string, string][];
+  e3Decisions: { conclusion: string; strategy: string; strategyTone: BadgeTone; signal: string }[];
+  dispatchReasons: {
+    time: string;
+    session: string;
+    identity: string;
+    score: string;
+    rejected: string;
+  }[];
+}
+
+// ---------- 容量与弹性 ----------
+
+export interface AdjustRuleRow {
+  signal: string;
+  current: string;
+  currentTone?: 'warn' | 'bad' | 'ok';
+  scaleUp: string;
+  scaleDown: string;
+  duration: string;
+  action: string;
+  actionTone: BadgeTone;
+}
+
+export interface CapacityData {
+  controls: {
+    activeTarget: number;
+    hardCap: number;
+    hourlyLoginLimit: number;
+    loggedInThisHour: number;
+    loginFailed: number;
+    stepAndCooldown: string;
+  };
+  suggestion: { headline: string; basis: string };
+  pressure: StatItem[];
+  dailyPoolStats: StatItem[];
+  adjustRules: AdjustRuleRow[];
+  draining: {
+    identity: string;
+    inflight: number;
+    stickyBindings: number;
+    status: string;
+    statusTone: BadgeTone;
+    canExit: boolean;
+  }[];
+  changeLog: {
+    time: string;
+    trigger: string;
+    change: string;
+    sessionImpact: string;
+    result: string;
+    resultTone: BadgeTone;
+  }[];
+}
+
+// ---------- 通道与模型 ----------
+
+export interface ChannelsData {
+  channels: {
+    key: 'c1' | 'c2';
+    tag: string;
+    prefix: string;
+    upstream: string;
+    impl: string;
+    identity: string;
+    metering: string;
+    capacity: string;
+  }[];
+  modelCatalog: {
+    name: string;
+    channel: string;
+    upstreamModel: string;
+    billing: string;
+    note: string;
+  }[];
+  paygEnabled: boolean;
+}
+
+// ---------- 台账 ----------
+
+export interface ByModelRow {
+  model: string;
+  turns: number;
+  tokens: string;
+  sharePct: number;
+  usd: string;
+}
+
+export interface ByCallerRow {
+  callerId: string;
+  turns: number;
+  tokens: string;
+  sharePct: string;
+  limit: string;
+}
+
+export interface BySeatRow {
+  identityId: string;
+  period: string;
+  turns: number;
+  tokens: string;
+  usd: string;
+  /** 占周上限百分比（0-100）。 */
+  sharePct: number;
+  duration: string;
+  exitReason: string;
+}
+
+export interface LedgerPageData {
+  /** 上游请求台账：直接使用 contracts 台账事件类型。 */
+  events: LedgerEvent[];
+  byModel: ByModelRow[];
+  byCaller: ByCallerRow[];
+  /** 按坐席身份聚合（轮换策略核心视图）。 */
+  bySeat: BySeatRow[];
+  reconcile: {
+    official: [string, string][];
+    newapi: { callerId: string; channelReq: number; received: number; diff: string }[];
+  };
+  pricing: {
+    model: string;
+    prompt: string;
+    candidates: string;
+    thoughts: string;
+    cached: string;
+    source: string;
+  }[];
+}
+
+// ---------- 请求监控 ----------
+
+export interface RequestsPageData {
+  /** 请求级明细：一次上游尝试一条台账事件（contracts 语义）。 */
+  attempts: LedgerEvent[];
+}
+
+// ---------- 告警与熔断 ----------
+
+export interface AlertsData {
+  breaker: {
+    active: boolean;
+    channel: string;
+    reason: string;
+    identity: string;
+    time: string;
+  };
+  /** 403 四分类：固定参照表，不分页。 */
+  f403: {
+    type: string;
+    identify: string;
+    handling: string;
+    recovery: string;
+    weekly: string;
+  }[];
+  rules: {
+    name: string;
+    condition: string;
+    level: AlertLevel;
+    action: string;
+    mode: string;
+    modeTone: BadgeTone;
+  }[];
+  events: { time: string; level: AlertLevel; text: string; action: string }[];
+  observability: StatItem[];
+}
+
+// ---------- 接入方与 APIKey ----------
+
+export interface CallerKeyRecord {
+  keyId: string;
+  prefix: string;
+  status: 'active' | 'pending-revoke' | 'revoked';
+  createdBy: string;
+  createdAt: string;
+  lastUsed: string;
+}
+
+export interface CallerRecord {
+  callerId: string;
+  instanceName: string;
+  instanceUrl: string;
+  keys: CallerKeyRecord[];
+  allowedModels: string[];
+  rpm: number;
+  concurrency: number;
+  ipAllowlist?: string;
+  todayRequests: number;
+  rejected429: number;
+  rejected401: number;
+  lastUsed: string;
+  enabled: boolean;
+}
+
+export interface CallersPageData {
+  stats: { instances: number; activeKeys: number; todayRequests: number; rejected: number };
+  callers: CallerRecord[];
+}
+
+/** key 状态中文展示名。 */
+export const CALLER_KEY_STATUS_LABELS: Record<CallerKeyRecord['status'], string> = {
+  active: '有效',
+  'pending-revoke': '待吊销',
+  revoked: '已吊销',
+};
