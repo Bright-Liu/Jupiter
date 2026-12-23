@@ -15,6 +15,7 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "@jupiter/admission": "file:../../shared/admission",
     "@jupiter/contracts": "file:../../shared/contracts",
     "fastify": "^5.12.10",
     "ioredis": "^5.11.1",

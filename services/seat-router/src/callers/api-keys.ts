@@ -1,4 +1,6 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+
+import { API_KEY_RANDOM_LENGTH, API_KEY_TEMPLATE_PREFIX, hashApiKeySecret } from '@jupiter/admission';
 
 /**
  * APIKey 明文材料的生成与比较（design.md §3）。
@@ -8,12 +10,12 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
  * - 随机部分来自 crypto.randomBytes(32) 的 base64url 编码（32 字节恰好编码为 43 个字符）。
  * - 数据库只保存 SHA-256 十六进制哈希与展示用前缀；明文只在创建响应中出现一次。
  * - 随机密钥熵足够（256 bit），不需要 bcrypt/argon2 的慢哈希。
+ *
+ * 哈希与恒定时间比较（hashApiKeySecret / secureEqual）及两个模板常量的运行时正本
+ * 已迁至 @jupiter/admission；本文件保留 createApiKeyMaterial 与展示前缀长度常量，
+ * 并在文件尾部 re-export 共享包名字，保持既有导入路径与 13 个单测零改动。
  */
 
-/** 明文与前缀共用的模板前缀。 */
-export const API_KEY_TEMPLATE_PREFIX = 'sk-seat-';
-/** 随机部分的固定长度：32 字节的 base64url 恰好 43 字符。 */
-export const API_KEY_RANDOM_LENGTH = 43;
 /** 展示前缀取随机部分的前 8 位。 */
 export const API_KEY_PREFIX_DISPLAY_LENGTH = 8;
 
@@ -43,18 +45,4 @@ export function createApiKeyMaterial(keyId?: string): ApiKeyMaterial {
   return { keyId: id, secret, prefix, hash: hashApiKeySecret(secret) };
 }
 
-/** 完整明文的 SHA-256 十六进制哈希（64 位小写 hex），与 api_keys.key_hash char(64) 对应。 */
-export function hashApiKeySecret(secret: string): string {
-  return createHash('sha256').update(secret, 'utf8').digest('hex');
-}
-
-/**
- * 恒定时间比较（design.md §3：查询到 key 后用 timingSafeEqual 比较哈希）。
- * 长度不同直接返回 false——timingSafeEqual 对不同长度会抛错，先挡住长度差异。
- */
-export function secureEqual(left: string, right: string): boolean {
-  const leftBytes = Buffer.from(left, 'utf8');
-  const rightBytes = Buffer.from(right, 'utf8');
-  if (leftBytes.length !== rightBytes.length) return false;
-  return timingSafeEqual(leftBytes, rightBytes);
-}
+export { API_KEY_RANDOM_LENGTH, API_KEY_TEMPLATE_PREFIX, hashApiKeySecret, secureEqual } from '@jupiter/admission';

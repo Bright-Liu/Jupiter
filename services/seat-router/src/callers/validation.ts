@@ -1,4 +1,4 @@
-import ipaddr from 'ipaddr.js';
+import { isValidCidrEntry } from '@jupiter/admission';
 import { AppError } from '../errors.js';
 import { type CallerPatch, type CallerStatus } from './caller-repository.js';
 
@@ -9,6 +9,9 @@ import { type CallerPatch, type CallerStatus } from './caller-repository.js';
  * - `allowed_cidrs` 只做语法校验（合法 IPv4/IPv6 地址或 CIDR）；真正的来源 IP 匹配属于准入层（Task 5）。
  * - `pattern` 只接受精确模型名或以单个 `*` 结尾的非空前缀；空授权列表语义是全部拒绝（fail closed），
  *   因此裸 `*`（= 全部允许）在写入时就被拒绝。
+ *
+ * 准入侧纯逻辑（IP/CIDR 严格校验、模型匹配）的运行时正本已迁至 @jupiter/admission，
+ * 见文件尾部的 re-export；本文件保留管理侧输入校验（validateCallerInput / validateModelPatterns）。
  */
 
 /** caller_id 的唯一合法形态（design.md §2）：小写开头，3–64 位小写字母/数字/连字符。 */
@@ -171,40 +174,6 @@ function requireCidrList(value: unknown): string[] {
   });
 }
 
-const IPV4_DOTTED_QUAD = /^\d{1,3}(\.\d{1,3}){3}$/;
-
-/**
- * ipaddr.js 的 parse 接受 '127.1'、'0x7f.0.0.1' 等宽松 IPv4 形态；平台所有 IP/CIDR 入口
- * （白名单写入、可信代理配置、X-Forwarded-For 解析）统一用本函数先挡掉宽松形态。
- * 导出给 admission/source-ip.ts 复用，保证读侧解析与写入侧校验同一口径。
- */
-export function isStrictIp(value: string): boolean {
-  const looksLikeIp = IPV4_DOTTED_QUAD.test(value) || value.includes(':');
-  if (!looksLikeIp) return false;
-  try {
-    ipaddr.parse(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** 单条来源白名单：精确 IPv4/IPv6 地址，或 `<地址>/<前缀>`（前缀范围由 ipaddr.js 校验）。 */
-export function isValidCidrEntry(entry: unknown): entry is string {
-  if (typeof entry !== 'string' || entry.length === 0 || entry.trim() !== entry) return false;
-  const slashIndex = entry.indexOf('/');
-  if (slashIndex === -1) return isStrictIp(entry);
-  const address = entry.slice(0, slashIndex);
-  const prefixText = entry.slice(slashIndex + 1);
-  if (!isStrictIp(address) || !/^\d+$/.test(prefixText)) return false;
-  try {
-    ipaddr.parseCIDR(entry);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** 单条模型授权规则：精确模型名，或以单个结尾 `*` 表示的非空前缀。裸 `*` 与中间通配都无效。 */
 export function isValidModelPattern(pattern: unknown): pattern is string {
   if (typeof pattern !== 'string' || pattern.length === 0) return false;
@@ -233,29 +202,6 @@ export function validateModelPatterns(patterns: unknown): string[] {
   return validated;
 }
 
-/**
- * 返回首个命中的模型授权 pattern（精确名或前缀 glob）；未命中返回 undefined。
- * 匹配逻辑的唯一实现：matchModelPattern 是它的布尔包装，读侧归一化（授权 pattern
- * 作为指标标签值，Task 8 评审 I1）也复用它，保证语义永不漂移。
- * 精确名直接比较；`foo-*` 按 `foo-` 前缀匹配。空列表表示全部拒绝（fail closed），
- * 绝不退化为全部允许；裸 `*` 即使意外入库也匹配不到任何模型。
- */
-export function findMatchedModelPattern(model: string, patterns: readonly string[]): string | undefined {
-  if (typeof model !== 'string' || model.length === 0) return undefined;
-  if (!Array.isArray(patterns)) return undefined;
-  for (const pattern of patterns) {
-    if (typeof pattern !== 'string' || pattern.length === 0) continue;
-    if (pattern.endsWith('*')) {
-      const prefix = pattern.slice(0, -1);
-      if (prefix.length > 0 && model.startsWith(prefix)) return pattern;
-    } else if (pattern === model) {
-      return pattern;
-    }
-  }
-  return undefined;
-}
-
-/** 判断模型是否命中授权列表（findMatchedModelPattern 的布尔包装）。 */
-export function matchModelPattern(model: string, patterns: readonly string[]): boolean {
-  return findMatchedModelPattern(model, patterns) !== undefined;
-}
+// 准入侧纯逻辑的运行时正本在 @jupiter/admission；这里 re-export 保持既有导入路径
+// （../callers/validation.js）不变，caller-validation 等 75 个单测零改动通过。
+export { isStrictIp, isValidCidrEntry, matchModelPattern, findMatchedModelPattern } from '@jupiter/admission';
