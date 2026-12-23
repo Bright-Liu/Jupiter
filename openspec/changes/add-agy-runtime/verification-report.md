@@ -70,6 +70,7 @@ MUST NOT 项（日志不含凭据/完整令牌/提示词正文/MCP 令牌）由 
 4. **drain 接口第三参数 DrainContext**：计划写 `drain(registry, opts)`，实际增加只读视图参数（roundId 数据源在 server.ts 登记表，registry 只有计数）；server.ts 路由逻辑零改动，冻结面兑现。
 5. **场景 b round timeout 用 600000 而非简报字面 0**：agy-shell 配置校验拒绝 0（必须 >0），600000 远超测试时长语义等价（审查员核实 config.ts:111）。
 6. **other 类上游错误保持 502 upstream_error**：Task 3 简报要求的有意偏离（errors.ts other→500 契约），台账 errorClass 口径已对齐。
+7. **verify 配置来源归属**（Task 8 Ruling）：verify 所需收据路径/期望摘要由 seat-agent config 提供，Task 10 接配置面；writeReceipt 的部署侧归属落在 Task 12 runbook（含容器内实测示例）。
 7. **MCP 超时计数 fallback**：简报预授权；生产代码无自增点，见 §5 待注册项。
 8. **SIGTERM 排空编排未接线**：计划未要求；main.ts 注释已更新披露，归属调度/部署面。
 9. **last_activity_at 为近似会话绑定**：以回合活动时间近似，spec「未过期会话绑定」的精确语义待后续核对（Task 9 审查裁定遗留核对项）。
@@ -81,4 +82,4 @@ MUST NOT 项（日志不含凭据/完整令牌/提示词正文/MCP 令牌）由 
 
 - 4.2 已落地并通过审查（commit `a706f6f`）：容器冒烟通过；seat-agent 镜像不含 agy-shell 运行树的缺口由 runbook 共享卷方案补齐且如实标注「未经端到端实测」，更稳的 bake 方案列入 runbook 遗留建议供 E1 轮采纳。
 - 4.4 控制台接线：按范围约定跳过，归 add-admin-console。
-- 全部 parked minors（26 条）记录于 `.superpowers/sdd/2026-12-22-add-agy-runtime/progress.md`，多数归属 add-seat-pool-scheduling（drain 重试复位口、start 逃逸窗口、podHealth draining 口径、SIGTERM 编排）与运维面（RSS 序列过期、/healthz 明细暴露、restartOnCrash 退避、runbook compose 独立 agy-shell 容器挂载说明）。
+- 全部 parked minors：台账实记 40 条，4 条已在后续任务闭环，开放 36 条（终审 triage：0 条归档前必处理、14 条归属下一 change——add-seat-pool-scheduling 9 条、add-seat-ledger 4 条、E1 准备轮 1 条、22 条接受为长期已知项）。逐条明细与单行理由见 `.superpowers/sdd/2026-12-22-add-agy-runtime/final-review.md` §8 与 progress.md。
