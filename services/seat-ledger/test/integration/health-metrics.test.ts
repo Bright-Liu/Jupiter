@@ -38,7 +38,7 @@ const START_INPUT: StartAttemptInput = {
   new_api_request_id: 'req_healthcase01',
   model: 'agy-gemini-4-carbon',
   identity_id: 'agy-pool-001',
-  scope: 'min-test-0716',
+  scope: 'sample-ge-project',
   pod: 'pod-1',
   slot: 0,
   internal_session_id: 'acp-sess-0001',

@@ -21,7 +21,7 @@ const START_INPUT: StartAttemptInput = {
   new_api_request_id: 'req_abc12345',
   model: 'agy-gemini-4-carbon',
   identity_id: 'agy-pool-001',
-  scope: 'min-test-0716',
+  scope: 'sample-ge-project',
   pod: 'pod-1',
   slot: 0,
   internal_session_id: 'acp-sess-0001',
@@ -46,7 +46,7 @@ function channel2Event(withAttemptId: boolean = true) {
     },
     seat: {
       identity_id: 'agy-pool-001',
-      scope: 'min-test-0716',
+      scope: 'sample-ge-project',
       pod: 'pod-1',
       slot: 0,
       internal_session_id: 'acp-sess-0001',
@@ -87,7 +87,7 @@ function channel1Event() {
     },
     seat: {
       identity_id: 'assistant-pool-001',
-      scope: 'min-test-0716',
+      scope: 'sample-ge-project',
       pod: null,
       slot: null,
       internal_session_id: 'ge-sess-0001',

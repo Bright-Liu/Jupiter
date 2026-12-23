@@ -36,7 +36,7 @@ const CHANNEL1_START: StartAttemptInput = {
   new_api_request_id: 'req_agg_daily01',
   model: 'gemini-3-pro',
   identity_id: 'ast-pool-001',
-  scope: 'min-test-0716',
+  scope: 'sample-ge-project',
   pod: null,
   slot: null,
   internal_session_id: 'acp-sess-agg01',
@@ -64,7 +64,7 @@ function channel2EndEvent(correlationId: string, usage: {
     },
     seat: {
       identity_id: identityId,
-      scope: 'min-test-0716',
+      scope: 'sample-ge-project',
       pod: 'pod-1',
       slot: 0,
       internal_session_id: 'acp-sess-agg01',
@@ -106,7 +106,7 @@ function channel1EndEvent(correlationId: string, overrides?: {
     },
     seat: {
       identity_id: 'ast-pool-001',
-      scope: 'min-test-0716',
+      scope: 'sample-ge-project',
       pod: null,
       slot: null,
       internal_session_id: 'acp-sess-agg01',

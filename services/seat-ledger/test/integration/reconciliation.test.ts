@@ -120,7 +120,7 @@ function channel1EndEvent(
     },
     seat: {
       identity_id: overrides?.identityId ?? 'ast-pool-001',
-      scope: 'min-test-0716',
+      scope: 'sample-ge-project',
       pod: null,
       slot: null,
       internal_session_id: 'acp-sess-recon01',
@@ -165,7 +165,7 @@ function channel2EndEvent(
     },
     seat: {
       identity_id: identityId,
-      scope: 'min-test-0716',
+      scope: 'sample-ge-project',
       pod: 'pod-1',
       slot: 0,
       internal_session_id: 'acp-sess-recon01',
@@ -200,7 +200,7 @@ async function writeEvents(events: unknown[]): Promise<void> {
 async function writeSnapshot(overrides: Record<string, unknown> = {}): Promise<void> {
   const response = await post('/ledger/v1/snapshots', {
     identity_id: 'ast-pool-001',
-    scope: 'min-test-0716',
+    scope: 'sample-ge-project',
     ledger_kind: 'daily',
     bucket_type: 'coding',
     collected_at: '2026-12-22T10:00:00Z',
