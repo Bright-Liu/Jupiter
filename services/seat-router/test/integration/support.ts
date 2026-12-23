@@ -35,12 +35,22 @@ export async function dropSeatControlSchema(client: Client): Promise<void> {
   await client.query('DROP SCHEMA IF EXISTS seat_control CASCADE');
 }
 
-/** 每个测试前清空业务表，保证用例互不干扰。admin_audit 用 TRUNCATE：行触发器拦 DELETE，但 TRUNCATE 不触发行级触发器。 */
+/**
+ * 每个测试前清空业务表，保证用例互不干扰。admin_audit 用 TRUNCATE：行触发器拦 DELETE，但 TRUNCATE 不触发行级触发器。
+ * pool_identities 与 scheduling_policy 无外键依赖（identity_id 不引用 callers），直接并入同一条语句。
+ */
 export async function truncateBusinessTables(client: Client): Promise<void> {
   await client.query(
-    'TRUNCATE seat_control.callers, seat_control.caller_models, seat_control.api_keys RESTART IDENTITY CASCADE'
+    'TRUNCATE seat_control.callers, seat_control.caller_models, seat_control.api_keys, seat_control.pool_identities, seat_control.scheduling_policy RESTART IDENTITY CASCADE'
   );
   await client.query('TRUNCATE seat_control.admin_audit');
+}
+
+/** 只清调度两张表：调度侧用例需要保留 callers 等基础平台数据时使用。 */
+export async function truncateSchedulingTables(client: Client): Promise<void> {
+  await client.query(
+    'TRUNCATE seat_control.pool_identities, seat_control.scheduling_policy RESTART IDENTITY CASCADE'
+  );
 }
 
 /** 本地开发默认 Redis 连接串，与 services/seat-router/compose.yaml 中的凭据一致。 */
