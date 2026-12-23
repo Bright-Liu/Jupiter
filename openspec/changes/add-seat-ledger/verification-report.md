@@ -59,19 +59,26 @@ spec 实际含 12 个 Scenario。简报与计划文档写的「16 个」是笔�
 
 从 SDD 台账汇总，均为不阻塞验收的延后处理项：
 
-1. seat-ledger 需补 zod ^4.6.7 直接依赖声明并同步锁文件——须动根 package-lock.json（禁改边界），等边界解除后专门任务处理。
-2. createLedgerPool 未设 connectionTimeoutMillis，DB 不可达时 SIGTERM 关停可能无限挂起——接入写入生产者后补关停超时。
-3. attempts_started_idx 仅单列 status，大表下 ORDER BY+LIMIT 需额外排序，后续迁移可改 (status, received_at)。
-4. quota_diff 重复 run 同窗口累积重复报告行（无去重，运维影响提示）。
-5. quota_diff 行 channel 恒 NULL 使 GET channel 过滤命中不了 daily/weekly 报告行。
-6. functional 双行 metric 名只在 note 文本（迁移无 metric 列的既有限制）。
-7. /aggregate/models 接受 correlation_id/identity_id/status/model 无害超集，spec sync 时登记。
-8. GET snapshots 的 from/to 过滤与排序未覆盖（复用件逻辑正确，简报未要求）。
-9. 快照 payload 顶层数组被 400 拒绝（z.record 所致，多拒不误存；留意官方真实返回形态）。
-10. 六个 ledger 指标未入 METRIC_CATALOG（待 contracts change）。
-11. functional 账种保留未产出（生图/视频口径接入时扩展）。
-12. 聚合跨窗口暂态双计（keyed recompute 固有：事件窗口归属取 finished_at，跨窗口重试会在两个窗口各计一次，代码注释已标注）。
+1. createLedgerPool 未设 connectionTimeoutMillis，DB 不可达时 SIGTERM 关停可能无限挂起——接入写入生产者后补关停超时。
+2. attempts_started_idx 仅单列 status，大表下 ORDER BY+LIMIT 需额外排序，后续迁移可改 (status, received_at)。
+3. quota_diff 重复 run 同窗口累积重复报告行（无去重，运维影响提示）。
+4. quota_diff 行 channel 恒 NULL 使 GET channel 过滤命中不了 daily/weekly 报告行。
+5. functional 双行 metric 名只在 note 文本（迁移无 metric 列的既有限制）。
+6. /aggregate/models 接受 correlation_id/identity_id/status/model 无害超集，spec sync 时登记。
+7. GET snapshots 的 from/to 过滤与排序未覆盖（复用件逻辑正确，简报未要求）。
+8. 快照 payload 顶层数组被 400 拒绝（z.record 所致，多拒不误存；留意官方真实返回形态）。
+9. 六个 ledger 指标未入 METRIC_CATALOG（待新的 contracts change 登记）。
+10. functional 账种保留未产出（生图/视频口径接入时扩展）。
+11. 聚合跨窗口暂态双计（keyed recompute 固有：事件窗口归属取 finished_at，跨窗口重试会在两个窗口各计一次，代码注释已标注）。
 
-## 8. 结论
+## 8. 合并门修正（2026-12-23）
 
-12 个 Scenario 全部有测试或实现落实，tasks.md 1.1–4.3 与 5.2、5.3 已完成，5.1 明确跳出本 change。全量验证通过，`openspec validate --strict` 通过。遗留项 12 条均为延后处理，不影响本 change 归档。
+主会话合并前对分支做了依赖声明与夹具扫描，修正三处后重跑第 1 节全部命令，结果与上表一致：
+
+- seat-ledger 源码直接 import `zod`，但 `package.json` 未声明。此前能通过是沿目录向上解析到了仓库根的 `node_modules`，单独部署该服务会在加载阶段失败。已在 `dependencies` 声明 `zod ^4.6.7` 并同步服务自己的锁文件。原遗留项「补 zod 声明」随之关闭，它不需要动根锁文件。
+- 测试夹具 `seat.scope` 用了真实 GCP 项目标识，已统一改为虚构值 `sample-ge-project`（契约只要求 `scope` 为非空字符串）。
+- 根 `package-lock.json` 补入 `shared/ledger-client` 工作区条目，保证根目录 `npm ci` 与工作区清单一致。
+
+## 9. 结论
+
+12 个 Scenario 全部有测试或实现落实，tasks.md 1.1–4.3 与 5.2、5.3 已完成，5.1 明确跳出本 change。全量验证通过，`openspec validate --strict` 通过。遗留项 11 条均为延后处理，不影响本 change 归档。
