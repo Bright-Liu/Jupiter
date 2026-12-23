@@ -1,0 +1,190 @@
+# Jupiter k8s 部署模板（九江试点）
+
+本目录是五个组件在九江内网 k8s 的部署模板。目标环境：单台内网 k8s、节点
+linux/amd64。镜像在 arm64 构建机上交叉构建，全部走占位符，本仓库不保存任何
+真实凭证、令牌或内网地址。
+
+| 文件 | 内容 |
+| :--- | :--- |
+| `00-namespace.yaml` | 命名空间 |
+| `seat-router.yaml` | 控制面 API：ConfigMap + Secret + Deployment(2 副本) + Service + migrate Job |
+| `seat-ledger.yaml` | 台账服务：ConfigMap + Secret + Deployment(1 副本) + Service |
+| `seat-agent.yaml` | 坐席执行面：Secret + Deployment(1 副本起步，initContainer 灌 agy-shell 运行树) |
+| `web-console.yaml` | 管理控制台：nginx ConfigMap + Deployment(2 副本) + Service |
+| `postgres-redis-incluster.yaml` | ⚠️ 仅试点：in-cluster PG/Redis（StatefulSet + PVC） |
+
+主路径是现场提供 PG 16 与 Redis 7；`postgres-redis-incluster.yaml` 只在现场
+没有现成实例时用于试点（单副本、无备份，见该文件头横幅）。
+
+## 前置条件
+
+1. 构建机：装 Docker + buildx（本仓库在 arm64 macOS 上验证过 buildx v0.39.0）。
+2. 集群：kubectl 可连九江集群，`kubectl auth can-i create deploy -n <NAMESPACE>`
+   返回 yes。
+3. 镜像仓库：九江可拉取的 registry 地址与项目/命名空间名。
+4. 主机目录（seat-agent 所在池节点）：
+   - `/data/identities` 已创建，属主 uid 1000，权限 0700；
+   - `/opt/agy` 已放 agy 发布物（二进制 + 安装收据），属主 uid 1000。
+5. 数据库：PG 与 Redis 地址、账号、两个 schema 已规划（见「数据库约定」）。
+
+## 部署顺序
+
+### 第 0 步：构建并发布镜像
+
+```bash
+cd <仓库根>
+export JUPITER_REGISTRY=<REGISTRY> JUPITER_PROJECT=<PROJECT>
+deploy/scripts/buildx-push.sh seat-router
+deploy/scripts/buildx-push.sh seat-ledger
+deploy/scripts/buildx-push.sh seat-agent
+deploy/scripts/buildx-push.sh agy-shell
+deploy/scripts/buildx-push.sh web-console
+```
+
+五个 tag 都取 HEAD 短 sha（`<REGISTRY>/<PROJECT>/<service>:<GIT_SHA>`）。
+期望末行输出 `OK <tag>`；缺环境变量、未知服务名都非零退出。
+模板里的 `<GIT_SHA>` 填这次输出的短 sha（用 `git rev-parse --short HEAD` 对齐）。
+
+### 第 1 步：namespace + 配置
+
+1. 替换所有模板里的 `<NAMESPACE>`（见下方替换清单）。
+2. `kubectl apply -f 00-namespace.yaml`。
+3. 替换各 Secret 占位值后 `kubectl apply -f seat-router.yaml seat-ledger.yaml
+   seat-agent.yaml web-console.yaml`（或先只 apply 到 Secret/ConfigMap 层，
+   Deployment 后置——见下一步）。
+
+`--validate=false` 说明：本目录模板未经 schema 校验器（APIServer dry-run）
+验证过的字段以源码事实核对过；现场 apply 前建议先
+`kubectl apply --dry-run=server -f <file>` 逐文件预检。
+
+### 第 2 步：数据库可达性确认
+
+在集群内确认 PG/Redis 可达再迁移（Job 失败多半是这层问题）：
+
+```bash
+kubectl run pg-check -n <NAMESPACE> --rm -it --restart=Never \
+  --image=postgres:16-alpine -- \
+  psql "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>" -c 'select 1'
+```
+
+期望输出一行包含 `1`；超时或拒绝即现场网络/账号问题，先解决再继续。
+
+### 第 3 步：迁移（seat-router）
+
+1. `kubectl apply -f seat-router.yaml`（先建 Secret/ConfigMap/Job；
+   migrate Job 的 template 不可变更，重跑前先
+   `kubectl delete job seat-router-migrate -n <NAMESPACE> --ignore-not-found`）。
+2. `kubectl -n <NAMESPACE> wait --for=condition=complete job/seat-router-migrate
+   --timeout=300s`，期望 `condition met`；失败用
+   `kubectl -n <NAMESPACE> logs job/seat-router-migrate` 看原因。
+3. Job 成功后再让 seat-router Deployment 生效（如上一步只 apply 了配置层，
+   此时再 apply 一次完整文件；或保持文件内 Deployment 一起 apply 并依赖
+   readiness 探针挡流量——`/health/ready` 在表未迁移时会失败，但 2 副本
+   滚动期仍建议 Job 先行）。
+
+seat-ledger 不需要 Job：`startLedgerServer` 启动时自动跑迁移。代价是
+Deployment 必须维持 1 副本（多副本并发迁移未验证，模板注释已标注）。
+
+### 第 4 步：确认 Deployment 就绪
+
+```bash
+kubectl -n <NAMESPACE> get deploy,pod,svc
+kubectl -n <NAMESPACE> rollout status deploy/seat-router deploy/seat-ledger \
+  deploy/seat-agent deploy/web-console
+```
+
+期望四个 rollout status 全部 `successfully rolled out`。
+
+### 第 5 步：冒烟
+
+```bash
+# router 控制面
+kubectl -n <NAMESPACE> port-forward svc/seat-router 3000:3000 &
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/health/ready
+# 期望 200
+
+# ledger 台账
+kubectl -n <NAMESPACE> port-forward svc/seat-ledger 3100:3100 &
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3100/health/ready
+# 期望 200
+
+# console 页面（SPA 回落 + 反代）
+kubectl -n <NAMESPACE> port-forward svc/web-console 8080:8080 &
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin/v1/callers \
+  -H "Authorization: Bearer <ADMIN_TOKENS 中任一令牌>"
+# 页面期望 200；反代无令牌期望 401，有令牌期望 200
+
+# seat-agent 探针面（/healthz 无认证；healthy:0 是刚启动无身份，属正常）
+kubectl -n <NAMESPACE> port-forward svc/…  # agent 无 Service，直接打 Pod IP：
+kubectl -n <NAMESPACE> get pod -l app.kubernetes.io/name=seat-agent -o wide
+curl -s http://<AGENT_POD_IP>:8790/healthz
+# 期望 200 JSON
+
+# agy-shell（127.0.0.1 监听，无独立 Service；进 agent 容器探测运行树）
+kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
+  node -e "fetch('http://127.0.0.1:8787/healthz').then(r=>r.text()).then(t=>console.log(r.status,t))"
+# 期望 200 与 JSON（这同时验证 emptyDir 运行树灌入成功）
+```
+
+## 占位符替换清单
+
+替换方式任意（`sed -i`、编辑器全局替换均可）；每个占位符都要清零，
+残留 `<` 的模板不应提交回仓库。
+
+| 占位符 | 出现文件 | 取什么值、来源 |
+| :--- | :--- | :--- |
+| `<NAMESPACE>` | 全部六个文件 | k8s 命名空间名，九江现场定（如 `jupiter`） |
+| `<REGISTRY>` / `<PROJECT>` | 五个 workload 文件 | 镜像仓库地址与项目名，与第 0 步 `JUPITER_REGISTRY`/`JUPITER_PROJECT` 一致 |
+| `<GIT_SHA>` | 五个 workload 文件 | 第 0 步构建输出的 HEAD 短 sha |
+| `<DB_USER>` / `<DB_PASSWORD>` / `<PG_HOST>` / `<PG_PORT>` / `<DB_NAME>` | seat-router.yaml、seat-ledger.yaml | 现场 PG 账号与地址；in-cluster 试点见 `postgres-redis-incluster.yaml` 尾注 |
+| `<REDIS_HOST>` / `<REDIS_PORT>` | seat-router.yaml | 现场 Redis 地址 |
+| `<ADMIN_TOKENS_COMMA_SEPARATED>` / `<OPS_TOKENS_COMMA_SEPARATED>` | seat-router.yaml、seat-ledger.yaml | 管理/运维令牌，逗号分隔，至少一组；生成方式现场定（如 `openssl rand -hex 24`） |
+| `<PROXY_CIDRS_E_G_10_42_0_0_16>` | seat-router.yaml | 信任的代理网段（nginx/ingress 侧）；无代理链路时留空字符串 |
+| `<AGENT_SERVICE_TOKEN>` | seat-agent.yaml | router → agent 服务间令牌；不设则 agent 强制 127.0.0.1 监听、探针全挂 |
+| `<ADC_JSON_CONTENT_PLACEHOLDER>` | seat-agent.yaml | GE ADC 凭证 JSON 全文（服务账号密钥），来自 GE 准备流程（Virgo 号池设计 B 册）；禁止入库 |
+| `<GEMINI_API_KEY_IF_USED>` 等 4 个授权键 | seat-agent.yaml | agy 授权占位；agy CLI 实际消费点在 vendor 内，现场接线前按 E8 设计核对 |
+| `<POOL_NODE_LABEL_KEY>` / `<POOL_NODE_LABEL_VALUE>` | seat-agent.yaml | 池节点标签（如 `kubernetes.io/hostname: jiujiang-pool-01`） |
+| `<RECEIPT_FILE_NAME>` | seat-agent.yaml | `/opt/agy` 下安装收据文件名；`AGY_AGENT_RECEIPT_PATH` 与期望 sha 至少配其一才能启动身份 |
+| `<POSTGRES_PASSWORD>` | postgres-redis-incluster.yaml | 仅试点：in-cluster PG 口令 |
+| `<STORAGE_CLASS_NAME>` | postgres-redis-incluster.yaml（注释内） | 仅试点：集群存储类；用默认 StorageClass 则不填 |
+
+## 数据库约定
+
+- 共库不同 schema：seat-router 用 `seat_control`，seat-ledger 用 `seat_ledger`。
+- 连接串用 `?schema=<schema>` 传给 node-pg-migrate 与服务（pg 客户端
+  search_path）。
+- in-cluster 试点时 postgres 首启自建 `jupiter` 库与用户；两个 schema 由各自
+  迁移创建。
+
+## 验证状态（如实标注，未实测不得冒充已验证）
+
+已实测（本机，2026-12-23）：
+
+- 五个 Dockerfile 中，seat-ledger 完成 `linux/amd64` 构建与容器内探活冒烟
+  （见 `openspec/changes/add-k8s-deployment/verification-report.md`）；
+  其余四个镜像只完成语法/结构校验，未本机构建。
+- 模板过 `yamllint`（零告警）与结构核对（apiVersion/kind/name/namespace、
+  image/resources/liveness 全量在位）。
+
+未实测（现场或后续轮补）：
+
+1. 全部 k8s 模板未在真实集群 apply 过；本机 kubectl 无集群，client dry-run
+   需要连 API discovery，无法离线执行。
+2. seat-agent 的 initContainer + emptyDir 灌 agy-shell 运行树：方案未经端到端
+   实测（E1 真机联调项）。失败的回退方案是把运行树打进 seat-agent 镜像。
+3. seat-agent 镜像内不含 agy 运行树的完整身份启动链路（E1 五项）。
+4. seat-ledger 多副本并发迁移未验证，副本固定 1。
+5. web-console 镜像未本机构建（依赖根锁文件合并对齐后再构建，见风险注记）。
+6. 资源 requests/limits 全部是保守初值，待真机压测校准。
+
+## 边界与遗留
+
+- assistant-adapter 不在本 change（独立通道，另加部署件）。
+- 不含 HPA、Ingress、TLS、监控栈；New API 不部署不运维（只注册渠道，约束 C8）。
+- agy 授权四个键（GEMINI_API_KEY、GOOGLE_API_KEY、AGY_ADC_AUTH、
+  DSH_AGY_LOCAL_KEY）的镜像内消费点核对归 E8。
+- 根 package-lock.json 正被并行会话演进：web-console 镜像构建前先对齐合并后
+  的提交态锁文件。
+- agy-shell 以镜像形式参与（initContainer 引用），不出独立 Deployment
+  （127.0.0.1 硬编码监听，独立服务不可达）。
