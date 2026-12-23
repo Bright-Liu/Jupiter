@@ -12,22 +12,32 @@ function expectConfigError(env: NodeJS.ProcessEnv): ConfigError {
   throw new Error('expected loadConfig to throw ConfigError');
 }
 
+/** GE_* 最小合法环境；准入相关变量由各用例按需补充。 */
+const baseEnv: NodeJS.ProcessEnv = {
+  GE_PROJECT_ID: 'proj',
+  GE_APP_ID: 'engine',
+};
+
 describe('loadConfig', () => {
   it('rejects an empty environment and lists only the missing variable names', () => {
     const error = expectConfigError({});
 
     expect(error.message).toContain('GE_PROJECT_ID');
     expect(error.message).toContain('GE_APP_ID');
+    // 准入连接串为必填：缺失时与 GE_* 一起出现在变量名清单里。
+    expect(error.message).toContain('ADAPTER_DATABASE_URL');
+    expect(error.message).toContain('ADAPTER_REDIS_URL');
     // message 只含变量名清单，不允许出现 NAME=value 形式的值回显。
     expect(error.message).not.toMatch(/=/);
   });
 
   it('never includes variable values in the error message', () => {
     const error = expectConfigError({
-      GE_PROJECT_ID: 'proj',
-      GE_APP_ID: 'engine',
+      ...baseEnv,
       GE_BEARER_TOKEN: 'tok',
       GE_MODEL_MAP: '{not-json',
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
     });
 
     expect(error.message).toContain('GE_MODEL_MAP');
@@ -38,9 +48,10 @@ describe('loadConfig', () => {
 
   it('parses the minimal environment with documented defaults', () => {
     const config = loadConfig({
-      GE_PROJECT_ID: 'proj',
-      GE_APP_ID: 'engine',
+      ...baseEnv,
       GE_BEARER_TOKEN: 'tok',
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
     });
 
     expect(config.projectId).toBe('proj');
@@ -52,18 +63,23 @@ describe('loadConfig', () => {
     expect(config.maxRetries).toBe(1);
     expect(config.port).toBe(3000);
     expect(config.modelMap).toEqual({ 'ge-streamassist': '' });
+    expect(config.databaseUrl).toBe('postgres://db/control-plane');
+    expect(config.redisUrl).toBe('redis://cache:6379');
+    // 未配置可信代理时为空数组：直连地址即来源。
+    expect(config.trustedProxyCidrs).toEqual([]);
   });
 
   it('applies every optional override individually', () => {
     const config = loadConfig({
-      GE_PROJECT_ID: 'proj',
-      GE_APP_ID: 'engine',
+      ...baseEnv,
       GE_LOCATION: 'us',
       GE_ASSISTANT_ID: 'asst_x',
       GE_UPSTREAM_TIMEOUT_MS: '1000',
       GE_MAX_RETRIES: '0',
       GE_MODEL_MAP: '{"ge-x":""}',
       PORT: '8080',
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
     });
 
     expect(config.location).toBe('us');
@@ -76,11 +92,57 @@ describe('loadConfig', () => {
 
   it('rejects a GE_MODEL_MAP that is not valid JSON', () => {
     const error = expectConfigError({
-      GE_PROJECT_ID: 'proj',
-      GE_APP_ID: 'engine',
+      ...baseEnv,
       GE_MODEL_MAP: '{not-json',
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
     });
 
     expect(error.message).toContain('GE_MODEL_MAP');
+  });
+});
+
+describe('loadConfig admission variables', () => {
+  it('rejects a blank ADAPTER_DATABASE_URL', () => {
+    const error = expectConfigError({
+      ...baseEnv,
+      ADAPTER_DATABASE_URL: '   ',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
+    });
+
+    expect(error.message).toContain('ADAPTER_DATABASE_URL');
+    expect(error.message).not.toContain('postgres://');
+  });
+
+  it('rejects a missing ADAPTER_REDIS_URL', () => {
+    const error = expectConfigError({
+      ...baseEnv,
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+    });
+
+    expect(error.message).toContain('ADAPTER_REDIS_URL');
+  });
+
+  it('splits ADAPTER_TRUSTED_PROXY_CIDRS on commas and trims whitespace around entries', () => {
+    const config = loadConfig({
+      ...baseEnv,
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
+      ADAPTER_TRUSTED_PROXY_CIDRS: ' 10.0.0.0/8 , 192.168.1.0/24,, ,',
+    });
+
+    // 空项与纯空白项丢弃，合法条目保留并修剪。
+    expect(config.trustedProxyCidrs).toEqual(['10.0.0.0/8', '192.168.1.0/24']);
+  });
+
+  it('treats an empty ADAPTER_TRUSTED_PROXY_CIDRS as no trusted proxy', () => {
+    const config = loadConfig({
+      ...baseEnv,
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
+      ADAPTER_TRUSTED_PROXY_CIDRS: '',
+    });
+
+    expect(config.trustedProxyCidrs).toEqual([]);
   });
 });

@@ -1,7 +1,8 @@
 import { z } from 'zod';
 
 /**
- * 服务运行配置。全部来自环境变量；GE_* 变量对应 GE Discovery Engine 上游。
+ * 服务运行配置。全部来自环境变量；GE_* 变量对应 GE Discovery Engine 上游，
+ * ADAPTER_* 变量对应准入链（control-plane PostgreSQL、限流 Redis、可信代理网段）。
  * 禁止内置默认令牌或默认连接串。
  */
 export interface AdapterConfig {
@@ -14,6 +15,12 @@ export interface AdapterConfig {
   maxRetries: number;
   modelMap: Record<string, string>;
   bearerToken: string | null;
+  /** 准入存储连接串（seat-router 管理面同一套 control-plane PostgreSQL）。 */
+  databaseUrl: string;
+  /** 准入限流 Redis 连接串。 */
+  redisUrl: string;
+  /** 可信代理网段（ADAPTER_TRUSTED_PROXY_CIDRS 逗号分隔）。空数组=无信任代理，直连地址即来源。 */
+  trustedProxyCidrs: string[];
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -37,7 +44,21 @@ const EnvSchema = z.object({
   GE_MODEL_MAP: z.string().optional(),
   GE_BEARER_TOKEN: z.string().trim().min(1).optional(),
   PORT: z.coerce.number().int().positive().optional(),
+  ADAPTER_DATABASE_URL: z.string().trim().min(1),
+  ADAPTER_REDIS_URL: z.string().trim().min(1),
+  ADAPTER_TRUSTED_PROXY_CIDRS: z.string().optional(),
 });
+
+/**
+ * 解析 ADAPTER_TRUSTED_PROXY_CIDRS：逗号分隔，逐项修剪首尾空白，丢弃空项。
+ * 只做字符串分割与修剪，条目是否为合法 CIDR 由共享包 @jupiter/admission 在装配时校验。
+ */
+function parseTrustedProxyCidrs(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
 
 /**
  * 解析 GE_MODEL_MAP 环境变量：JSON 对象且全部取值为字符串。
@@ -103,5 +124,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
     maxRetries: values.GE_MAX_RETRIES ?? 1,
     modelMap,
     bearerToken: values.GE_BEARER_TOKEN ?? null,
+    databaseUrl: values.ADAPTER_DATABASE_URL,
+    redisUrl: values.ADAPTER_REDIS_URL,
+    // 变量缺省或空串都视为空数组：无信任代理，直连地址即来源。
+    trustedProxyCidrs:
+      values.ADAPTER_TRUSTED_PROXY_CIDRS !== undefined
+        ? parseTrustedProxyCidrs(values.ADAPTER_TRUSTED_PROXY_CIDRS)
+        : [],
   };
 }
