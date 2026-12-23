@@ -1,0 +1,16 @@
+# BuildKit 按 <Dockerfile 名>.dockerignore 自动加载本文件（仅作用于用本 Dockerfile
+# 的构建），把仓库根 context 裁剪到 COPY 实际需要的路径。
+**
+!services/seat-ledger/package.json
+!services/seat-ledger/package-lock.json
+!services/seat-ledger/tsconfig.json
+!services/seat-ledger/src/**
+!services/seat-ledger/migrations/**
+!services/seat-ledger/docker/**
+!shared/contracts/package.json
+!shared/contracts/tsconfig.json
+!shared/contracts/src/**
+!shared/ledger-client/package.json
+!shared/ledger-client/package-lock.json
+!shared/ledger-client/tsconfig.json
+!shared/ledger-client/src/**
