@@ -50,15 +50,32 @@
 - ADC 凭证实现：ADC（Application Default Credentials）是 Google 云运行环境的默认凭证机制。本阶段交付 `CredentialProvider` 接口与 `StaticTokenCredentialProvider` 静态令牌实现；真实 ADC/metadata server 读取待部署配置落地，替换时不动上游客户端。
 - README 补齐：单身份限制、回滚步骤与外部验收状态说明随 4.4 写入 `services/assistant-adapter/README.md`。
 
+## 合并门最终全分支审查（2026-12-23）
+
+主会话按实施计划的约定做了全分支审查，范围是 `src/` 全部 17 个文件。先写失败测试再修正了一处缺陷，其余登记为后续阶段的加固项。
+
+已修正：
+
+- 凭证缺失会触发重试。`MissingCredentialError` 把 `retryable` 覆盖为 false，但重试判定只看 `kind` 与 `errorClass`。凭证缺失时执行编排反复释放租约并重新选身份，`maxRetries=2` 下选了 3 次，台账多记失败，身份被多标一次 failed。修正后重试判定同时要求 `retryable` 为 true。回归测试是 `assist-executor.test.ts` 的「凭证缺失：provider 取不到令牌时不重试」。
+
+登记待办，承接点是 3.x 路由层或后续 change：
+
+- `redactText` 未覆盖四类形态：Google API Key（`AIza` 前缀）、PEM 私钥块、OAuth refresh_token、资源名形态的项目号（如 `projects/<id>`，上游错误体的 `consumer` 字段常见）。新增模式须先补失败测试。
+- 执行编排没有 `finally` 收口。调用方对生成器提前 `return()` 时，租约不会释放，也不记台账。3.x 路由层必须在客户端断连时 abort signal 并把生成器消费到 end，或者给编排补 `finally`。
+- 未达上游的失败尝试也按 `query_count=1` 入账。spec 写的是「每次上游查询 query_count 为 1」，凭证缺失、连接失败这类尝试并未产生上游查询。对账设计时需决定是否按尝试是否发出置 0。
+- 配置项 `GE_PROJECT_ID`、`GE_APP_ID`、`GE_ASSISTANT_ID`、`GE_LOCATION` 只校验非空，随后直接拼进 URL 路径，建议补字符白名单。
+- `model_not_allowed` 的错误文案回显调用方传入的 model 原文，没有长度上限，与 session-key 模块「外部输入不进对外错误体」的口径不一致。
+- `createSingleIdentitySelector` 的 `releasedAttemptIds` 集合只增不减，长期运行会随尝试数线性增长。
+
 ## Verification Evidence（验证证据）
 
 ### 单元测试
 
 命令：在 `services/assistant-adapter/` 执行 `npm test`。
 预期：全部用例通过、退出码 0。
-实际结果：vitest v5.1.2 报告 Test Files 12 passed (12)、Tests 168 passed (168)，耗时 494ms，退出码 0。
+实际结果：vitest v5.1.2 报告 Test Files 12 passed (12)、Tests 172 passed (172)，退出码 0。
 
-12 个测试文件为：assist-executor（7 例）、config（5 例）、errors（21 例）、identity-selector（12 例）、ledger（12 例）、metrics（6 例）、protocol-openai-request（34 例）、redact（10 例）、redaction-e2e（3 例）、session-key（14 例）、sse-parse（20 例）、upstream-client（24 例）。
+12 个测试文件为：assist-executor（8 例）、config（5 例）、errors（21 例）、identity-selector（12 例）、ledger（12 例）、metrics（6 例）、protocol-openai-request（34 例）、redact（10 例）、redaction-e2e（3 例）、session-key（14 例）、sse-parse（20 例）、upstream-client（24 例）。
 
 ### 类型检查
 
@@ -74,19 +91,24 @@
 
 ### 提交范围
 
-命令：`git log --oneline 4ffe70a..HEAD`。
-预期：列出本阶段全部实现提交。
-实际结果：共 10 个提交，覆盖 Tasks 1–10 的实现与测试。
+分支在合并前 rebase 到了 master。下列哈希是 rebase 后的取值，会话内 SDD 台账记录的旧哈希已不在分支历史上。
+
+命令：`git log --reverse --format='%h %s' 7fa8079..HEAD`。
+预期：列出本阶段全部实现、测试与修正提交。
+实际结果：共 13 个提交（不含实施计划提交 7fa8079 与本报告自身的更新提交）。
 
 ```text
-6499f9f test: 日志与错误响应脱敏端到端断言
-7a18e94 feat: 通道一台账事件、LedgerSink 与查询指标
-3fabdf9 feat: 执行编排的取消、断流与有限重试
-2207925 feat: IdentitySelector 端口与单身份实现
-aafe368 feat: 稳定会话键与 caller 隔离
-c3d0306 feat: SSE 与非流式响应解析、OpenAI 分片转换
-beeda7a feat: 上游客户端、Bearer 凭证头与错误分类
-cab249a feat: OpenAI 请求校验与 streamAssist v1 请求构造
-a976d21 feat: 内部错误分类与日志脱敏工具
-c47ab0a feat: assistant-adapter 工程骨架与配置校验
+925fb86 feat: assistant-adapter 工程骨架与配置校验
+9186580 feat: 内部错误分类与日志脱敏工具
+411a5b8 feat: OpenAI 请求校验与 streamAssist v1 请求构造
+b2f5fab feat: 上游客户端、Bearer 凭证头与错误分类
+73d088a feat: SSE 与非流式响应解析、OpenAI 分片转换
+8011c52 feat: 稳定会话键与 caller 隔离
+b54140a feat: IdentitySelector 端口与单身份实现
+37e5ec2 feat: 执行编排的取消、断流与有限重试
+017141a feat: 通道一台账事件、LedgerSink 与查询指标
+5f44287 test: 日志与错误响应脱敏端到端断言
+b4823e3 docs: assistant-adapter 第一阶段任务勾选与验证报告
+a7dedea fix: 上游错误摘要先脱敏后截断并加固台账回调
+9b5a12c fix: 凭证缺失不再触发重试
 ```
