@@ -1,6 +1,23 @@
-// mock fixtures：导入即注册（design D3，页面自持 fixtures 与注册）
+// mock fixtures：导入即注册（design D3，页面自持 fixtures 与注册）；
+// CHANNELS 常量同时是通道卡与 PAYG 框的静态文案来源（live 模式沿用，
+// 见下方「静态区块」说明）
 import "./data.js";
-import { NotReadyPlaceholder, usePageData, type ChannelsData } from '../../api/index.js';
+import { CHANNELS } from "./data.js";
+import type { ReactNode } from 'react';
+import {
+  AdapterSessionPill,
+  AdapterTokenPrompt,
+  MissingDataSource,
+  NotReadyPlaceholder,
+  getApiMode,
+  useAdapterSession,
+  useLiveChannels,
+  usePageData,
+  type AdapterHealthOutcome,
+  type AdapterModel,
+  type AdapterModelsOutcome,
+  type ChannelsData,
+} from '../../api/index.js';
 import { PaginatedTable, type Column } from '../../pagination/index.js';
 
 type ModelRow = ChannelsData['modelCatalog'][number];
@@ -12,8 +29,27 @@ const modelColumns: Column<ModelRow>[] = [
   { key: 'note', header: '说明' },
 ];
 
-/** 通道与模型页：系统拓扑、两条通道状态卡、模型清单（New API 渠道视图）。 */
+/**
+ * 通道与模型页：系统拓扑、两条通道状态卡、模型清单（New API 渠道视图）。
+ *
+ * mock 与 live 的分野（task 4.3）：
+ * - 静态区块两种模式一致——拓扑图是设计文档内容（本来就硬编码在页面里），
+ *   通道卡的描述性行（prefix/upstream/impl/identity/metering/capacity）与
+ *   PAYG 兜底说明同属静态文案，live 下沿用不伪造；
+ * - live 新增三块：assistant-adapter 健康状态（匿名探测 /health/ready）、
+ *   模型清单 live 行（/v1/models，需独立 caller key）、版本信息恒占位
+ *   （adapter 未暴露版本字段）；
+ * - live 下无来源的运行时值不显示：PAYG 开关状态、模型表的通道/上游/计费/
+ *   说明列一律「—」或占位，不从 fixtures 抄值。
+ */
 export function ChannelsPage() {
+  const mode = getApiMode();
+  if (mode === 'live') return <ChannelsLiveView />;
+  return <ChannelsMockView />;
+}
+
+/** mock 模式视图：fixtures 驱动，行为与接线 live 前完全一致。 */
+function ChannelsMockView() {
   const result = usePageData<ChannelsData>('channels');
   if (result.status === 'not_ready') {
     return <NotReadyPlaceholder page="通道与模型" reason={result.reason} />;
@@ -22,8 +58,59 @@ export function ChannelsPage() {
     return <div className="note">加载中…</div>;
   }
   const d = result.data;
-  const c1 = d.channels.find((x) => x.key === 'c1');
-  const c2 = d.channels.find((x) => x.key === 'c2');
+  return (
+    <>
+      <TopologySection />
+      <ChannelCardsSection channels={d.channels} />
+      <h2>模型清单（New API 渠道视图）</h2>
+      <div className="card">
+        <PaginatedTable columns={modelColumns} rows={d.modelCatalog} getRowKey={(r) => r.name} ariaLabel="模型清单分页" />
+        <div className="note">
+          白名单只有 Gemini 系：Claude 系经 agy 恒按量计费不扣坐席额度，永不进白名单（§7.1 硬约束）。
+        </div>
+      </div>
+      <PaygSection
+        statusSlot={<span className="badge b-frozen">{d.paygEnabled ? '已开启' : '已关闭'}</span>}
+      />
+    </>
+  );
+}
+
+/** live 模式视图：静态区块照旧，健康/模型/版本按探测结果呈现，无来源值显示占位。 */
+function ChannelsLiveView() {
+  const result = useLiveChannels();
+  const session = useAdapterSession();
+  const health = result.status === 'ready' ? result.data.health : undefined;
+  const models = result.status === 'ready' ? result.data.models : undefined;
+  return (
+    <>
+      <TopologySection />
+      <ChannelCardsSection
+        channels={CHANNELS.channels}
+        c1Extra={<AdapterHealthSlot outcome={health} />}
+      />
+      <LiveModelsSection outcome={models} rejection={session.rejection} />
+      <MissingDataSource
+        title="版本信息"
+        reason="assistant-adapter 的健康与模型端点都没有版本字段，无数据来源"
+        source="assistant-adapter"
+      />
+      <PaygSection
+        statusSlot={
+          <>
+            <span className="badge b-frozen">—</span>
+            <span className="note">（live 模式没有 PAYG 状态数据源，不显示模拟值）</span>
+          </>
+        }
+      />
+    </>
+  );
+}
+
+// ---------- 静态区块（两种模式共用，内容为设计文档文案） ----------
+
+/** 系统拓扑：生产设计篇 §3/§4 的静态示意，两种模式一致。 */
+function TopologySection() {
   return (
     <>
       <h2>
@@ -85,7 +172,23 @@ export function ChannelsPage() {
           </div>
         </div>
       </div>
+    </>
+  );
+}
 
+/** 两条通道卡：prefix/upstream/impl/identity/metering/capacity 是静态描述性行。
+ * c1Extra 只在 live 用：c1（assistant-adapter 通道）卡内的健康状态区块。 */
+function ChannelCardsSection({
+  channels,
+  c1Extra,
+}: {
+  channels: ChannelsData['channels'];
+  c1Extra?: ReactNode;
+}) {
+  const c1 = channels.find((x) => x.key === 'c1');
+  const c2 = channels.find((x) => x.key === 'c2');
+  return (
+    <>
       <h2>
         两条通道 <span className="ref">决策 D11：双额度池分通道，不混成一个池</span>
       </h2>
@@ -101,6 +204,7 @@ export function ChannelsPage() {
               <dt>计量</dt><dd>{c1.metering}</dd>
               <dt>池容量</dt><dd>{c1.capacity}</dd>
             </dl>
+            {c1Extra}
           </div>
         )}
         {c2 && (
@@ -117,20 +221,102 @@ export function ChannelsPage() {
           </div>
         )}
       </div>
+    </>
+  );
+}
 
+/** PAYG 兜底说明框：文案静态；statusSlot 由模式决定（mock 徽标 / live 占位）。 */
+function PaygSection({ statusSlot }: { statusSlot: ReactNode }) {
+  return (
+    <div className="critbox" style={{ marginTop: 14 }}>
+      <b>PAYG 兜底（显式分组，默认关闭）</b>：席位池耗尽、429、403、超时都不会静默切到按量付费。
+      启用需显式分组 + 显式开关 + 预算告警（验收清单第 26 条）。当前状态：
+      {statusSlot}
+    </div>
+  );
+}
+
+// ---------- live 区块 ----------
+
+/** c1 卡内的健康状态区块：探测中 / 不可达占位 / 就绪或依赖故障。 */
+function AdapterHealthSlot({ outcome }: { outcome?: AdapterHealthOutcome }) {
+  if (outcome === undefined) {
+    return <div className="note">健康状态探测中…</div>;
+  }
+  if (outcome.state === 'unreachable') {
+    return (
+      <MissingDataSource
+        title="assistant-adapter 健康"
+        reason={outcome.reason}
+        source="assistant-adapter"
+      />
+    );
+  }
+  const { health } = outcome;
+  const deps = `/health/ready · postgres ${health.dependencies.postgres} · redis ${health.dependencies.redis}`;
+  if (health.status === 'ok') {
+    return (
+      <div className="note" data-testid="adapter-health">
+        assistant-adapter 健康状态：<span className="badge b-warm">就绪</span>{' '}
+        <span className="ref">{deps}</span>
+      </div>
+    );
+  }
+  return (
+    <div className="note" data-testid="adapter-health">
+      assistant-adapter 健康状态：<span className="badge b-frozen">依赖故障</span>{' '}
+      <span className="ref">{deps}</span>
+    </div>
+  );
+}
+
+/** /v1/models 条目 → 模型表行：只有模型名有来源，其余列无来源显示「—」。 */
+function toLiveModelRows(models: AdapterModel[]): ModelRow[] {
+  return models.map((m) => ({ name: m.id, channel: '—', upstreamModel: '—', billing: '—', note: '—' }));
+}
+
+/** live 模型清单区块：auth 渲染 caller key 输入，error 走错误提示，ready 填 live 行。 */
+function LiveModelsSection({
+  outcome,
+  rejection,
+}: {
+  outcome?: AdapterModelsOutcome;
+  rejection: string | null;
+}) {
+  return (
+    <>
       <h2>模型清单（New API 渠道视图）</h2>
-      <div className="card">
-        <PaginatedTable columns={modelColumns} rows={d.modelCatalog} getRowKey={(r) => r.name} ariaLabel="模型清单分页" />
-        <div className="note">
-          白名单只有 Gemini 系：Claude 系经 agy 恒按量计费不扣坐席额度，永不进白名单（§7.1 硬约束）。
+      {outcome === undefined && (
+        <div className="card">
+          <p style={{ marginTop: 0 }}><AdapterSessionPill /></p>
+          <div className="note">模型清单加载中…</div>
         </div>
-      </div>
-
-      <div className="critbox" style={{ marginTop: 14 }}>
-        <b>PAYG 兜底（显式分组，默认关闭）</b>：席位池耗尽、429、403、超时都不会静默切到按量付费。
-        启用需显式分组 + 显式开关 + 预算告警（验收清单第 26 条）。当前状态：
-        <span className="badge b-frozen">{d.paygEnabled ? '已开启' : '已关闭'}</span>
-      </div>
+      )}
+      {outcome?.state === 'auth' && <AdapterTokenPrompt reason={rejection} />}
+      {outcome?.state === 'error' && (
+        <div className="card">
+          <p style={{ marginTop: 0 }}><AdapterSessionPill /></p>
+          <div className="critbox" role="alert">
+            {outcome.reason}
+          </div>
+          <div className="note">排除故障后刷新页面，或重新输入 caller key 重试。</div>
+        </div>
+      )}
+      {outcome?.state === 'ready' && (
+        <div className="card">
+          <p style={{ marginTop: 0 }}><AdapterSessionPill /></p>
+          <PaginatedTable
+            columns={modelColumns}
+            rows={toLiveModelRows(outcome.models)}
+            getRowKey={(r) => r.name}
+            ariaLabel="模型清单分页"
+          />
+          <div className="note">
+            模型名来自 assistant-adapter /v1/models（按 caller 授权 patterns 过滤）。通道、上游实际模型、
+            计费与说明 adapter 未提供，显示「—」，不从演示数据抄值。
+          </div>
+        </div>
+      )}
     </>
   );
 }

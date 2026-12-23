@@ -24,12 +24,12 @@ afterEach(() => {
   resetAdminSession();
 });
 
-describe('接线范围：接入方页 + 台账与请求监控两页', () => {
-  it('已接线页键恰为 callers、ledger、requests', () => {
-    expect(LIVE_READY_PAGES).toEqual(['callers', 'ledger', 'requests']);
+describe('接线范围：接入方页 + 通道与模型页 + 台账与请求监控两页', () => {
+  it('已接线页键恰为 callers、channels、ledger、requests', () => {
+    expect(LIVE_READY_PAGES).toEqual(['callers', 'channels', 'ledger', 'requests']);
   });
 
-  it('未接线六页在 live 模式下仍抛 BackendNotReadyError，不伪造数据', async () => {
+  it('未接线五页在 live 模式下仍抛 BackendNotReadyError，不伪造数据', async () => {
     for (const tab of TABS) {
       if ((LIVE_READY_PAGES as readonly string[]).includes(tab.key)) continue;
       const load = liveLoad(tab.key);

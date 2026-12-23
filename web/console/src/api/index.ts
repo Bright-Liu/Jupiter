@@ -41,6 +41,13 @@ export {
   type AdminSessionView,
 } from './admin-session.js';
 export { AUDIT_QUERY_LIMIT, formatAdminTime, liveCallersActions } from './live-callers.js';
+export {
+  loadLiveChannels,
+  useLiveChannels,
+  type AdapterHealthOutcome,
+  type AdapterModelsOutcome,
+  type LiveChannelsData,
+} from './live-channels.js';
 export { adapterApiBaseUrl, fetchAdapterHealth, fetchAdapterModels } from './adapter-client.js';
 export { ADAPTER_ERROR_TEXT, ADAPTER_PLANE_RULES, describeAdapterError } from './adapter-errors.js';
 export {
