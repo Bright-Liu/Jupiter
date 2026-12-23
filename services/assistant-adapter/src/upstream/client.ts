@@ -61,7 +61,12 @@ export interface UpstreamDeps {
   config: AdapterConfig;
 }
 
-/** streamAssist 上游 URL：global 用无区域前缀 host，区域 location 用 {location}- 前缀。 */
+/**
+ * streamAssist 上游 URL：global 用无区域前缀 host，区域 location 用 {location}- 前缀。
+ * projectId/location/appId/assistantId 四个组件已被 config 加载期的组件白名单
+ * （src/config.ts checkUpstreamUrlComponents）约束为 /^[A-Za-z0-9._-]{1,64}$/，
+ * 非法值在进程启动即失败；这里不做请求期复查。
+ */
 export function buildUpstreamUrl(config: AdapterConfig): string {
   const host = config.location === 'global'
     ? 'discoveryengine.googleapis.com'

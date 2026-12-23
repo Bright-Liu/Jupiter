@@ -1,3 +1,4 @@
+import { KEY_COMPONENT_PATTERN } from '@jupiter/contracts';
 import { z } from 'zod';
 
 /**
@@ -83,6 +84,25 @@ function parseModelMap(raw: string): Record<string, string> | null {
 }
 
 /**
+ * 上游 URL 组件白名单（阶段一加固 d 项）：projectId/location/appId/assistantId
+ * 会被拼接进 GE streamAssist 请求路径（src/upstream/client.ts buildUpstreamUrl），
+ * 必须满足键组件模式（^[A-Za-z0-9._-]{1,64}$，与 @jupiter/contracts
+ * KEY_COMPONENT_PATTERN 同口径）。校验放在加载期做一次：任一组件非法时把
+ * 对应环境变量名记入 missingOrInvalid，进程启动即失败，不在请求期补救。
+ * 只点名变量名，绝不回显变量值。
+ */
+function checkUpstreamUrlComponents(
+  components: ReadonlyArray<readonly [name: string, value: string]>,
+  missingOrInvalid: Set<string>,
+): void {
+  for (const [name, value] of components) {
+    if (!KEY_COMPONENT_PATTERN.test(value)) {
+      missingOrInvalid.add(name);
+    }
+  }
+}
+
+/**
  * 从进程环境加载并校验配置。
  * 校验失败时抛出 ConfigError，message 只列出缺失或非法的环境变量名。
  */
@@ -106,6 +126,20 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
     } else {
       modelMap = parsedModelMap;
     }
+  }
+
+  // 上游 URL 组件白名单：对最终值（含缺省 'global'/'default_assistant'，两者
+  // 天然合法）校验一次；GE_* 变量缺省时不重复点名。
+  if (parsed.success) {
+    checkUpstreamUrlComponents(
+      [
+        ['GE_PROJECT_ID', parsed.data.GE_PROJECT_ID],
+        ['GE_APP_ID', parsed.data.GE_APP_ID],
+        ['GE_LOCATION', parsed.data.GE_LOCATION ?? 'global'],
+        ['GE_ASSISTANT_ID', parsed.data.GE_ASSISTANT_ID ?? 'default_assistant'],
+      ],
+      missingOrInvalid,
+    );
   }
 
   if (!parsed.success || missingOrInvalid.size > 0) {

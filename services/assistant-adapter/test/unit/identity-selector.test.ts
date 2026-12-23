@@ -17,7 +17,11 @@ import { ATTEMPT_ID_PATTERN } from '@jupiter/contracts';
 import { describe, expect, it } from 'vitest';
 
 import { createFakeSelector } from '../../src/identity/fake.js';
-import { createSingleIdentitySelector } from '../../src/identity/single-identity.js';
+import {
+  createSingleIdentitySelector,
+  recordReleasedAttemptId,
+  RELEASED_ATTEMPT_IDS_CAP,
+} from '../../src/identity/single-identity.js';
 import type { IdentityLease } from '../../src/identity/types.js';
 import { AdapterError } from '../../src/errors.js';
 
@@ -129,6 +133,61 @@ describe('createSingleIdentitySelector release 幂等', () => {
 
     const lease = await selector.select({ callerId: 'caller-a', sessionKey: 'k1', model: 'm' });
     expect(lease.identityId).toBe('agy-assistant-001');
+  });
+});
+
+describe('releasedAttemptIds 容量上限（阶段一加固 f 项）', () => {
+  it('未达上限时按插入顺序追加，不删除任何记录', () => {
+    const set = new Set<string>();
+    recordReleasedAttemptId(set, 'a');
+    recordReleasedAttemptId(set, 'b');
+
+    expect([...set]).toEqual(['a', 'b']);
+  });
+
+  it('重复记录同一值静默返回，不改变集合内容与顺序', () => {
+    const set = new Set<string>();
+    recordReleasedAttemptId(set, 'a');
+    recordReleasedAttemptId(set, 'b');
+    recordReleasedAttemptId(set, 'a');
+
+    expect([...set]).toEqual(['a', 'b']);
+  });
+
+  it('集合达到上限时先删除最早插入值再插入新值，size 恒为上限', () => {
+    const set = new Set<string>();
+    for (let i = 0; i < RELEASED_ATTEMPT_IDS_CAP; i += 1) {
+      recordReleasedAttemptId(set, `att_${String(i).padStart(4, '0')}`);
+    }
+    expect(set.size).toBe(RELEASED_ATTEMPT_IDS_CAP);
+
+    recordReleasedAttemptId(set, 'att_new');
+
+    expect(set.size).toBe(RELEASED_ATTEMPT_IDS_CAP);
+    // FIFO：最早的 att_0000 被淘汰，次早的 att_0001 保留并成为新的队头。
+    expect(set.has('att_0000')).toBe(false);
+    expect(set.has('att_0001')).toBe(true);
+    expect(set.values().next().value).toBe('att_0001');
+    expect(set.has('att_new')).toBe(true);
+  });
+
+  it('连续释放超过上限数量的租约后，selector 仍正常 select 且 release 幂等', async () => {
+    const selector = createSingleIdentitySelector(testConfig());
+    const foreignLease = (i: number): IdentityLease => ({
+      attemptId: `att_stress-${String(i).padStart(4, '0')}`,
+      identityId: 'other',
+      scope: 'other',
+      internalSessionId: 'unused',
+    });
+
+    for (let i = 0; i < RELEASED_ATTEMPT_IDS_CAP + 10; i += 1) {
+      await selector.release(foreignLease(i), 'failed');
+    }
+
+    const lease = await selector.select({ callerId: 'caller-a', sessionKey: 'k1', model: 'm' });
+    expect(lease.identityId).toBe('agy-assistant-001');
+    await expect(selector.release(lease, 'success')).resolves.toBeUndefined();
+    await expect(selector.release(lease, 'success')).resolves.toBeUndefined();
   });
 });
 

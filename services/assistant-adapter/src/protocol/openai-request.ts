@@ -60,6 +60,20 @@ const UNSUPPORTED_TOP_LEVEL_PARAMS: readonly string[] = [
 /** POC 在全部消息文本为空时使用的固定 query 文本。 */
 const EMPTY_QUERY_FALLBACK = '继续';
 
+/**
+ * model_not_allowed 回显长度上限（阶段一加固 e 项）：model 是调用方任意输入，
+ * 回显进 detail（对外 message 与日志同源）前截到 64 字符加省略号，
+ * 防超长模型名撑爆错误体与日志行。
+ */
+const MODEL_ECHO_MAX_LENGTH = 64;
+
+/** model_not_allowed 的回显文本：超过 64 字符截断加省略号，否则原样。 */
+function modelEcho(model: string): string {
+  return model.length > MODEL_ECHO_MAX_LENGTH
+    ? `${model.slice(0, MODEL_ECHO_MAX_LENGTH)}…`
+    : model;
+}
+
 /** 构造 invalid_request 错误；detail 在 AdapterError 构造时自动脱敏。 */
 function invalidRequest(detail: string): AdapterError {
   return new AdapterError({ kind: 'invalid_request', detail });
@@ -129,7 +143,7 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
   }
   // 用 hasOwn 而非 in：避免原型链键（如 toString）被误判为合法模型。
   if (!Object.hasOwn(config.modelMap, model)) {
-    throw invalidRequest(`model_not_allowed: ${model}`);
+    throw invalidRequest(`model_not_allowed: ${modelEcho(model)}`);
   }
 
   // messages：必填非空数组，元素必须是对象；缺字段与空数组共用一条语义。

@@ -12,7 +12,8 @@
  *   errors.ts（Task 2 交付，本任务禁改）的 retryableFor 对该 kind 缺省为
  *   false，这里用子类字段覆盖（Task 6 InvalidCallerIdError 先例）；
  * - release 幂等：内部维护已释放 attemptId 集合，重复 release 静默返回，
- *   未发出的 attemptId 同样静默处理，不抛错。
+ *   未发出的 attemptId 同样静默处理，不抛错；集合容量有上限（1000），
+ *   超限按 FIFO 淘汰最早插入的记录（阶段一加固 f 项）。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -45,6 +46,32 @@ function newAttemptId(): string {
 /** 生成内部 GE 会话标识占位：ge-session-<uuid>，每次调用新值。 */
 function newInternalSessionId(): string {
   return `ge-session-${randomUUID()}`;
+}
+
+/**
+ * releasedAttemptIds 的容量上限（阶段一加固 f 项）：selector 随请求长期存活，
+ * 已释放集合若无界增长即内存泄漏；达到上限后按 FIFO 淘汰最早插入的记录。
+ */
+export const RELEASED_ATTEMPT_IDS_CAP = 1000;
+
+/**
+ * 把 attemptId 记入已释放集合，并维持容量上限。
+ * 重复记录（release 幂等路径）静默返回，不改变集合内容与插入顺序；
+ * 集合已满（size ≥ 上限）时先删除最早插入的记录再插入新值——Set 按插入序
+ * 迭代，首个键即最早值。集合大小因此恒不超过上限。
+ * 独立成纯函数供单元测试直接断言 FIFO 语义；release 的全部集合操作都经它。
+ */
+export function recordReleasedAttemptId(set: Set<string>, attemptId: string): void {
+  if (set.has(attemptId)) {
+    return;
+  }
+  if (set.size >= RELEASED_ATTEMPT_IDS_CAP) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) {
+      set.delete(oldest);
+    }
+  }
+  set.add(attemptId);
 }
 
 /** createSingleIdentitySelector 配置：身份 ID、适用范围与保留的会话标识参数。 */
@@ -84,13 +111,11 @@ export function createSingleIdentitySelector(cfg: SingleIdentityConfig): Identit
     },
 
     async release(lease: IdentityLease, _result: AttemptResult): Promise<void> {
-      // 幂等：同一 attemptId 重复 release 静默返回（本阶段 release 无外部
-      // 副作用，集合记录即全部状态）；未发出的 attemptId（如取消竞态下的
-      // 旧租约）同样静默处理，不抛错。
-      if (releasedAttemptIds.has(lease.attemptId)) {
-        return;
-      }
-      releasedAttemptIds.add(lease.attemptId);
+      // 幂等与容量上限都收敛在 recordReleasedAttemptId：同一 attemptId 重复
+      // release 静默返回（本阶段 release 无外部副作用，集合记录即全部状态）；
+      // 未发出的 attemptId（如取消竞态下的旧租约）同样静默处理，不抛错；
+      // 集合达到上限时按 FIFO 淘汰最早记录，不无界增长。
+      recordReleasedAttemptId(releasedAttemptIds, lease.attemptId);
     },
   };
 }

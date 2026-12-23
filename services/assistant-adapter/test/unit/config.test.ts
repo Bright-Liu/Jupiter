@@ -146,3 +146,66 @@ describe('loadConfig admission variables', () => {
     expect(config.trustedProxyCidrs).toEqual([]);
   });
 });
+
+describe('loadConfig upstream URL component whitelist', () => {
+  /** 准入连接串齐全、只按用例改写 GE_* 组件的环境。 */
+  function envWith(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    return {
+      GE_PROJECT_ID: 'proj',
+      GE_APP_ID: 'engine',
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
+      ...overrides,
+    };
+  }
+
+  it('rejects a GE_PROJECT_ID with characters outside [A-Za-z0-9._-]', () => {
+    const error = expectConfigError(envWith({ GE_PROJECT_ID: 'proj/../etc' }));
+
+    expect(error.message).toContain('GE_PROJECT_ID');
+    // 只点名变量，不回显非法值。
+    expect(error.message).not.toContain('proj/../etc');
+    expect(error.message).not.toMatch(/=/);
+  });
+
+  it('rejects any of the four components longer than 64 characters', () => {
+    const error = expectConfigError(
+      envWith({ GE_ASSISTANT_ID: 'a'.repeat(65), GE_LOCATION: 'us' }),
+    );
+
+    expect(error.message).toContain('GE_ASSISTANT_ID');
+  });
+
+  it('lists every offending variable when several components are illegal', () => {
+    const error = expectConfigError(
+      envWith({ GE_PROJECT_ID: 'bad project', GE_LOCATION: 'us west' }),
+    );
+
+    expect(error.message).toContain('GE_PROJECT_ID');
+    expect(error.message).toContain('GE_LOCATION');
+    // 合法组件的变量名不出现。
+    expect(error.message).not.toContain('GE_APP_ID');
+  });
+
+  it("accepts letters digits dot hyphen underscore ('proj'/'engine'/'us'/'asst_x')", () => {
+    const config = loadConfig(
+      envWith({
+        GE_PROJECT_ID: 'proj',
+        GE_APP_ID: 'engine',
+        GE_LOCATION: 'us',
+        GE_ASSISTANT_ID: 'asst_x',
+      }),
+    );
+
+    expect(config.projectId).toBe('proj');
+    expect(config.appId).toBe('engine');
+    expect(config.location).toBe('us');
+    expect(config.assistantId).toBe('asst_x');
+  });
+
+  it('accepts a 64-character component (upper bound inclusive)', () => {
+    const config = loadConfig(envWith({ GE_ASSISTANT_ID: 'a'.repeat(64) }));
+
+    expect(config.assistantId).toBe('a'.repeat(64));
+  });
+});

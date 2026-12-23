@@ -520,3 +520,25 @@ describe('extractDigestInputs', () => {
     expect(inputs.systemPrompt).toBeNull();
   });
 });
+
+describe('model_not_allowed 回显截断（阶段一加固 e 项）', () => {
+  it('超长 model 截到 64 字符加省略号，消息仍含 model_not_allowed: 前缀', () => {
+    const err = parseInvalid(
+      { model: 'm'.repeat(100), messages: [{ role: 'user', content: 'q' }] },
+      testConfig(),
+    );
+
+    expect(err.message).toContain('model_not_allowed: ');
+    expect(err.message).toContain(`${'m'.repeat(64)}…`);
+    expect(err.message).not.toContain('m'.repeat(65));
+  });
+
+  it('恰好 64 字符的 model 原样回显，不加省略号', () => {
+    const err = parseInvalid(
+      { model: 'n'.repeat(64), messages: [{ role: 'user', content: 'q' }] },
+      testConfig(),
+    );
+
+    expect(err.message).toBe(`model_not_allowed: ${'n'.repeat(64)}`);
+  });
+});
