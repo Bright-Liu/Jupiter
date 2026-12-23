@@ -27,12 +27,12 @@
 
 ## 5. 验证
 
-- [ ] 5.1 模板校验：全部 yaml 过 `kubectl apply --dry-run=client --validate=false` 与 `yamllint`。预期两类校验都通过，失败即修模板。
-- [ ] 5.2 seat-ledger 镜像冒烟：`deploy/scripts/buildx-push.sh seat-ledger`（--load）构建成功，起一次性容器（外部 PG 占位不可达时预期 fail-fast），再以本地 compose PG 为依赖起容器探活 `/health/live` 200。预期构建与探活都成功；Docker 不可用则登记「待本机 Docker 恢复后补」。
-- [ ] 5.3 脚本负路径验证：缺 `JUPITER_REGISTRY`、未知服务名、latest 注入尝试均非零退出。预期三个负路径全部按设计拒绝。
-- [ ] 5.4 `npx openspec validate add-k8s-deployment --strict` 通过。
+- [x] 5.1 模板校验：全部 yaml 过 `kubectl apply --dry-run=client --validate=false` 与 `yamllint`。预期两类校验都通过，失败即修模板。
+- [x] 5.2 seat-ledger 镜像冒烟：`deploy/scripts/buildx-push.sh seat-ledger`（--load）构建成功，起一次性容器（外部 PG 占位不可达时预期 fail-fast），再以本地 compose PG 为依赖起容器探活 `/health/live` 200。预期构建与探活都成功；Docker 不可用则登记「待本机 Docker 恢复后补」。
+- [x] 5.3 脚本负路径验证：缺 `JUPITER_REGISTRY`、未知服务名、latest 注入尝试均非零退出。预期三个负路径全部按设计拒绝。
+- [x] 5.4 `npx openspec validate add-k8s-deployment --strict` 通过。
 
 ## 6. 收尾
 
-- [ ] 6.1 核对禁改清单：services/ 各服务行为代码零改动（seat-ledger 仅新增构建文件）、web/、shared/、根 package.json 与根 package-lock.json、openspec 其他 change、.superpowers/、pocs/ 未被触碰。预期 `git status` 只出现本 change 新增文件。
-- [ ] 6.2 写 `openspec/changes/add-k8s-deployment/verification-report.md`：实测/未实测分册、命令与输出摘要、占位符清单、遗留项。预期与 spec 的「验证状态如实标注」Requirement 对得上。
+- [x] 6.1 核对禁改清单：services/ 各服务行为代码零改动（seat-ledger 仅新增构建文件）、web/、shared/、根 package.json 与根 package-lock.json、openspec 其他 change、.superpowers/、pocs/ 未被触碰。预期 `git status` 只出现本 change 新增文件。
+- [x] 6.2 写 `openspec/changes/add-k8s-deployment/verification-report.md`：实测/未实测分册、命令与输出摘要、占位符清单、遗留项。预期与 spec 的「验证状态如实标注」Requirement 对得上。
