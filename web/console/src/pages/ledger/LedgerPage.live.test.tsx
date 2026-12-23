@@ -238,8 +238,9 @@ describe('live 模式：五子视图接台账 API（fakeLedgerApi 替身）', ()
     expect(missing).toHaveTextContent('caller_id');
     // 旧的按接入方分布表不再渲染（旧表头是 caller_id）
     expect(screen.queryByText('回合')).not.toBeInTheDocument();
-    // 模型聚合表照常渲染
+    // 模型聚合表照常渲染；尝试数列取行字段 attemptsCount（pro 组 seed 5 次尝试）
     expect(await screen.findByText('agy-gemini-2.5-flash')).toBeInTheDocument();
+    expect(within(rowOf('agy-gemini-2.5-pro')).getByText('5')).toBeInTheDocument();
     const req = requestsToLedger(api, 'GET', '/ledger/v1/aggregate/models')[0];
     expect(req?.query.get('page_size')).toBe('100');
     // 唯一有 token 的分组是 flash（19576）→ 占比 100%；pro 组无 token → 0%
@@ -262,6 +263,9 @@ describe('live 模式：五子视图接台账 API（fakeLedgerApi 替身）', ()
     expect(requestsToLedger(api, 'GET', '/ledger/v1/aggregate/identities')).toHaveLength(1);
     // 模型列（spec 场景要求 MUST 含模型列）
     expect(within(rowOf('seat-fresh')).getByText('agy-gemini-2.5-pro')).toBeInTheDocument();
+    // 计数列取行字段：尝试数 attemptsCount=12、token 合计 totalTokens='555'
+    expect(within(rowOf('seat-fresh')).getByText('12')).toBeInTheDocument();
+    expect(within(rowOf('seat-fresh')).getByText('555')).toBeInTheDocument();
     // 折美元/占周上限/在岗时长/退出原因四列显示「—」（spec 场景要求，不删列）
     expect(within(rowOf('seat-fresh')).getAllByText('—')).toHaveLength(4);
     // 账种列渲染线格式值
