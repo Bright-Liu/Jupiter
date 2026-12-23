@@ -8,8 +8,8 @@
 ## 2. 页面（每任务一个 pages 子目录，可并行派发）
 
 - [x] 2.1 接入方与 APIKey 页三子视图（mock）：接入方列表、创建编辑与模型授权、RPM/并发、启停；创建轮换 key 一次性结果区域与复制；New API 接入说明（渠道配置、上游调用示例、错误与关联约定）。
-- [ ] 2.2 接入方页 live 接线（依赖 add-platform-foundation 管理 API 就绪，未就绪时标 blocked）：token 内存保存与刷新重输、ops 403 降级只读、错误提示按 contracts 错误码目录、创建 caller 并生成 key 主流程浏览器测试。
-  - **blocked（2026-12-22）**：add-platform-foundation 的管理 API（其 SDD Task 4 管理员认证与管理 API）代码已落（f061da2）但未完成独立评审、contracts 2.6 管理 API OpenAPI 未解封；live 适配层（src/api/live.ts）已预留 NOT_READY_REASONS 与 BackendNotReadyError，foundation 管理 API 验收后接线。
+- [x] 2.2 接入方页 live 接线（依赖 add-platform-foundation 管理 API 就绪，未就绪时标 blocked）：token 内存保存与刷新重输、ops 403 降级只读、错误提示按 contracts 错误码目录、创建 caller 并生成 key 主流程浏览器测试。
+  - 解除（2026-12-23）：foundation 管理 API（f061da2）已过独立评审、contracts 2.6 admin-api.yaml 已合并（ab518c2），接线完成于 master b43266c。
 - [x] 2.3 坐席池页六子视图：在岗、日池、储备、冷却、冻结、生命周期（按身份聚合）。
 - [x] 2.4 调度策略页：当前策略卡、两通道统一规划、三叠加判据、两类 429、冷却截止、试点结论联动、派单理由。
 - [x] 2.5 容量与弹性页：容量控制卡、当前压力与 SLA、日池活跃集合、调整判定表。
