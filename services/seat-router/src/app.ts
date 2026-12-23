@@ -1,9 +1,10 @@
 import Fastify from 'fastify';
 
-import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 
+import { errorHandler } from '@jupiter/admission';
 import type { AdmissionHook } from './admission/pipeline.js';
-import { correlationHook, generateCorrelationId } from './correlation.js';
+import { correlationHook } from './correlation.js';
 import { registerHealthRoutes, type HealthCheckers } from './health/routes.js';
 import { AppError } from './errors.js';
 import { attachRequestObservability, registerMetricsRoute, type ServiceMetrics } from './observability/metrics.js';
@@ -14,6 +15,9 @@ import { attachRequestObservability, registerMetricsRoute, type ServiceMetrics }
  * 服务端框架自身错误（如 404）的一期处理同样走这里；细分留给后续任务。
  * 稳定错误码同时写入请求上下文（rejectionCode），供请求可观测钩子在日志中记录失败原因
  * （specs/platform-operations「鉴权失败日志」场景：关联 ID、来源 IP、失败原因与时间）。
+ *
+ * errorHandler 的运行时正本已迁至 @jupiter/admission（shared/admission/src/error-handler.ts）；
+ * 此处 re-export 保持既有导入路径（./app.js）与导出面不变。
  */
 declare module 'fastify' {
   interface FastifyRequest {
@@ -22,51 +26,7 @@ declare module 'fastify' {
   }
 }
 
-export function errorHandler(error: unknown, request: FastifyRequest, reply: FastifyReply): void {
-  const requestId = request.correlationId ?? generateCorrelationId();
-  const appError = error instanceof AppError ? error : undefined;
-
-  // 非 AppError：Fastify 自身错误（未知路由 404、非法 JSON 400、媒体类型 415）自带 statusCode，
-  // 沿用该状态并给稳定码；消息保持通用，绝不透出内部细节。其余仍按 500 internal_error。
-  let statusCode = 500;
-  let code = 'internal_error';
-  let message = 'internal server error';
-  let type = 'service_error';
-  if (appError) {
-    statusCode = appError.statusCode;
-    code = appError.code;
-    message = appError.message;
-    type = appError.type;
-  } else {
-    const frameworkStatus = (error as { statusCode?: unknown } | null)?.statusCode;
-    if (typeof frameworkStatus === 'number' && frameworkStatus >= 400 && frameworkStatus < 500) {
-      statusCode = frameworkStatus;
-      code = 'invalid_request';
-      type = 'invalid_request_error';
-      message = frameworkStatus === 404 ? 'route not found' : 'invalid request';
-    }
-  }
-
-  const body = {
-    error: {
-      message,
-      type,
-      code,
-      request_id: requestId,
-    },
-  };
-  // 拒绝归因：请求可观测钩子据此在请求日志中记录失败原因（错误码不含任何请求内容）。
-  request.rejectionCode = code;
-
-  if (appError?.retryAfter !== undefined) {
-    reply.header('retry-after', String(Math.trunc(appError.retryAfter)));
-  }
-  // 错误路径也保证两个关联 ID 响应头存在（正常路径已由 correlationHook 写入）。
-  reply.header('x-request-id', requestId);
-  reply.header('x-oneapi-request-id', requestId);
-
-  void reply.status(statusCode).send(body);
-}
+export { errorHandler };
 
 /** buildApp 装配选项：全部缺省时行为与既有单测预期一致（无日志输出、ready fail closed）。 */
 export interface BuildAppOptions {
