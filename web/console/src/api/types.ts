@@ -238,6 +238,35 @@ export interface ChannelsData {
   paygEnabled: boolean;
 }
 
+// ---------- assistant-adapter live 形状（task 4.3） ----------
+
+/**
+ * GET /health/ready 的就绪状态（shared/admission health/routes.ts 的
+ * ReadinessBody）。响应体只含状态枚举：status ok=200、unavailable=503，
+ * dependencies 逐项 ok/unavailable。
+ */
+export interface AdapterHealth {
+  status: 'ok' | 'unavailable';
+  dependencies: {
+    postgres: 'ok' | 'unavailable';
+    redis: 'ok' | 'unavailable';
+  };
+}
+
+/**
+ * GET /v1/models 的一个模型条目（OpenAI 兼容 model 对象，边界处转 camelCase）。
+ * adapter 对模型只提供这三个字段，通道归属、上游模型名、计费与用途说明
+ * 没有数据源，live 视图一律显示「—」，不从 mock fixtures 抄值。
+ */
+export interface AdapterModel {
+  /** 模型名，即对话请求里的 model 值。 */
+  id: string;
+  /** 进程加载时刻的 UNIX 秒（服务端常量）。 */
+  created: number;
+  /** 模型署名，assistant-adapter 恒为 jupiter。 */
+  ownedBy: string;
+}
+
 // ---------- 台账数据集（add-console-ledger-live） ----------
 
 export interface AlertsData {

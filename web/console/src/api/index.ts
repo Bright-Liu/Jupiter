@@ -41,3 +41,15 @@ export {
   type AdminSessionView,
 } from './admin-session.js';
 export { AUDIT_QUERY_LIMIT, formatAdminTime, liveCallersActions } from './live-callers.js';
+export { adapterApiBaseUrl, fetchAdapterHealth, fetchAdapterModels } from './adapter-client.js';
+export { ADAPTER_ERROR_TEXT, ADAPTER_PLANE_RULES, describeAdapterError } from './adapter-errors.js';
+export {
+  clearAdapterToken,
+  getAdapterSession,
+  getAdapterToken,
+  resetAdapterSession,
+  setAdapterToken,
+  useAdapterSession,
+  type AdapterSessionView,
+} from './adapter-session.js';
+export { AdapterSessionPill, AdapterTokenPrompt } from './AdapterTokenPrompt.js';

@@ -28,6 +28,15 @@ export default defineConfig({
         target: process.env.SEAT_LEDGER_URL ?? 'http://127.0.0.1:3100',
         changeOrigin: true,
       },
+      // assistant-adapter 是独立进程（dev 约定 3300 端口，可用 SEAT_ADAPTER_URL 改指；
+      // adapter 服务缺省端口与 seat-router 相同的 3000，3300 只是本地并跑时的约定，
+      // 运行时以实际部署为准）。adapter 端点挂在根路径（/health/ready、/v1/models），
+      // dev server 把 /adapter 前缀去掉后转发到根，浏览器侧按同源相对路径请求。
+      '/adapter': {
+        target: process.env.SEAT_ADAPTER_URL ?? 'http://127.0.0.1:3300',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/adapter/, ''),
+      },
     },
   },
   test: {
