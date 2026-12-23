@@ -3,8 +3,10 @@
 # 默认全部排除，只放行镜像构建需要的路径，防止 .env、node_modules、web/、.worktrees/ 等进上下文。
 *
 !shared/contracts
+!shared/admission
 !services/seat-router
 shared/contracts/node_modules
+shared/admission/node_modules
 services/seat-router/node_modules
 services/seat-router/dist
 services/seat-router/.env

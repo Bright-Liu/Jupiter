@@ -200,7 +200,7 @@ cd /Users/kaixin/00.github-private/Jupiter
 docker build -f services/seat-router/Dockerfile -t seat-router:test .
 ```
 
-原因：`@jupiter/contracts` 是 `file:../../shared/contracts` 依赖，上下文必须携带 `shared/contracts`。首次构建需拉取 `node:22-slim` 基础镜像，较慢属正常；失败时先看报错是否指向 `shared/contracts` 不存在或 `npm ci` 解析失败（即上下文给错了）。预期末尾输出 `naming to docker.io/library/seat-router:test`。
+原因：`@jupiter/contracts` 与 `@jupiter/admission` 都是 `file:../../shared/<包名>` 依赖，上下文必须携带 `shared/contracts` 与 `shared/admission`。首次构建需拉取 `node:22-slim` 基础镜像，较慢属正常；失败时先看报错是否指向 `shared/contracts` 或 `shared/admission` 不存在，或 `npm ci` 解析失败（即上下文给错了）。预期末尾输出 `naming to docker.io/library/seat-router:test`。
 
 镜像约束（可用以下命令核对）：
 
@@ -208,12 +208,12 @@ docker build -f services/seat-router/Dockerfile -t seat-router:test .
 docker run --rm --entrypoint sh seat-router:test -c '
   id -u;
   node -v;
-  ls dist/admission/scripts/;
+  test -e node_modules/@jupiter/admission/dist/index.js && echo "admission dist OK";
   test ! -e .env && echo "no .env";
   ls node_modules | grep -c vitest || echo "no vitest"'
 ```
 
-预期依次为：`1000`（非 root 的 node 用户）、`v22.x`、三个文件 `concurrency-renew.lua concurrency.lua rpm.lua`、`no .env`、`no vitest`（无开发依赖）。构建上下文错误的典型症状是构建第一阶段就报 `COPY failed` 或 `npm ci` 找不到 `@jupiter/contracts`。
+预期依次为：`1000`（非 root 的 node 用户）、`v22.x`、`admission dist OK`（准入脚本已内联于 @jupiter/admission，随包的 dist 交付，镜像内不再有独立 .lua 文件）、`no .env`、`no vitest`（无开发依赖）。构建上下文错误的典型症状是构建第一阶段就报 `COPY failed` 或 `npm ci` 找不到 `@jupiter/contracts`。
 
 ### 数据库迁移
 

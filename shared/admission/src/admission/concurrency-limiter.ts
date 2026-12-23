@@ -8,10 +8,10 @@ import type { AdmissionRedis } from './redis.js';
  * - 租约存放在共享 Redis（键 `seat:conc:{callerId}`，HASH，field 为服务端内部生成的 leaseId，
  *   value 为过期毫秒时间），跨服务副本共享，不能只保存在单个进程内存中（spec）。
  * - 准入脚本原子执行「清理过期 field → HLEN → 超限返回最早过期租约剩余秒数 →
- *   允许时 HSET 与 PEXPIRE」（scripts/concurrency.lua）。
+ *   允许时 HSET 与 PEXPIRE」（脚本正本：./scripts.ts 的 CONCURRENCY_SCRIPT）。
  * - 超过并发上限返回 429 `caller_concurrency_limit_exceeded` 与秒级 `Retry-After`。
- * - TTL 15 分钟，请求期间每 60 秒续期（scripts/concurrency-renew.lua，原子校验 field 存在，
- *   已释放的租约绝不复活）；结束时幂等 HDEL。进程崩溃未释放的租约最迟在 TTL 后被下一次
+ * - TTL 15 分钟，请求期间每 60 秒续期（脚本正本：./scripts.ts 的 CONCURRENCY_RENEW_SCRIPT，
+ *   原子校验 field 存在，已释放的租约绝不复活）；结束时幂等 HDEL。进程崩溃未释放的租约最迟在 TTL 后被下一次
  *   准入脚本清理，不会永久占用配额。
  * - Redis 超时 200ms，acquire 失败最多快速重试一次（同一 leaseId 重写同一 field，幂等）；
  *   错误向上抛出，由准入钩子转 503 `admission_store_unavailable`，不默默放行。

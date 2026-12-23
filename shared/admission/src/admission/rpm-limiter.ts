@@ -11,7 +11,7 @@ import type { AdmissionRedis } from './redis.js';
  * - 计数存放在共享 Redis（键 `seat:rpm:{callerId}`，ZSET，member 为服务端内部生成的唯一 ID，
  *   score 为毫秒时间），跨服务副本共享，不能只保存在单个进程内存中（spec）。
  * - 窗口为 60 秒滑动窗口：原子执行「清理窗口外成员 → ZCARD → 超限返回最早成员剩余秒数 →
- *   允许时 ZADD 与 PEXPIRE」（scripts/rpm.lua）。
+ *   允许时 ZADD 与 PEXPIRE」（脚本正本：./scripts.ts 的 RPM_SCRIPT）。
  * - 超过 RPM 返回 429 `caller_rpm_limit_exceeded` 与秒级 `Retry-After`；被拒绝的请求不计入窗口。
  * - Redis 超时 200ms，脚本失败最多快速重试一次；错误向上抛出，由准入钩子转
  *   503 `admission_store_unavailable`（AppError 默认携带 Retry-After: 5），不默默放行。

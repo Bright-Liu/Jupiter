@@ -25,17 +25,17 @@ const CONCURRENCY_RENEW_LUA = CONCURRENCY_RENEW_SCRIPT;
 /** 注册了准入 Lua 脚本命令的 Redis 客户端形态。 */
 export interface AdmissionRedis extends Redis {
   /**
-   * RPM 滑动窗口（scripts/rpm.lua）。
+   * RPM 滑动窗口（脚本正本：./scripts.ts 的 RPM_SCRIPT）。
    * 返回 [allowed(1/0), retry_after_seconds]；Redis 端把 Lua 数字按整数返回。
    */
   rpmConsume(key: string, ...args: (string | number)[]): Promise<[number, number]>;
   /**
-   * 并发租约准入（scripts/concurrency.lua）。
+   * 并发租约准入（脚本正本：./scripts.ts 的 CONCURRENCY_SCRIPT）。
    * 返回 [allowed(1/0), retry_after_seconds]。
    */
   concurrencyAcquire(key: string, ...args: (string | number)[]): Promise<[number, number]>;
   /**
-   * 并发租约续期（scripts/concurrency-renew.lua）。
+   * 并发租约续期（脚本正本：./scripts.ts 的 CONCURRENCY_RENEW_SCRIPT）。
    * 返回 1 = 续期成功；0 = 租约已不存在（不得复活）。
    */
   concurrencyRenew(key: string, ...args: (string | number)[]): Promise<number>;
