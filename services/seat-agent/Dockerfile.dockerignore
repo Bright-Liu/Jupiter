@@ -1,0 +1,10 @@
+# BuildKit 按 <Dockerfile 名>.dockerignore 自动加载本文件（仅作用于用本 Dockerfile
+# 的构建），把仓库根 context 裁剪到 COPY 实际需要的路径。
+**
+!services/seat-agent/package.json
+!services/seat-agent/package-lock.json
+!services/seat-agent/tsconfig.json
+!services/seat-agent/src/**
+!shared/contracts/package.json
+!shared/contracts/tsconfig.json
+!shared/contracts/src/**
