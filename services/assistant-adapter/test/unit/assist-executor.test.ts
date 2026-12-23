@@ -527,6 +527,39 @@ describe('executeAssist 重试边界（裁决 2）', () => {
     expect(frames).toHaveLength(0);
   });
 
+  it('凭证缺失：provider 取不到令牌时不重试，单次尝试后 error + end', async () => {
+    // 凭证在构造请求头阶段就缺失，fetch 不应被调用。
+    let fetchCalls = 0;
+    const fetchImpl: ExecuteDeps['fetchImpl'] = async () => {
+      fetchCalls += 1;
+      return new Response('', { status: 200 });
+    };
+    const selector = createFakeSelector();
+    const { onLedger, ledgers } = fakeOnLedger();
+    const deps = makeDeps({ fetchImpl, selector, onLedger, config: testConfig({ maxRetries: 2 }) });
+    // 覆盖 makeDeps 默认的静态令牌：重试也补不出凭证。
+    deps.provider = new StaticTokenCredentialProvider(null);
+
+    const { frames, errors, endCount } = await collectEvents(executeAssist(deps, makeInput()));
+
+    expect(fetchCalls).toBe(0);
+    // 重试不会补出凭证：不得再选身份，也不得把身份多标一次 failed。
+    expect(selector.selectCalls).toHaveLength(1);
+    expect(selector.releaseCalls).toHaveLength(1);
+    expect(selector.releaseCalls[0]!.result).toBe('failed');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.errorClass).toBe('credential_missing');
+    expect(errors[0]!.retryable).toBe(false);
+    expect(endCount).toBe(1);
+    expect(ledgers).toHaveLength(1);
+    expect(ledgers[0]).toMatchObject({
+      attemptNo: 1,
+      status: 'failed',
+      errorClass: 'credential_missing',
+    });
+    expect(frames).toHaveLength(0);
+  });
+
   it('连续输出前失败且 maxRetries=1：恰好两次尝试后放弃，第二个 error 事件收场', async () => {
     const fetchImpl: ExecuteDeps['fetchImpl'] = async () => {
       const broken = new ReadableStream<Uint8Array>({

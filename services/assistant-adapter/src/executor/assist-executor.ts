@@ -118,7 +118,8 @@ export interface SessionTrace {
 
 /**
  * 输出开始前的重试判定（裁决 2）：upstream_status 且原始状态 >=500、
- * upstream_unavailable 且非取消、upstream_body 三类重试；4xx（含 429、401、403）、
+ * upstream_unavailable 且非取消（credential_missing 除外，它补不出凭证）、
+ * upstream_body 三类重试；4xx（含 429、401、403）、
  * invalid_request、upstream_cancelled、identity/internal 类一律不重试。
  * upstream_status 优先取 UpstreamStatusError 携带的原始状态，避免 httpStatus
  * 字段的缺省回退（如 404 → 502）误判成可重试。
@@ -129,7 +130,9 @@ function isRetryableFailure(error: AdapterError): boolean {
     return status >= 500;
   }
   if (error.kind === 'upstream_unavailable') {
-    return error.errorClass !== 'upstream_cancelled';
+    // retryable 是子类表达「重试也无济于事」的口子：credential_missing 把它
+    // 覆盖为 false，重试补不出凭证，只会多选身份并把身份多标一次 failed。
+    return error.errorClass !== 'upstream_cancelled' && error.retryable;
   }
   return error.kind === 'upstream_body';
 }
