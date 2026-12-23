@@ -8,10 +8,9 @@ import { CONCURRENCY_RENEW_SCRIPT, CONCURRENCY_SCRIPT, RPM_SCRIPT } from '@jupit
 /**
  * Lua 脚本内联防漂移测试。
  *
- * 三个脚本常量是 services/seat-router/src/admission/scripts/ 下三个 .lua 文件的逐字内联
- * （本任务删除了 .lua 正本，内容内联进 src/admission/scripts.ts）。为防转写漂移，这里用
- * git show 读取内联前的历史版本（Task 3 完成提交 cbe6052，该提交里 .lua 文件仍存在），
- * 与导出常量逐字节比对，把常量钉死在历史正本上。
+ * 三个脚本常量的正本已内联进 src/admission/scripts.ts（历史上的 .lua 正本已随内联删除）。
+ * 为防转写漂移，这里用 git show 读取内联前的历史版本（Task 3 完成提交 cbe6052，该提交里
+ * .lua 文件仍存在），与导出常量逐字节比对，把常量钉死在历史正本上。
  *
  * 若未来有意修改脚本内容：先在本测试更新锚定提交为新正本提交，并在 commit message
  * 说明脚本语义变更（Redis 端原子语义变更属于规格级改动，需走 OpenSpec 变更）。

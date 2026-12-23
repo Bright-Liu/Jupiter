@@ -210,10 +210,10 @@ docker run --rm --entrypoint sh seat-router:test -c '
   node -v;
   test -e node_modules/@jupiter/admission/dist/index.js && echo "admission dist OK";
   test ! -e .env && echo "no .env";
-  ls node_modules | grep -c vitest || echo "no vitest"'
+  test ! -e node_modules/vitest/package.json && echo "no vitest"'
 ```
 
-预期依次为：`1000`（非 root 的 node 用户）、`v22.x`、`admission dist OK`（准入脚本已内联于 @jupiter/admission，随包的 dist 交付，镜像内不再有独立 .lua 文件）、`no .env`、`no vitest`（无开发依赖）。构建上下文错误的典型症状是构建第一阶段就报 `COPY failed` 或 `npm ci` 找不到 `@jupiter/contracts`。
+预期依次为：`1000`（非 root 的 node 用户）、`v22.x`、`admission dist OK`（准入脚本已内联于 @jupiter/admission，随包的 dist 交付，镜像内不再有独立 .lua 文件）、`no .env`、`no vitest`（按 `node_modules/vitest/package.json` 不存在判定，无开发依赖）。构建上下文错误的典型症状是构建第一阶段就报 `COPY failed` 或 `npm ci` 找不到 `@jupiter/contracts`。
 
 ### 数据库迁移
 
