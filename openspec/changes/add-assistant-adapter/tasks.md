@@ -15,13 +15,13 @@
 
 ## 3. 准入集成（依赖 foundation）
 
-- [ ] 3.1 等 add-platform-foundation Task 5–8 完成后，将 seat-router 的 APIKey 鉴权、模型授权、可信代理 IP、RPM、并发租约、correlation 与错误响应抽为共享 workspace 包，预期 seat-router 全量测试回归通过；此任务修改 seat-router，必须与 foundation 串行合并。
-- [ ] 3.2 在 assistant-adapter 装配共享准入链并保持「关联 ID → 鉴权 → IP → 模型授权 → RPM → 并发 → 上游」顺序，预期未授权、超限与依赖故障均在调用 Google 前被拒绝。
-- [ ] 3.3 实现 `/v1/models`、`/health/live`、`/health/ready`、`/metrics` 与优雅关闭，预期 Redis/PG 故障时 fail closed 且 ready 正确变化。
+- [x] 3.1 等 add-platform-foundation Task 5–8 完成后，将 seat-router 的 APIKey 鉴权、模型授权、可信代理 IP、RPM、并发租约、correlation 与错误响应抽为共享 workspace 包，预期 seat-router 全量测试回归通过；此任务修改 seat-router，必须与 foundation 串行合并。
+- [x] 3.2 在 assistant-adapter 装配共享准入链并保持「关联 ID → 鉴权 → IP → 模型授权 → RPM → 并发 → 上游」顺序，预期未授权、超限与依赖故障均在调用 Google 前被拒绝。
+- [x] 3.3 实现 `/v1/models`、`/health/live`、`/health/ready`、`/metrics` 与优雅关闭，预期 Redis/PG 故障时 fail closed 且 ready 正确变化。
 
 ## 4. 联调与验收
 
-- [ ] 4.1 使用 fake upstream 与真实 Redis/PostgreSQL 跑集成测试，预期覆盖 401、403、429、503、取消、断流与多副本 RPM/并发共享。
+- [x] 4.1 使用 fake upstream 与真实 Redis/PostgreSQL 跑集成测试，预期覆盖 401、403、429、503、取消、断流与多副本 RPM/并发共享。
 - [ ] 4.2 执行一次最小真实 streamAssist 查询并记录身份、项目、消耗和关联 ID，预期成功或失败均有证据；该步骤消耗真实额度，未经用户确认不执行 E8 式连发实验。
 - [ ] 4.3 为控制台通道与模型页增加 assistant-adapter 健康、模型与版本信息 live 适配，预期未就绪显示占位。
 - [ ] 4.4 运行 typecheck、单元/集成测试、`openspec validate add-assistant-adapter --strict`，预期全部通过并建立场景追踪；README 写明单身份限制、回滚与外部验收状态。
