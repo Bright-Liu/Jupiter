@@ -6,6 +6,7 @@ import {
   IdentityRepository,
   type PoolIdentityCreateInput,
 } from '../../src/scheduling/identity-repository.js';
+import { PolicyRepository } from '../../src/scheduling/policy-repository.js';
 import {
   createAdminClient,
   dropSeatControlSchema,
@@ -336,6 +337,51 @@ describe('scheduling-identity-repository (seat_control)', () => {
     it('returns null when updating or reading a missing identity', async () => {
       expect(await identities.findById('agy-missing')).toBeNull();
       expect(await identities.update('agy-missing', { notes: 'x' })).toBeNull();
+    });
+  });
+
+  describe('PolicyRepository', () => {
+    let policies: PolicyRepository;
+
+    beforeAll(() => {
+      policies = new PolicyRepository(pool);
+    });
+
+    /** 非敏感样例策略数据（简报指定）：纯限流参数，不含任何凭据字段。 */
+    const SAMPLE_POLICY = { rateLimitWindowMs: 600_000, rateLimitThreshold: 2 };
+
+    it('returns null when the global policy has never been written', async () => {
+      expect(await policies.get()).toBeNull();
+    });
+
+    it('round-trips a put policy through get', async () => {
+      const put = await policies.put(SAMPLE_POLICY, 'admin-1');
+      // 首次 put 走库层 version 默认值 1。
+      expect(put.version).toBe(1);
+      expect(put.policyData).toEqual(SAMPLE_POLICY);
+      expect(put.updatedBy).toBe('admin-1');
+      expect(put.updatedAt).toBeInstanceOf(Date);
+
+      const loaded = await policies.get();
+      expect(loaded).toEqual(put);
+    });
+
+    it('bumps version to 2 and overwrites data on the second put', async () => {
+      await policies.put(SAMPLE_POLICY, 'admin-1');
+      const overwritten = { rateLimitWindowMs: 300_000, rateLimitThreshold: 5 };
+      const second = await policies.put(overwritten, 'admin-2');
+      expect(second.version).toBe(2);
+      expect(second.policyData).toEqual(overwritten);
+      expect(second.updatedBy).toBe('admin-2');
+
+      const loaded = await policies.get();
+      expect(loaded).toEqual(second);
+    });
+
+    it('records updatedBy of the latest writer', async () => {
+      await policies.put(SAMPLE_POLICY, 'ops-a');
+      await policies.put(SAMPLE_POLICY, 'ops-b');
+      expect((await policies.get())?.updatedBy).toBe('ops-b');
     });
   });
 });
