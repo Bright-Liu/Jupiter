@@ -46,10 +46,18 @@ export async function truncateBusinessTables(client: Client): Promise<void> {
   await client.query('TRUNCATE seat_control.admin_audit');
 }
 
-/** 只清调度两张表：调度侧用例需要保留 callers 等基础平台数据时使用。 */
+/**
+ * 只清调度侧表（两张身份/策略表 + 20261224000001 引入的四张运行时表）：
+ * 调度侧用例需要保留 callers 等基础平台数据时使用。
+ * 六张表相互间无外键（事件/熔断行独立于身份行存在，审计留痕要求如此），并入同一条语句；
+ * RESTART IDENTITY 让 scheduling_events 的 bigserial 从头计数。
+ */
 export async function truncateSchedulingTables(client: Client): Promise<void> {
   await client.query(
-    'TRUNCATE seat_control.pool_identities, seat_control.scheduling_policy RESTART IDENTITY CASCADE'
+    'TRUNCATE seat_control.pool_identities, seat_control.scheduling_policy, ' +
+      'seat_control.scheduling_events, seat_control.scheduling_breakers, ' +
+      'seat_control.scheduling_identity_faults, seat_control.scheduling_model_blocks ' +
+      'RESTART IDENTITY CASCADE'
   );
 }
 
