@@ -1,6 +1,6 @@
 import { type Pool, type PoolClient } from 'pg';
 
-import { KEY_COMPONENT_PATTERN, type IdentityState } from '@jupiter/contracts';
+import { type IdentityState } from '@jupiter/contracts';
 
 import { type AuditContext, type AdminActor } from '../callers/service.js';
 import { AppError } from '../errors.js';
@@ -14,7 +14,7 @@ import {
 import { type IdentityStateEntry, IdentityStateStore } from './identity-state-store.js';
 import { PolicyRepository, type SchedulingPolicyRecord } from './policy-repository.js';
 import { SchedulingEventRepository } from './scheduling-event-repository.js';
-import { type BreakerRestoreInput, type BreakerScope } from './breaker-store.js';
+import { SchedulingBreakerStore, type BreakerScope } from './breaker-store.js';
 
 /**
  * 调度身份与策略的领域服务（tasks.md 4.1，Task 10）：编排身份/策略仓库、管理审计与
@@ -44,8 +44,10 @@ import { type BreakerRestoreInput, type BreakerScope } from './breaker-store.js'
  * - 新建身份按 reconciler 播种规则同步初始化：正常身份播种 reserve、停用/条款冻结身份
  *   落 frozen，让新建身份立即可被调度（不必等服务重启）。
  *
- * 事务边界：身份行、审计行、事件行在同一事务提交（CallerService 同法，业务行与审计行
- * 同生共死）；Redis 写在事务外（无分布式事务，按上面的提交后顺序补偿）。
+ * 事务边界：身份行、策略行、熔断器行与审计行、事件行在同一事务提交（CallerService 同法，
+ * 业务行与审计行同生共死）；熔断恢复用事务客户端重建 SchedulingBreakerStore（其构造接受
+ * QueryRunner 注入），恢复写行、channel_restored 事件与 admin_audit 补录同生共死。
+ * Redis 写在事务外（无分布式事务，按上面的提交后顺序补偿）。
  *
  * 409 判定采用 PG 23505 唯一冲突（create 单条 INSERT，主键冲突即并发安全的重复信号），
  * 不做先查后插的预检——预检在并发重复创建下有 TOCTOU 窗口，还要多一次往返。
@@ -55,19 +57,11 @@ import { type BreakerRestoreInput, type BreakerScope } from './breaker-store.js'
  * 与 callers 一期同口径）。
  */
 
-/** 人工恢复可注入的最小熔断面（SchedulingBreakerStore 满足该形状）。 */
-export interface BreakerRestorePort {
-  restore(scope: BreakerScope, input: BreakerRestoreInput): Promise<boolean>;
-}
-
 export interface IdentityServiceDeps {
   pool: Pool;
   identities: IdentityRepository;
   policy: PolicyRepository;
-  events: SchedulingEventRepository;
-  audit: AuditRepository;
   stateStore: IdentityStateStore;
-  breakers: BreakerRestorePort;
 }
 
 /** 身份的运行时合并视图：PG 登记记录 + Redis 七态与存活占用数（键不存在时为 null/0）。 */
@@ -150,8 +144,27 @@ const INT4_MAX = 2147483647;
 /** pool_identities.channel 的取值域（库层 CHECK 约束一致）。 */
 const IDENTITY_CHANNELS: ReadonlySet<string> = new Set(['channel1', 'channel2']);
 
+/**
+ * identity_id 的库层 CHECK 约束同款模式（migrations/20261223000001：仅小写、首字符限
+ * 字母数字、总长 3-64）。它是 contracts KEY_COMPONENT_PATTERN（^[A-Za-z0-9._-]{1,64}$）
+ * 的真子集，不损失 Redis 键段安全；服务层按它设闸，让非法输入在本层 400，而不是穿透到
+ * PG 23514 check_violation 变 500（服务层校验必须不松于库层约束）。
+ */
+const IDENTITY_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{2,63}$/;
+
+/** credential_ref 的库层 CHECK 约束上界（migrations/20261223000001：char_length <= 256）。 */
+const CREDENTIAL_REF_MAX_LENGTH = 256;
+
 function requireNonEmptyString(value: string, field: string): string {
   if (value.length === 0) throw invalidIdentityParams(`${field} must be a non-empty string`);
+  return value;
+}
+
+function requireCredentialRef(value: string): string {
+  requireNonEmptyString(value, 'credentialRef');
+  if (value.length > CREDENTIAL_REF_MAX_LENGTH) {
+    throw invalidIdentityParams(`credentialRef must be at most ${CREDENTIAL_REF_MAX_LENGTH} characters`);
+  }
   return value;
 }
 
@@ -182,8 +195,8 @@ function requireChannel(value: string): 'channel1' | 'channel2' {
 
 function requireIdentityId(value: string): string {
   requireNonEmptyString(value, 'identityId');
-  if (!KEY_COMPONENT_PATTERN.test(value)) {
-    throw invalidIdentityParams('identityId must match ^[A-Za-z0-9._-]{1,64}$ (Redis key segment)');
+  if (!IDENTITY_ID_PATTERN.test(value)) {
+    throw invalidIdentityParams('identityId must match ^[a-z0-9][a-z0-9._-]{2,63}$ (lowercase, 3-64 chars, aligned with the database constraint)');
   }
   return value;
 }
@@ -207,7 +220,7 @@ function validateCreateInput(input: IdentityCreateInput): PoolIdentityCreateInpu
     identityId: requireIdentityId(input.identityId),
     channel: requireChannel(input.channel),
     projectRef: requireNonEmptyString(input.projectRef, 'projectRef'),
-    credentialRef: requireNonEmptyString(input.credentialRef, 'credentialRef'),
+    credentialRef: requireCredentialRef(input.credentialRef),
     allowedModels: requireAllowedModels(input.allowedModels),
     maxConcurrency: requireMaxConcurrency(input.maxConcurrency),
     enabled: input.enabled,
@@ -225,7 +238,7 @@ function validatePatchInput(input: IdentityPatchInput): PoolIdentityPatch {
     fieldCount += 1;
   }
   if (input.credentialRef !== undefined) {
-    patch.credentialRef = requireNonEmptyString(input.credentialRef, 'credentialRef');
+    patch.credentialRef = requireCredentialRef(input.credentialRef);
     fieldCount += 1;
   }
   if (input.allowedModels !== undefined) {
@@ -268,8 +281,10 @@ export interface IdentityPatchInput {
 /** 事务内使用的仓库集合：全部绑定同一 PoolClient，业务行与审计/事件行同生共死。 */
 interface TransactionRepositories {
   identities: IdentityRepository;
+  policy: PolicyRepository;
   events: SchedulingEventRepository;
   audit: AuditRepository;
+  breakers: SchedulingBreakerStore;
 }
 
 /** patch 是否触启停/冻结字段；目标态按 reconciler 规则 1 判定（停用或条款冻结 → frozen）。 */
@@ -287,19 +302,13 @@ export class IdentityService {
   private readonly pool: Pool;
   private readonly identities: IdentityRepository;
   private readonly policy: PolicyRepository;
-  private readonly events: SchedulingEventRepository;
-  private readonly audit: AuditRepository;
   private readonly stateStore: IdentityStateStore;
-  private readonly breakers: BreakerRestorePort;
 
   constructor(deps: IdentityServiceDeps) {
     this.pool = deps.pool;
     this.identities = deps.identities;
     this.policy = deps.policy;
-    this.events = deps.events;
-    this.audit = deps.audit;
     this.stateStore = deps.stateStore;
-    this.breakers = deps.breakers;
   }
 
   /** 管理查询：身份列表带 Redis 运行态合并（state/pod/inflight）。读操作不入审计。 */
@@ -393,43 +402,48 @@ export class IdentityService {
 
   /**
    * 更新 global 调度策略：仓库层原子 upsert（version 由库层自增，无应用层读改写窗口，
-   * 「version 乐观锁沿用」即沿用该机制）；审计与 policy_updated 事件双落 before/after
-   * 白名单快照。policyData 内容本身不深校验（消费方 FaultHandler 对缺键有代码内默认表）。
+   * 「version 乐观锁沿用」即沿用该机制）；策略行、审计行、policy_updated 事件行同事务
+   * 提交——append 失败整体回滚，不存在「策略已生效、审计缺失」窗口。before/after 白名单
+   * 快照双落。policyData 内容本身不深校验（消费方 FaultHandler 对缺键有代码内默认表）。
    */
   async updatePolicy(actor: AdminActor, policyData: Record<string, unknown>, context: AuditContext = {}): Promise<SchedulingPolicyRecord> {
     if (Object.keys(policyData).length === 0) {
       throw invalidPolicyParams('policyData must contain at least one key');
     }
-    const before = await this.policy.get();
-    const after = await this.policy.put(policyData, actor.actor);
-    await this.audit.append({
-      actor: actor.actor,
-      actorRole: actor.actorRole,
-      action: 'policy.update',
-      correlationId: context.correlationId,
-      sourceIp: context.sourceIp,
-      beforeData: policySnapshot(before?.policyData ?? null),
-      afterData: policySnapshot(after.policyData),
+    return this.inTransaction(async (tx) => {
+      const before = await tx.policy.get();
+      const after = await tx.policy.put(policyData, actor.actor);
+      await tx.audit.append({
+        actor: actor.actor,
+        actorRole: actor.actorRole,
+        action: 'policy.update',
+        correlationId: context.correlationId,
+        sourceIp: context.sourceIp,
+        beforeData: policySnapshot(before?.policyData ?? null),
+        afterData: policySnapshot(after.policyData),
+      });
+      await tx.events.append({
+        kind: 'policy_updated',
+        actor: actor.actor,
+        correlationId: context.correlationId,
+        sourceIp: context.sourceIp,
+        details: {
+          before: policySnapshot(before?.policyData ?? null),
+          after: policySnapshot(after.policyData),
+          beforeVersion: before?.version ?? null,
+          afterVersion: after.version,
+        },
+      });
+      return after;
     });
-    await this.events.append({
-      kind: 'policy_updated',
-      actor: actor.actor,
-      correlationId: context.correlationId,
-      sourceIp: context.sourceIp,
-      details: {
-        before: policySnapshot(before?.policyData ?? null),
-        after: policySnapshot(after.policyData),
-        beforeVersion: before?.version ?? null,
-        afterVersion: after.version,
-      },
-    });
-    return after;
   }
 
   /**
-   * 人工恢复熔断（审批位）：语义只管 scope 取值域；恢复动作与 scheduling_events 行由
-   * SchedulingBreakerStore.restore 负责（事件 kind=channel_restored），本方法补 admin_audit
-   * 行（仅有效恢复——幂等无效恢复与「审计记生效变更」的既有口径一致，重复恢复不出审计行）。
+   * 人工恢复熔断（审批位）：语义只管 scope 取值域。恢复动作经事务客户端重建的
+   * SchedulingBreakerStore 执行（其构造接受 QueryRunner 注入，breaker-store 头注释
+   * 「调用方如需强一致可传事务连接」的落实）：熔断器行、channel_restored 事件行与
+   * admin_audit 补录同事务提交，消除「恢复已生效、审计缺失」窗口。仅有效恢复出审计行
+   * （幂等无效恢复与「审计记生效变更」的既有口径一致，重复恢复不出审计行）。
    */
   async restoreBreaker(actor: AdminActor, scope: string, context: AuditContext = {}): Promise<{ scope: BreakerScope; restored: boolean }> {
     if (scope !== 'pool' && scope !== 'channel:channel2') {
@@ -438,22 +452,24 @@ export class IdentityService {
         statusCode: 400,
       });
     }
-    const restored = await this.breakers.restore(scope, {
-      actor: actor.actor,
-      sourceIp: context.sourceIp,
-      correlationId: context.correlationId,
-    });
-    if (restored) {
-      await this.audit.append({
+    return this.inTransaction(async (tx) => {
+      const restored = await tx.breakers.restore(scope, {
         actor: actor.actor,
-        actorRole: actor.actorRole,
-        action: 'breaker.restore',
-        correlationId: context.correlationId,
         sourceIp: context.sourceIp,
-        afterData: { scope, restored: true },
+        correlationId: context.correlationId,
       });
-    }
-    return { scope, restored };
+      if (restored) {
+        await tx.audit.append({
+          actor: actor.actor,
+          actorRole: actor.actorRole,
+          action: 'breaker.restore',
+          correlationId: context.correlationId,
+          sourceIp: context.sourceIp,
+          afterData: { scope, restored: true },
+        });
+      }
+      return { scope, restored };
+    });
   }
 
   /** 提交后的 Redis 七态同步：pod 清空、代次在现值之上 +1、updatedAtMs 取本次同步时刻。 */
@@ -478,8 +494,10 @@ export class IdentityService {
   }
 
   /**
-   * 在单个事务里执行一段编排：用事务客户端重建仓库实例，保证业务行与审计/事件行
-   * 要么都落库、要么都不落库（CallerService 同法）。
+   * 在单个事务里执行一段编排：用事务客户端重建仓库实例（身份/策略/熔断器与审计、事件），
+   * 保证业务行与审计/事件行要么都落库、要么都不落库（CallerService 同法）。PolicyRepository
+   * 的 put 是 ON CONFLICT 原子 upsert，SchedulingBreakerStore 构造接受 QueryRunner 注入
+   * （breaker-store 头注释「调用方如需强一致可传事务连接」），二者在事务客户端上复用无障碍。
    */
   private async inTransaction<T>(work: (tx: TransactionRepositories) => Promise<T>): Promise<T> {
     const client: PoolClient = await this.pool.connect();
@@ -487,8 +505,10 @@ export class IdentityService {
       await client.query('BEGIN');
       const tx: TransactionRepositories = {
         identities: new IdentityRepository(client),
+        policy: new PolicyRepository(client),
         events: new SchedulingEventRepository(client),
         audit: new AuditRepository(client),
+        breakers: new SchedulingBreakerStore(client),
       };
       const result = await work(tx);
       await client.query('COMMIT');

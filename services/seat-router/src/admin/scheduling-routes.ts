@@ -6,14 +6,11 @@ import { resolveSourceIp } from '../admission/source-ip.js';
 import { type AdminActor, type AuditContext } from '../callers/service.js';
 import { type AdminPrincipal } from '../auth/admin-auth.js';
 import { adminAuth } from '../auth/admin-auth.js';
-import { AuditRepository } from '../audit/audit-repository.js';
 import { AppError } from '../errors.js';
-import { SchedulingBreakerStore } from '../scheduling/breaker-store.js';
 import { IdentityRepository } from '../scheduling/identity-repository.js';
 import { IdentityService, type IdentityRuntimeView } from '../scheduling/identity-service.js';
 import { IdentityStateStore } from '../scheduling/identity-state-store.js';
 import { type SchedulingPolicyRecord, PolicyRepository } from '../scheduling/policy-repository.js';
-import { SchedulingEventRepository } from '../scheduling/scheduling-event-repository.js';
 import {
   identityCreateBodySchema,
   identityPatchBodySchema,
@@ -37,7 +34,6 @@ export interface SchedulingAdminRouteDeps {
   pool: Pool;
   /** 身份七态存储的专属 Redis 连接；本模块不建连接、不关闭连接。 */
   redis: Redis;
-  audit: AuditRepository;
   /** 可信代理网段（TRUSTED_PROXY_CIDRS）。审计来源 IP 据此解析 X-Forwarded-For。 */
   trustedProxyCidrs: readonly string[];
 }
@@ -108,15 +104,14 @@ export function registerSchedulingAdminRoutes(app: FastifyInstance, deps: Schedu
   const requireReader = adminAuth(deps, 'ops');
   const { trustedProxyCidrs } = deps;
 
+  // IdentityService 在事务内用事务客户端自建全部仓库（业务行与审计/事件行同生共死），
+  // 本模块只提供池级依赖：身份仓库（列表查询）与策略仓库（策略查询）。
   const identities = new IdentityRepository(deps.pool);
   const service = new IdentityService({
     pool: deps.pool,
     identities,
     policy: new PolicyRepository(deps.pool),
-    events: new SchedulingEventRepository(deps.pool),
-    audit: deps.audit,
     stateStore: new IdentityStateStore({ redis: deps.redis }),
-    breakers: new SchedulingBreakerStore(deps.pool),
   });
 
   app.get('/admin/v1/identities', { preHandler: requireReader }, async () => {

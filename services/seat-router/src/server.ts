@@ -57,12 +57,12 @@ try {
     trustedProxyCidrs: config.trustedProxyCidrs,
   });
   // 调度管理面（4.1）：身份/策略/熔断恢复 API；IdentityStateStore 在注册内独占 redis 连接。
+  // 审计行由 IdentityService 在自身事务内落库，不走共享 audit 实例。
   registerSchedulingAdminRoutes(app, {
     adminTokens: config.adminTokens,
     opsTokens: config.opsTokens,
     pool,
     redis,
-    audit,
     trustedProxyCidrs: config.trustedProxyCidrs,
   });  // 模型接口：鉴权 preHandler 与 RPM 限制器共享同一批仓库与 Redis 连接。
   const keys = new ApiKeyRepository(pool);

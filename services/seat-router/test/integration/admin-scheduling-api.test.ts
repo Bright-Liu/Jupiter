@@ -7,7 +7,6 @@ import { buildIdentityStateKey } from '@jupiter/contracts';
 
 import { buildApp } from '../../src/app.js';
 import { registerSchedulingAdminRoutes } from '../../src/admin/scheduling-routes.js';
-import { AuditRepository } from '../../src/audit/audit-repository.js';
 import { closeDb, createDb } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
 import { SchedulingBreakerStore } from '../../src/scheduling/breaker-store.js';
@@ -32,8 +31,9 @@ import {
  * - admin token 写全通（POST identities / PATCH identities / PATCH policy / POST breakers restore）。
  * - ops token 写全部 403 admin_forbidden，读（GET identities / policy）200。
  * - 创建→查询往返：credential_ref 返回的是引用串本身，响应无 credential_value/token 类字段。
- * - 重复创建 409 identity_conflict；负并发/空模型数组/未知 channel/非法 identity_id 400
- *   invalid_identity_params；请求体形状错误 422 invalid_request_body（分层：形状 422 路由层，
+ * - 重复创建 409 identity_conflict；负并发/空模型数组/未知 channel/非法 identity_id
+ *   （含分隔符、大写、过短、下划线开头）/超长 credentialRef 400 invalid_identity_params；
+ *   请求体形状错误 422 invalid_request_body（分层：形状 422 路由层，
  *   语义 400 服务层，与既有 admin/routes.ts 一致）。
  * - PATCH 冻结后 Redis state=frozen（pod=null）且 identity_updated 事件在场；解冻回 reserve。
  * - policy PATCH 后 GET 返回新值，审计 before ≠ after（白名单键 classification）。
@@ -98,7 +98,6 @@ describe('身份与调度策略管理 API', () => {
       opsTokens: [OPS_TOKEN],
       pool,
       redis: storeRedis,
-      audit: new AuditRepository(pool),
       // 本地 inject 的对端地址是 127.0.0.1，列为可信代理以驱动审计来源 IP 解析。
       trustedProxyCidrs: ['127.0.0.1/32'],
     });
@@ -238,13 +237,17 @@ describe('身份与调度策略管理 API', () => {
       expect(duplicate.json().error.code).toBe('identity_conflict');
     });
 
-    it('400：负并发、零并发、空模型数组、未知 channel、非法 identity_id（语义校验归服务层）', async () => {
+    it('400：负并发、零并发、空模型数组、未知 channel、非法 identity_id、超长 credentialRef（服务层校验对齐库层 CHECK）', async () => {
       for (const [label, payload] of [
         ['负并发', { ...CREATE_BASE, maxConcurrency: -1 }],
         ['零并发', { ...CREATE_BASE, maxConcurrency: 0 }],
         ['空模型数组', { ...CREATE_BASE, allowedModels: [] }],
         ['未知 channel', { ...CREATE_BASE, channel: 'channel9' }],
         ['identity_id 含分隔符', { ...CREATE_BASE, identityId: 'bad:id' }],
+        ['identity_id 大写', { ...CREATE_BASE, identityId: 'Abc-01' }],
+        ['identity_id 两位', { ...CREATE_BASE, identityId: 'ab' }],
+        ['identity_id 下划线开头', { ...CREATE_BASE, identityId: '_abc' }],
+        ['credentialRef 超 256 字符', { ...CREATE_BASE, credentialRef: `k8s:secret/${'a'.repeat(256)}` }],
         ['空 projectRef', { ...CREATE_BASE, projectRef: '' }],
       ] as const) {
         const response = await injectJSON('POST', '/admin/v1/identities', ADMIN_AUTH, payload);
