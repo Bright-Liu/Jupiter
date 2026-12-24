@@ -172,6 +172,32 @@ describe('IdentityStateStore（真实 Redis）', () => {
       expect(final?.generation).toBe(2);
       expect(final).toEqual(ra ? a : b);
     });
+
+    it('同实例并发 CAS + acquire 交错 10 轮：acquire 的 EXEC 不剥在飞 CAS 的 WATCH，每轮恰一真一假（WATCH 互斥回归·交错）', async () => {
+      // 二轮评审实证的缺陷：acquire 的盲写事务虽自身无 WATCH，但其 EXEC 会无差别取消
+      // 同连接全部 WATCH——不入锁就等于给同实例在飞 CAS 留一条失护通道。修复 = acquire
+      // 事务同样进实例互斥锁；本测试用「CAS+CAS+acquire 同起点并发」交错 10 轮锁死该契约
+      // （acquire 未入锁时，其 EXEC 落在两个 CAS 的 WATCH 与 EXEC 之间，双 true 复现）。
+      await store.setState('agy-cas-acq-race', makeEntry({ generation: 1 }));
+      for (let round = 1; round <= 10; round += 1) {
+        const a = makeEntry({ state: 'busy', pod: 'pod-a', generation: round + 1, updatedAtMs: T0 + round });
+        const b = makeEntry({ state: 'cold', pod: 'pod-b', generation: round + 1, updatedAtMs: T0 + round + 1000 });
+
+        const [ra, rb, leaseId] = await Promise.all([
+          store.compareAndSetState('agy-cas-acq-race', round, a),
+          store.compareAndSetState('agy-cas-acq-race', round, b),
+          store.acquireInflightLease('agy-cas-acq-race', 60_000, T0),
+        ]);
+        expect(leaseId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
+        expect([ra, rb].filter(Boolean)).toHaveLength(1);
+        const final = await store.getState('agy-cas-acq-race');
+        expect(final).toEqual(ra ? a : b);
+      }
+      // 10 轮各推进一代：起点 1 → 终点 11；10 次 acquire 各留一个存活租约（acquire 每轮都真实执行）。
+      await expect(store.getState('agy-cas-acq-race')).resolves.toMatchObject({ generation: 11 });
+      await expect(store.countInflight('agy-cas-acq-race', T0 + 1000)).resolves.toBe(10);
+    });
   });
 
   describe('并发租约（HASH，field=服务端 randomUUID，value=过期毫秒）', () => {

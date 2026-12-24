@@ -39,16 +39,22 @@ import type { Redis } from 'ioredis';
  * - 多步读改写（CAS、release 校验删除、429 窗口重置、冷却 TTL 伸缩）一律 WATCH/MULTI
  *   乐观锁：WATCH 键 → 读 → 校验 → MULTI 写 → EXEC；EXEC 返回 null（WATCH 被并发写入打断）
  *   按冲突重试，最多 CAS_MAX_RETRIES 次重试仍冲突则抛错（不静默吞冲突）。
- * - 无读依赖的盲写（acquire 的 HSET+PEXPIRE）用 MULTI 打包即可，无需 WATCH。
+ * - 无读依赖的盲写（acquire 的 HSET+PEXPIRE）用 MULTI 打包即可，自身无需 WATCH；但其
+ *   EXEC 同样会清掉同连接上的全部 WATCH，故仍须进实例互斥锁（见下「实例级互斥契约」）。
  *
  * 实例级互斥契约（评审修复：共享连接上的 WATCH/MULTI 失护）：
- * - EXEC 会清除同一连接上的全部 WATCH，而 ioredis 在 exec() 时才把 MULTI…EXEC 批量发出；
- *   因此同一注入连接上两个重叠的 watch 类调用会相互清掉对方的 WATCH，双双无保护执行
- *   （评审实证：同连接并发 CAS 同代次双 true、静默丢更新）。跨连接并发不受影响——
- *   这正是单连接集成测试测不出的盲区。
- * - 本 store 实例内置进程级 async mutex（自实现 promise 链，不新增依赖），串行化全部
- *   watch→exec 段（CAS / release / recordRate429 / setRate429Cooldown）；无 watch 的
- *   读写（getState/setState、acquire/countInflight、粘滞）不进锁，单命令本身原子。
+ * - Redis 中任何 EXEC（无论属于哪个事务）都会取消同一连接上的全部 WATCH，而 ioredis 在
+ *   exec() 时才把 MULTI…EXEC 批量发出；因此同一注入连接上重叠的事务会相互破坏对方的
+ *   WATCH 保护——带 WATCH 的段被任何未入锁的 EXEC 插队后即失去冲突检测，等价于无保护
+ *   执行（评审实证：同连接并发 CAS 同代次双 true、静默丢更新；acquire 的盲写事务 EXEC
+ *   同样能剥掉在飞 watch 段的 WATCH，首轮修复曾漏掉它）。跨连接并发不受影响——这正是
+ *   单连接集成测试测不出的盲区。
+ * - 本 store 实例内置进程级 async mutex（自实现 promise 链，不新增依赖），串行化实例内
+ *   所有 MULTI/EXEC：CAS / release / recordRate429 / setRate429Cooldown 的 watch→exec 段，
+ *   以及 acquire 的盲写事务（它的 EXEC 会剥掉同连接在飞段的 WATCH，必须同锁串行）。
+ *   不产生 EXEC 的单命令读写（getState/setState、countInflight、getRate429、粘滞 SET/DEL）
+ *   不进锁——单命令本身原子，且不会剥掉任何 WATCH；它们若与 watch 段改到同一个键，只会
+ *   触发该段 EXEC 合法的中止重试，不构成丢更新通道。
  * - 装配约定：一个 store 实例独占一个注入连接（每进程一连接是组 1.3 的正常消费模式）；
  *   跨实例 / 跨连接并发由 Redis WATCH 本身保护。不要让两个 store 实例共享同一连接。
  *
@@ -280,20 +286,24 @@ export class IdentityStateStore {
 
   /**
    * 占用一个并发租约，返回服务端生成的 leaseId（UUID，绝不由调用方指定）。
-   * HSET 与键级 PEXPIRE 用 MULTI 打包原子落库（无读依赖，无需 WATCH）。
+   * HSET 与键级 PEXPIRE 用 MULTI 打包原子落库（无读依赖，自身无需 WATCH）。
+   * 事务仍经实例级互斥锁串行：EXEC 无差别取消同连接全部 WATCH，本事务不入锁就会剥掉
+   * 同实例在飞 watch 段（如 CAS）的 WATCH，留下丢更新通道（见头注释「实例级互斥契约」）。
    */
   async acquireInflightLease(identityId: string, ttlMs: number, nowMs: number = Date.now()): Promise<string> {
     const key = this.inflightKey(identityId);
     const leaseId = randomUUID();
-    const execResult = await this.redis
-      .multi()
-      .hset(key, leaseId, String(nowMs + ttlMs))
-      .pexpire(key, ttlMs)
-      .exec();
-    if (execResult?.some(([error]) => error !== null)) {
-      throw new Error(`inflight lease write failed: ${key}`);
-    }
-    return leaseId;
+    return this.withWatchLock(async () => {
+      const execResult = await this.redis
+        .multi()
+        .hset(key, leaseId, String(nowMs + ttlMs))
+        .pexpire(key, ttlMs)
+        .exec();
+      if (execResult?.some(([error]) => error !== null)) {
+        throw new Error(`inflight lease write failed: ${key}`);
+      }
+      return leaseId;
+    });
   }
 
   /**
