@@ -164,3 +164,128 @@ support.ts 的 2 处删除位于既有 `truncateBusinessTables`：TRUNCATE 语�
 - Task 5 第一轮：identity-state-store 加实例级互斥锁。
 - Task 5 第二轮：acquire 改为事务内持锁。
 - Task 6 一轮：过期租约测试断言改 toContain（容忍键级 TTL 残留字段的竞态）。
+
+---
+
+# 验证报告：组 2-4（tasks 2.1–4.2）
+
+日期：2026-12-24。验证时点 HEAD：`19c6ce8`。BASE：`59bb29e`（master，组 1 已合并）。
+
+## 1. 范围声明
+
+本部分覆盖组 2-4：tasks.md 2.1–2.4（粘滞与派发）、3.1–3.3（错误分类与熔断）、4.1–4.2（管理 API 与查询）。
+
+组 5 全部条目 BLOCKED-ON-E3/E8，本轮禁做。6.1 的依赖（seat-ledger 真实聚合、add-agy-runtime 测试实例）未就绪，按 tasks.md 6.1 原文用 fake 完成 core 验证（双副本一致性测试），真实聚合接入未做。6.2–6.4 未实施。
+
+**本地资源裁定（2026-12-24 用户指令）**：本地不启动 docker 容器，不跑集成测试与 migrate。本地验证面为 unit + typecheck + openspec validate。集成测试代码照常交付并标 DEFERRED，真实 Redis/PG 集成与双副本真机验证统一后移九江真机部署阶段。本报告不构成整个 change 的验收。
+
+## 2. 实测命令与结果
+
+全部在 worktree `services/seat-router`（除注明处）执行。验证时点分支 HEAD `19c6ce8`，工作树干净。
+
+| 命令 | 退出码 | 结果 |
+| :--- | :--- | :--- |
+| `npm test`（unit） | 0 | Test Files 13 passed (13)，Tests 226 passed (226) |
+| `npm run typecheck` | 0 | tsc --noEmit 无输出，干净 |
+| `npm run typecheck --workspaces --if-present`（worktree 根） | 0 | `@jupiter/contracts`、`@jupiter/ledger-client`、`@jupiter/console` 通过 |
+| `npx openspec validate add-seat-pool-scheduling --strict` | 0 | `Change 'add-seat-pool-scheduling' is valid` |
+
+勾选 tasks.md 2.1–4.2 后复跑 openspec validate --strict，仍为 valid。
+
+未执行（DEFERRED 至九江）：`npm run test:integration`、`npm run migrate`、`docker compose up`。本组集成测试代码已交付共 10 个新文件与 2 个既有文件扩展（见第 3 节），九江首跑清单见第 5 节。组 1 报告中的容器实跑数据为裁定前历史，九江需全部重跑。
+
+## 3. 组 2-4 交付物
+
+`git diff --stat 59bb29e..19c6ce8`：36 文件（含计划文档与台账），交付物 35 个，全部位于 `services/seat-router/`。
+
+| 交付物 | 职责 |
+| :--- | :--- |
+| migrations/20261224000001_scheduling_core_runtime.js | 四张新表：`scheduling_events`（调度审计事件）、`scheduling_breakers`（整池/通道熔断）、`scheduling_identity_faults`（身份级故障确认计数）、`scheduling_model_blocks`（模型封锁截止） |
+| src/scheduling/session-resolver.ts | 会话键解析：caller+sessionId/提示指纹 → 服务端 `computeSessionDigest` 摘要，原文不进键 |
+| src/scheduling/sticky-manager.ts | 粘滞绑定查询/写入/清除（跨副本共享），重绑定记 `sticky_rebind` 事件 |
+| src/scheduling/identity-state-store.ts（追加） | `acquireInflightSlot`：WATCH/MULTI 条件式原子并发占用，封死 TOCTOU |
+| src/scheduling/candidate-selector.ts | 候选过滤：冷却/冻结/停用/配额/并发/模型封锁/熔断/Pod 不健康，排除理由一一随结果返回 |
+| src/scheduling/seat-agent.ts | `SeatAgentClient` 端口与 `FakeSeatAgent`（脚本/挂起模式），供派发服务与双副本测试注入 |
+| src/scheduling/dispatch-service.ts | 派发流水线「粘滞命中 → 候选过滤 → 原子占用 → 派发 → 释放」，回合生命周期与重绑定白名单 |
+| src/scheduling/scheduling-errors.ts | `SchedulingUnavailableError`（含 retryAfterSeconds）等调度错误类型 |
+| src/scheduling/upstream-error-classifier.ts | 可配置 429/403 分类器（默认规则集内置） |
+| src/scheduling/fault-handler.ts | 429 处置（配额一次判完/限速 10 分钟窗 2 次冷却/未知只记录）、403 四分类处置（tos 通道冻结/auth 双重确认停用/model 24h 封锁/hv 整池熔断）、Google 5xx 不换号 |
+| src/scheduling/breaker-store.ts | 整池/通道熔断标志的 PG 读写与 freeze/restore 审计事件 |
+| src/scheduling/model-block-store.ts | 身份级模型封锁的 PG 读写 |
+| src/scheduling/scheduling-metrics.ts | `jupiter_identity_state_count` gauge（七态全量覆盖）与 `jupiter_identity_rejections_total` counter，名字过注册表 schema |
+| src/scheduling/identity-service.ts | 身份 CRUD/启停/冻结解冻/策略查询/熔断人工恢复，服务层校验对齐库层约束，写路径全事务化（审计同事务） |
+| src/admin/scheduling-routes.ts + scheduling-schemas.ts | REST：`/admin/v1/identities` CRUD、`/admin/v1/scheduling/policy`、`/admin/v1/scheduling/breakers/:scope/restore`、`/admin/v1/scheduling/state`、`/admin/v1/scheduling/events`；admin 可写 ops 只读 |
+| src/scheduling/scheduling-query-service.ts | 调度状态十字段 DTO 白名单查询（Redis 过滤+分页）与事件查询（空态返回 `{events:[],total:0}`），last_error_class 用 DISTINCT ON 单查询 |
+| src/server.ts | 装配上述服务与路由（+10 行） |
+| test/unit/ 新增 4 文件 | session-resolver、fake-seat-agent、upstream-error-classifier、scheduling-metrics 的单元测试 |
+| test/integration/ 新增 10 文件 | 事件仓库、粘滞、候选过滤、派发服务、429/403 故障处置、指标、管理 API、查询 API、双副本一致性（fake） |
+| test/integration/ 既有 2 文件扩展 | scheduling-state-store.test.ts（追加占用用例）、support.ts（truncateSchedulingTables 扩入四张新表） |
+
+## 4. 已知限制与偏差登记
+
+1. **D1 偏差（design 已记）**：认证宽限、人机验证、模型封锁、整池/通道熔断标志落 PG 新表而非 Redis 新键。原因：shared/contracts 冻结，不能新增键格式。
+2. **draft 错误码不映射生产响应**：`identity_unavailable`/`channel_frozen_by_tos`/`daily_quota_exhausted` 未转正；`SchedulingUnavailableError` 非 AppError 不进 HTTP 映射。2.4 交付停在错误类型与行为层（拒绝发生在调用 agent 之前、Retry-After 字段、排队上限参数化）。
+3. **I-1（最终评审登记）：rate_limited 状态无自动退出路径**。写入侧 fault-handler 置 `state=rate_limited`（SET 无 TTL）；候选选择器按状态名排除（与截止时刻无关）；释放路径的 RELEASE_BLOCKING_STATES 阻止回迁 warm_idle；reconciler 规则保留既有状态。净效果：10 分钟窗内吃满 2 次限速 429 的身份被永久 bench。当前处置器零生产调用方（见第 4 条），缺陷潜伏且方向 fail-closed（只损失容量不超额放行）。手动恢复：管理员 PATCH 身份或删 Redis 状态键。后续任务须立 follow-up：限速冷却到期解除机制（选择器判据改按截止时刻，或状态写带 TTL）。
+4. **I-2（最终评审登记）：FaultHandler/classifyUpstreamError 零生产调用方**。3.1/3.2 交付为库态模块（唯一调用方是 metrics 测试注入），真实上游错误到达时的分类处置接线归后续 seat-agent 真实客户端接入任务。3.1/3.2 的测试验证的是模块行为，不是运行链路。
+5. **6.1 fake 阻塞**：seat-ledger 真实聚合与 add-agy-runtime 测试实例未就绪。已按 tasks.md 6.1 原文用 fake 完成 core 验证：`scheduling-dual-replica.test.ts` 四场景（同会话跨副本粘滞命中/两副本争抢单名额恰一成功/通道熔断双侧拒绝/身份吊销即时生效），两副本各独占一条 Redis 连接。真实双进程与真机集成 DEFERRED 至九江。
+6. **SchedulingInputError 位置**：留在 session-resolver.ts，当前无消费者（dispatch 不做会话解析）。后续 HTTP 接线时直接从 session-resolver 导入，不迁文件。
+7. **连接前置约束**：IdentityStateStore 一实例独占一条 Redis 连接。server.ts 装配第二个 store 实例时必须另建连接，不得复用。
+8. **state-reconciler 未在 server.ts 装配**（组 1 交接项，本轮维持未装配）：Redis 写失败的兜底恢复未接入启动流程，九江部署时决策装配方式。
+9. **M3 悬账**：粘滞命中回合若 agent 返回新上游会话号，不回写绑定（需 StickyManager 静默更新口）。影响：绑定内 session 上游侧漂移，功能不受阻。后续立项。
+10. **重绑定白名单**：仅持久故障（state_frozen/tos_frozen/disabled/quota_exhausted）允许会话重建；model_mismatch/concurrency_full 等瞬时排除按无可用身份拒绝且保留绑定（最终评审确认为既定裁定）。
+
+## 5. 九江真机首跑清单
+
+1. 拉起 PG/Redis（本地历史用 compose 5434/6380；集群内已有 New API/PG/Redis 等价物），执行 `npm run migrate`，确认四张新表建成且幂等。
+2. `npm run test:integration` 全量：组 1 既有套件 + 本组 10 个新集成文件，预期全部通过。
+3. 双副本一致性 `scheduling-dual-replica.test.ts` 四场景真跑；场景 2 的 `waitFor`（2s 上限）在慢机上的失败信号为 `condition not met within 2000ms`，属干净失败。
+4. 复跑 `npm test`、`npm run typecheck`、`npx openspec validate add-seat-pool-scheduling --strict`。
+5. 若九江环境与本地推演有行为差，按本报告第 4 节逐条核对是否为已登记限制。
+
+## 6. deferred minors（最终评审 triage：必须本轮修=无）
+
+| 项 | 判定 |
+| :--- | :--- |
+| T1① events count/分页双查询无快照一致 | 延期：事件只追加，改 `count(*) OVER ()` 属 polish |
+| T1② truncate 测试支撑 `+` 拼串 | 延期：无运行时影响 |
+| T1③ 事件 list 负 limit/offset | 延期：HTTP 面 zod 已封死，仓库直调方全内部 |
+| T2① bind 读改写无原子性 | 延期：后果仅事件重复，无超额放行；修复撞「不新增 Lua」纪律 |
+| T2② 测试 KEYS 断言 | 延期：测试专用，清理路径已用 SCAN |
+| T3① 头注释 watch 枚举缺方法名 / T3② NaN fail-open / T3③ 孤儿 WATCH | 延期：文档性/仅错误装配可达/组 1 既有暴露面 |
+| T4①②③ 传参风格/冗余 slice/串行 await | 延期：polish |
+| T4④ 封锁到期→保留测试、T5①② agent 顺修 | 已闭环（最终评审核实在场） |
+| T6/M2 悬空绑定无测试钉 | 延期：无物理删除 API，需手工 DB 手术才可达 |
+| T6/M3 粘滞新会话号不回写 | 延期：见第 4 节第 9 条 |
+| T8① 重复 freeze 追加 before=after 事件 | 延期：幂等终态正确，台账式重复 |
+| T8② handleTos403 PG 查无身份仍递增指标 | 延期：防御分支，口径不一致属 minor |
+| T8④ 事件 before/after 表述偏差 | 留档 |
+| T9① / T8③ 报告例数笔误 | 本报告已按实测数落笔（unit 13 文件 226 例） |
+| T9②③ 串行 await/测试助手拷贝 | 延期：polish |
+| T10① 「独占连接」注释失实 | 延期+强制注记：见第 4 节第 7 条 |
+| T10② server.ts 注释错位 | 延期：纯注释 |
+| T10③④ listIdentities N+1/patch 预读 | 延期：读路径 polish |
+| T11① 空字符串过滤参数 | 延期：约定「清空即省略」交接 console 任务 |
+| T11② loadLastErrorClasses 直连 SQL | 延期：只读参数化白名单，repo 化属结构优化 |
+| M-2 events 表无二级索引 | 延期：审计流量级可接受，量级上来补 `(identity_id, event_id)` |
+| M-3 表名限定风格不一 | 留档：pool search_path 已钉死，行为正确 |
+
+## 7. 评审修复史（组 2-4）
+
+- Task 6 一轮（commit 40c9f12）：重绑定白名单化（REBIND_ELIGIBLE_REASONS）、释放态守卫、占用测试钉、事件先于绑定。
+- Task 10 一轮（commit 52a05b4）：identityId 服务层校验对齐库层 CHECK、credentialRef 长度、updatePolicy/restoreBreaker 审计入事务。
+- Task 12 一轮（commit 19c6ce8）：双副本并发用例改「等第一笔拒绝 → 断败方与租约在持 → 放行胜方 → allSettled 收尾」，afterAll 清理加 undefined 防护。
+
+## 8. 组 5-6 未实施登记
+
+以下照抄 tasks.md 原文，截至本报告未实施（5.x BLOCKED-ON-E3/E8；6.1 仅完成 fake core 验证）。
+
+- 5.1 BLOCKED-ON-E3：实现官方 usage 端口、`agy -p /usage` 输出解析与 reset_time 归一，预期夹具覆盖各 bucket、缺失字段与超时；GE 实机可用性由 E3 验证。
+- 5.2 BLOCKED-ON-E3：实现三叠加判据与自算预算预警，预期官方低余量、预算预警只停新会话、配额 429 一次判完三类测试通过。
+- 5.3 BLOCKED-ON-E3：实现冷却截止（官方 reset_time 优先、退出 +7 天兜底）与到期 `agy -p` 预热恢复，预期预热失败不回储备。
+- 5.4 BLOCKED-ON-E3：实现轮换与常驻打分策略及配置切换，预期候选过滤、在岗优先/余量优先、重置前优先等规则由测试固定；推广默认策略等 E3 结论。
+- 5.5 BLOCKED-ON-E8：实现通道一日池可用/当日耗尽状态、可配置 daily_cap 与窗口重置，预期达 cap 只停新会话、在途不迁移、重置后自动恢复；重置时刻、时区与整池/身份口径等 E8 结论。
+- 5.6 BLOCKED-ON-E3/E8：实现近 7 天日池次数与周池用量归一化、共享储备百分位排序和均衡出票，预期只影响新身份顺序、不覆盖粘滞，并使用 ledger 聚合夹具验证。
+- 6.1（残余）接入 seat-ledger 真实聚合与 add-agy-runtime 测试实例：fake core 验证已完成，真实聚合接入未做。
+- 6.2 补齐身份状态、均衡、冷却、重绑定、熔断与排队指标及告警数据，预期可按 caller、身份、通道区分，指标名符合 contracts。
+- 6.3 运行单元、真实 Redis/PostgreSQL 集成、双副本测试、typecheck 与 `openspec validate add-seat-pool-scheduling --strict`，预期 core 全部通过；policy 未解除阻塞的场景在验证报告逐项标记，不得标为已验收。
+- 6.4 更新 README 的策略配置、熔断恢复、冷却与 E3/E8 前置说明，预期运维可按步骤查看状态、人工解冻和回滚策略。
