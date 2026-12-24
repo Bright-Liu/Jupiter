@@ -56,6 +56,8 @@ import {
  * 2. 并发单名额：max_concurrency=1，两副本同时 dispatchRound 同一模型 → 恰一 completed
  *    一 SchedulingUnavailableError，且败方 FakeSeatAgent.dispatchCalls 为空（2.4 铁律
  *    「拒绝发生在调用 agent 之前」在跨副本下成立）。
+ *    断言顺序（评审修复）：先等败方拒绝、再等胜方挂起并放行结算，最后 allSettled 收尾——
+ *    allSettled 要等胜方结算，而胜方唯一自行结算路径是 5 秒本地超时，先 allSettled 必败。
  * 3. 熔断跨副本：副本 A 触发 tos 403（FaultHandler.handle403）→ 副本 B 的
  *    CandidateSelector.select 立即为空（breaker active），且 Redis 状态 frozen。
  * 4. key 吊销跨副本：副本 A 经 PG update enabled=false 停用身份 → 副本 B 候选过滤即时排除。
@@ -178,6 +180,19 @@ function isRejected(r: PromiseSettledResult<DispatchOutcome>): r is PromiseRejec
   return r.status === 'rejected';
 }
 
+/** 等待条件成立（轮询），超时抛错。挂起派发的出现没有精确完成信号，用轮询断言。 */
+async function waitFor(
+  condition: () => Promise<boolean>,
+  { timeoutMs = 2_000, stepMs = 20 }: { timeoutMs?: number; stepMs?: number } = {}
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  throw new Error(`condition not met within ${timeoutMs}ms`);
+}
+
 describe('双副本一致性（两个独立装配共享同 PG/Redis，FakeSeatAgent 注入）', () => {
   let admin: PgAdminClient;
   let pool: Pool;
@@ -205,10 +220,11 @@ describe('双副本一致性（两个独立装配共享同 PG/Redis，FakeSeatAg
   });
 
   afterAll(async () => {
-    await redisA.quit();
-    await redisB.quit();
-    await closeDb(pool);
-    await admin.end();
+    // beforeAll 中途抛错时部分资源未创建：全部加 undefined 防护，避免 afterAll 添噪。
+    await redisA?.quit();
+    await redisB?.quit();
+    if (pool !== undefined) await closeDb(pool);
+    if (admin !== undefined) await admin.end();
   });
 
   it('粘滞跨副本：副本 A bind → 副本 B dispatchRound 命中同一身份', async () => {
@@ -259,24 +275,25 @@ describe('双副本一致性（两个独立装配共享同 PG/Redis，FakeSeatAg
       correlationId: 'corr-race-b',
     }));
 
-    // 同时开跑（胜方派发挂起，租约在其完成前一直持有，败方不可能在释放后捡漏）。
-    const results = await Promise.allSettled([roundA, roundB]);
-    expect(results.filter(isFulfilled)).toHaveLength(1);
-    expect(results.filter(isRejected)).toHaveLength(1);
-    const winnerResult = results.find(isFulfilled)!;
-    const loserResult = results.find(isRejected)!;
+    // 同时开跑。结算顺序（评审修复）：Promise.allSettled 必须等胜方结算，而胜方派发挂在
+    // PENDING_DISPATCH 上、唯一自行结算路径是 5 秒本地超时（会以 timeout 收尾并释放租约），
+    // 先 allSettled 必败——故先只等第一笔拒绝（败方），此时胜方仍挂起、租约在持。
+    const loserReason = await new Promise<unknown>((resolve) => {
+      roundA.catch(resolve);
+      roundB.catch(resolve);
+    });
+    expect(loserReason).toBeInstanceOf(SchedulingUnavailableError);
+    expect((loserReason as SchedulingUnavailableError).retryAfterSeconds).toBe(30);
 
-    // 败方：SchedulingUnavailableError（非 AppError，draft 错误码零出现）；agent 零调用
-    // —— 2.4 铁律「拒绝发生在调用 agent 之前」在跨副本竞抢下成立。
-    expect(loserResult.reason).toBeInstanceOf(SchedulingUnavailableError);
-    expect((loserResult.reason as SchedulingUnavailableError).retryAfterSeconds).toBe(30);
+    // 等胜方真正挂起再断言状态：agent.dispatch 在 CAS busy 之后才发生，出现挂起派发即
+    // busy 已写（败方拒绝与胜方 CAS busy 之间无先后保证，直接断 busy 有竞态）。恰一个
+    // agent 有挂起派发，另一个零调用——2.4 铁律「拒绝发生在调用 agent 之前」在跨副本竞抢下成立。
+    await waitFor(async () => agentA.pendingDispatches.length + agentB.pendingDispatches.length === 1);
     const agents = [agentA, agentB];
-    const loserAgents = agents.filter((agent) => agent.dispatchCalls.length === 0);
-    expect(loserAgents).toHaveLength(1);
-    const loserAgent = loserAgents[0]!;
+    const winnerAgent = agents.find((agent) => agent.pendingDispatches.length === 1)!;
+    const loserAgent = agents.find((agent) => agent !== winnerAgent)!;
     expect(loserAgent.dispatchCalls).toHaveLength(0);
     expect(loserAgent.cancelCalls).toHaveLength(0);
-    const winnerAgent = agents.find((agent) => agent !== loserAgent)!;
     const winnerReplica = winnerAgent === agentA ? replicaA : replicaB;
 
     // 胜方：唯一存活租约在手，状态 busy（pod=胜方 POD_ID）。
@@ -291,13 +308,18 @@ describe('双副本一致性（两个独立装配共享同 PG/Redis，FakeSeatAg
     const otherReplica = winnerReplica === replicaA ? replicaB : replicaA;
     await expect(otherReplica.store.countInflight('agy-solo')).resolves.toBe(1);
 
-    // 放行胜方挂起派发 → completed，租约释放、状态回 warm_idle（pod 沿用胜方）。
+    // 放行胜方挂起派发 → 以 completed 结算（不等 5 秒本地超时）。
     const pending = winnerAgent.pendingDispatches[0];
     const winnerAttemptId = winnerAgent.dispatchCalls[0]?.attemptId;
     expect(pending).toBeDefined();
     expect(winnerAttemptId).toBeDefined();
     pending!.resolve({ ok: true, attemptRef: winnerAttemptId!, upstreamSessionId: 'acp-race' });
-    const winnerOutcome = await winnerResult.value;
+
+    // 收尾：恰一 fulfilled 一 rejected；胜方 completed，租约归零、状态回 warm_idle（pod 沿用胜方）。
+    const results = await Promise.allSettled([roundA, roundB]);
+    expect(results.filter(isFulfilled)).toHaveLength(1);
+    expect(results.filter(isRejected)).toHaveLength(1);
+    const winnerOutcome = results.find(isFulfilled)!.value;
     expect(winnerOutcome.status).toBe('completed');
     expect(winnerOutcome.identityId).toBe('agy-solo');
     await expect(winnerReplica.store.countInflight('agy-solo')).resolves.toBe(0);
