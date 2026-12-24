@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { DEFAULT_CLASSIFICATION_RULES } from '../../src/scheduling/fault-handler.js';
 import {
   classifyUpstreamError,
   type ClassificationRules,
@@ -152,6 +153,48 @@ describe('classifyUpstreamError（上游错误分类）', () => {
     it('空字符串模式不命中任何文本（防御空模式）', () => {
       expect(
         classifyUpstreamError({ httpStatus: 429, message: 'anything', rules: makeRules({ quota429Patterns: [''] }) })
+      ).toEqual({ kind: 'unknown' });
+    });
+  });
+
+  describe('空 rules 用默认表（fault-handler 的 DEFAULT_CLASSIFICATION_RULES）', () => {
+    it('默认表把 canonical 样本各判对类：配额/限速/403 四类', () => {
+      expect(
+        classifyUpstreamError({ httpStatus: 429, errorClass: 'RESOURCE_EXHAUSTED', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'quota_429' });
+      expect(
+        classifyUpstreamError({ httpStatus: 429, message: 'QuotaFailure for project', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'quota_429' });
+      expect(
+        classifyUpstreamError({ httpStatus: 429, errorClass: 'RATE_LIMIT_EXCEEDED', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'rate_limit_429' });
+      expect(
+        classifyUpstreamError({ httpStatus: 429, message: 'Too many requests, slow down', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'rate_limit_429' });
+      expect(
+        classifyUpstreamError({ httpStatus: 403, message: 'Account suspended for policy violation', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'tos_403' });
+      expect(
+        classifyUpstreamError({ httpStatus: 403, errorClass: 'Unauthenticated', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'auth_403' });
+      expect(
+        classifyUpstreamError({ httpStatus: 403, message: 'This model is not supported for your account', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'model_deny_403' });
+      expect(
+        classifyUpstreamError({ httpStatus: 403, message: 'Our systems have detected unusual traffic', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'human_verification_403' });
+    });
+
+    it('默认表对 5xx、无关文本与未知状态码返回 server_5xx/unknown（默认表不误判）', () => {
+      expect(classifyUpstreamError({ httpStatus: 503, rules: DEFAULT_CLASSIFICATION_RULES })).toEqual({ kind: 'server_5xx' });
+      expect(
+        classifyUpstreamError({ httpStatus: 429, message: 'unmapped upstream text', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'unknown' });
+      expect(
+        classifyUpstreamError({ httpStatus: 403, message: 'mystery denial', rules: DEFAULT_CLASSIFICATION_RULES })
+      ).toEqual({ kind: 'unknown' });
+      expect(
+        classifyUpstreamError({ httpStatus: 400, message: 'unauthenticated', rules: DEFAULT_CLASSIFICATION_RULES })
       ).toEqual({ kind: 'unknown' });
     });
   });
