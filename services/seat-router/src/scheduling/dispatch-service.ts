@@ -4,6 +4,8 @@ import type {
   IdentityStateStore,
   StickyBinding,
 } from './identity-state-store.js';
+import type { IdentityState } from '@jupiter/contracts';
+import { CANDIDATE_EXCLUSION_REASONS } from './candidate-selector.js';
 import type { CandidateSelector, CandidateExclusion } from './candidate-selector.js';
 import type { SchedulingEventRepository } from './scheduling-event-repository.js';
 import type { SeatAgentClient, SeatDispatchResult } from './seat-agent.js';
@@ -19,10 +21,18 @@ import { SchedulingUnavailableError } from './scheduling-errors.js';
  * 2. 候选过滤（CandidateSelector）+ 粘滞解析（StickyManager）：
  *    - 粘滞命中且绑定身份仍在候选 → 直接用绑定身份（不重新打分），且只尝试绑定身份——
  *      粘滞语义严格，不为凑并发静默改道他人；绑定身份占用失败按无可用身份拒绝。
- *    - 绑定身份被排除（frozen/用完/不可恢复）→ 记下排除原因作 rebindReason，从候选重选；
- *      重绑定（含 sticky_rebind 事件与原因）在本回合派发成功后经 StickyManager.bind 落库，
- *      新绑定上游会话 id 从 agent 返回值取（brief 指定）。派发不成功不落新绑定：上游错误
- *      不换号（处置归 Task 9），取消/超时的会话去留未定，都不该提前改写粘滞指向。
+ *    - 绑定身份被排除 → 按排除原因分流（REBIND_ELIGIBLE_REASONS 白名单）：只有身份冻结
+ *      （state_frozen/tos_frozen）、用完退出（quota_exhausted）或认证不可恢复（disabled）
+ *      才重建绑定——记下排除原因作 rebindReason，从候选重选，重绑定（含 sticky_rebind
+ *      事件与原因）在本回合派发成功后经 StickyManager.bind 落库，新绑定上游会话 id 从
+ *      agent 返回值取（brief 指定）。白名单外的排除（并发满、冷却、限速、模型不匹配、
+ *      Pod 不健康、熔断、模型封锁等暂态/配置类问题）不重建绑定：会话迁移修不了它们，
+ *      本回合按无可用身份拒绝并保留绑定（事件 details 带绑定身份与排除原因）。派发不
+ *      成功不落新绑定：上游错误不换号（处置归 Task 9），取消/超时的会话去留未定，都不
+ *      该提前改写粘滞指向。
+ *    - 绑定指向已从 PG 删除的身份（候选与排除名单都没有它）→ 悬空绑定：先 sticky.clear
+ *      再按无可用身份拒绝（details 记哨兵 binding_dangling，不进 rebindReason），下回合
+ *      起按无绑定会话正常选身份。
  *    - 无绑定 → 按候选序（identityId 字典序）取第一个。
  * 3. 原子占用：acquireInflightSlot 按候选序逐个尝试（选择与占用之间的并发满由条件式占用
  *    兜住）；全部失败按无可用身份处理。两种无可用身份（无候选 / 全部占用失败）都发生在
@@ -35,11 +45,15 @@ import { SchedulingUnavailableError } from './scheduling-errors.js';
  *    引用是 no-op）、释放租约、CAS 回 warm_idle；signal abort 由 agent 契约短路为
  *    client_cancelled，同样走取消收尾。
  * 6. 释放：租约 release 幂等（重复 release 返回 false 不抛）；completed/cancelled/timeout
- *    CAS 回 warm_idle（pod 沿用现值——busy 由本实例写入时即 POD_ID）。结果为 upstream_error
+ *    CAS 回 warm_idle（pod 沿用现值——busy 由本实例写入时即 POD_ID），CAS 读现值后命中
+ *    故障处置态（frozen/cooldown/rate_limited，RELEASE_BLOCKING_STATES）即放弃迁移——
+ *    重读重试不能「追」上 fault-handler 的并发处置写、把处置态盲写回 warm_idle（镜像
+ *    fault-handler 的 frozen 守卫）；租约释放与收尾事件不受影响。结果为 upstream_error
  *    时状态迁移交给 Task 9 故障处理器：本任务只释放租约并记 `dispatch_finished` 事件，
  *    不换号、不迁移状态。agent 抛契约外异常按 upstream_error 兜底（同样只释放不迁移）。
  * 7. 收尾事件：`dispatch_finished` 正常/取消/超时/上游错误收尾都记，details 带 outcome
- *    （另附 leaseId 供审计与幂等验证；失败附 errorClass/httpStatus）。
+ *    （另附 leaseId 供审计与幂等验证；失败附 errorClass/httpStatus）。完成回合先记事件
+ *    再落绑定：绑定写失败不连带丢已完成回合的收尾台账。
  *
  * retryAfterSeconds（2.4）：全池最早冷却截止的剩余秒数——逐个被排除身份读 PG
  * cooldownUntil（identities.findById）与 rate429 冷却截止（store.getRate429），取最早的未来
@@ -98,6 +112,39 @@ export const DEFAULT_LEASE_TTL_MS = 120_000;
 /** 状态 CAS 失败后的重读重试轮数上限（总尝试 = 1 + 该值），仍失败放弃本次状态迁移。 */
 const CAS_RETRY_ROUNDS = 2;
 
+/**
+ * 允许触发粘滞重绑定的排除原因白名单（CANDIDATE_EXCLUSION_REASONS 的子集）：
+ * 只有身份冻结（state_frozen / tos_frozen）、用完退出（quota_exhausted）或认证不可恢复
+ * （disabled，认证隔离落库的持久标记）时才允许重建绑定。白名单外的排除是暂态或配置类
+ * 问题（concurrency_full / cooldown / state_cooldown / rate_limited / model_mismatch /
+ * pod_unhealthy / channel_breaked / model_blocked 等），会话迁移修不了它们——本回合按
+ * 无可用身份拒绝并保留绑定，绝不把会话永久迁走。
+ */
+export const REBIND_ELIGIBLE_REASONS = [
+  CANDIDATE_EXCLUSION_REASONS.stateFrozen,
+  CANDIDATE_EXCLUSION_REASONS.tosFrozen,
+  CANDIDATE_EXCLUSION_REASONS.disabled,
+  CANDIDATE_EXCLUSION_REASONS.quotaExhausted,
+] as const;
+
+/** 白名单成员判定：reason 是运行期字符串（词汇表值），按字符串序查找。 */
+function isRebindEligibleReason(reason: string): boolean {
+  return (REBIND_ELIGIBLE_REASONS as readonly string[]).includes(reason);
+}
+
+/**
+ * 释放路径放弃回迁 warm_idle 的故障处置态：frozen（非槽位终态）、cooldown（pod 已清）、
+ * rate_limited（限速处置）。CAS 重读重试会「追」上并发写入——fault-handler 刚写的处置态
+ * 会被释放回合的 warm_idle 盲写覆盖，故读现值后命中处置态即放弃迁移（镜像 fault-handler
+ * writeTransition 的 frozen 守卫，守卫集按处置语义扩到三类故障态）。租约释放与收尾事件
+ * 不受守卫影响，照常进行。
+ */
+const RELEASE_BLOCKING_STATES: ReadonlySet<IdentityState> = new Set<IdentityState>([
+  'frozen',
+  'cooldown',
+  'rate_limited',
+]);
+
 /** 占用与状态迁移时段的当前毫秒；唯一时间源，测试经 timeoutMs/存储 TTL 控制时序。 */
 function nowMs(): number {
   return Date.now();
@@ -147,7 +194,9 @@ export class DispatchService {
     const selection = await this.selector.select({ model: req.model });
     const binding = await this.sticky.resolveBinding(req.session);
 
-    // 粘滞裁决：命中则只试绑定身份；被排除则记下原因走重选；无绑定按候选序。
+    // 粘滞裁决：命中则只试绑定身份；被排除则按原因分流——重绑定白名单内才重建绑定，
+    // 白名单外（暂态/配置类排除）与悬空绑定（身份已从 PG 删除）都按无可用身份拒绝且
+    // 不动绑定；无绑定按候选序。
     let orderedCandidates: PoolIdentityRecord[];
     let rebindReason: string | undefined;
     if (binding !== null) {
@@ -155,8 +204,27 @@ export class DispatchService {
       if (stickyRecord !== undefined) {
         orderedCandidates = [stickyRecord];
       } else {
-        rebindReason =
-          selection.excluded.find((entry) => entry.identityId === binding.identityId)?.reason ?? 'unknown';
+        const exclusionReason = selection.excluded.find(
+          (entry) => entry.identityId === binding.identityId
+        )?.reason;
+        if (exclusionReason === undefined) {
+          // 绑定指向的身份既不在候选也不在排除名单：身份已从 PG 删除，绑定悬空。
+          // 先清掉悬空绑定（下回合起按无绑定会话正常选身份），本回合按无可用拒绝；
+          // 哨兵 binding_dangling 记入事件 details，不进 rebindReason。
+          await this.sticky.clear(req.session);
+          return await this.rejectUnavailable(req, selection.excluded, 'selection', {
+            identityId: binding.identityId,
+            reason: 'binding_dangling',
+          });
+        }
+        if (!isRebindEligibleReason(exclusionReason)) {
+          // 白名单外的排除不重建绑定：会话迁移修不了暂态/配置类问题，拒绝并保留绑定。
+          return await this.rejectUnavailable(req, selection.excluded, 'selection', {
+            identityId: binding.identityId,
+            reason: exclusionReason,
+          });
+        }
+        rebindReason = exclusionReason;
         orderedCandidates = selection.candidates;
       }
     } else {
@@ -271,10 +339,17 @@ export class DispatchService {
 
     if (result.ok) {
       await this.store.releaseInflightLease(identityId, leaseId);
-      await this.casTransition(identityId, (current) => this.warmIdleEntry(current));
+      await this.casTransition(
+        identityId,
+        (current) => this.warmIdleEntry(current),
+        (current) => this.abandonReleaseOnFaultState(current)
+      );
+      // 收尾事件先于绑定落库（M1）：事件记录的「回合完成、租约已释放」在此时已是事实，
+      // 不该被绑定写失败连带丢掉——bind 抛错时调用方拿到显式错误，审计与租约台账不缺页。
       // 绑定只在完成回合落库：首派记 first_dispatch（无事件）；重绑定 reason=排除原因
       // （sticky_rebind 事件由 StickyManager.bind 记录）。粘滞命中不重写绑定——bind 会把
       // 替换记成重绑定事件，污染台账。
+      await this.appendFinished(req, identityId, 'completed', { leaseId });
       const finalOutcome: DispatchOutcome = {
         status: 'completed',
         identityId,
@@ -294,7 +369,6 @@ export class DispatchService {
         });
         finalOutcome.rebindReason = rebindReason;
       }
-      await this.appendFinished(req, identityId, 'completed', { leaseId });
       return finalOutcome;
     }
 
@@ -326,7 +400,11 @@ export class DispatchService {
     status: 'cancelled' | 'timeout'
   ): Promise<DispatchOutcome> {
     await this.store.releaseInflightLease(identityId, leaseId);
-    await this.casTransition(identityId, (current) => this.warmIdleEntry(current));
+    await this.casTransition(
+      identityId,
+      (current) => this.warmIdleEntry(current),
+      (current) => this.abandonReleaseOnFaultState(current)
+    );
     await this.appendFinished(req, identityId, status, { leaseId });
     return { status, identityId };
   }
@@ -336,11 +414,14 @@ export class DispatchService {
   /**
    * 记 `dispatch_unavailable` 事件并抛 SchedulingUnavailableError。
    * retryAfterSeconds = 全池最早冷却截止剩余秒（ceil），拿不到任何截止兜底 30s。
+   * binding 拒绝详情可选：粘滞裁决拒绝（白名单外排除/悬空绑定）时带上被拒的绑定身份与
+   * 原因（悬空绑定 reason 记哨兵 binding_dangling），落进事件 details 供审计。
    */
   private async rejectUnavailable(
     req: DispatchRoundRequest,
     excluded: CandidateExclusion[],
-    stage: 'selection' | 'occupancy'
+    stage: 'selection' | 'occupancy',
+    binding?: { identityId: string; reason: string }
   ): Promise<never> {
     const retryAfterSeconds = await this.computeRetryAfterSeconds(excluded);
     await this.events.append({
@@ -348,7 +429,15 @@ export class DispatchService {
       kind: 'dispatch_unavailable',
       reason: 'no_available_identity',
       correlationId: req.correlationId,
-      details: { model: req.model, stage, retryAfterSeconds, exclusions: excluded },
+      details: {
+        model: req.model,
+        stage,
+        retryAfterSeconds,
+        exclusions: excluded,
+        ...(binding === undefined
+          ? {}
+          : { bindingIdentityId: binding.identityId, bindingExclusionReason: binding.reason }),
+      },
     });
     throw new SchedulingUnavailableError(
       `no available identity for model ${req.model} (excluded ${excluded.length})`,
@@ -392,13 +481,17 @@ export class DispatchService {
    * 有界 CAS 状态迁移：getState 读现值 → 以其 generation 为期望代次 CAS 写 next。
    * CAS false（并发方动过）重读重试 ≤ CAS_RETRY_ROUNDS 轮，仍失败放弃本次迁移并返回
    * false——租约已持有的占用不受影响，照常释放；不抛错（状态迁移是尽力而为的伴生动作）。
+   * abandonWhen 可选：每轮读到现值后先做放弃判定，命中即放弃本次迁移——释放路径用它
+   * 挡住「重读重试追上并发故障处置写入、把处置态盲写回 warm_idle」的竞态（I1）。
    */
   private async casTransition(
     identityId: string,
-    next: (current: IdentityStateEntry | null) => Omit<IdentityStateEntry, 'generation' | 'updatedAtMs'>
+    next: (current: IdentityStateEntry | null) => Omit<IdentityStateEntry, 'generation' | 'updatedAtMs'>,
+    abandonWhen?: (current: IdentityStateEntry | null) => boolean
   ): Promise<boolean> {
     for (let round = 0; round <= CAS_RETRY_ROUNDS; round += 1) {
       const current = await this.store.getState(identityId);
+      if (abandonWhen?.(current)) return false;
       const entry: IdentityStateEntry = {
         ...next(current),
         generation: (current?.generation ?? 0) + 1,
@@ -409,6 +502,11 @@ export class DispatchService {
       }
     }
     return false;
+  }
+
+  /** 释放路径守卫：现值已是故障处置态（frozen/cooldown/rate_limited）时放弃回迁 warm_idle。 */
+  private abandonReleaseOnFaultState(current: IdentityStateEntry | null): boolean {
+    return current !== null && RELEASE_BLOCKING_STATES.has(current.state);
   }
 
   /** busy 条目：pod 一律写本实例（本副本接管该身份的回合）。 */

@@ -47,6 +47,13 @@ import {
  *   retryAfterSeconds 取全池最早冷却截止剩余秒。
  * - 兜底 30s：被排除身份无任何冷却截止信息时 retryAfterSeconds=30（2.4 铁律的兜底值）。
  * - 重复释放：dispatch 结束后手动再 release 同 leaseId 返回 false（释放幂等）。
+ * - 白名单外拒绝（concurrency_full / model_mismatch）：绑定身份被白名单外原因排除 →
+ *   抛 SchedulingUnavailableError、绑定保持原样、无 sticky_rebind、agent 零调用
+ *   （REBIND_ELIGIBLE_REASONS 白名单：只有冻结/用完/认证不可恢复才重建绑定）。
+ * - 释放守卫：回合完成前身份被并发置 cooldown → 释放路径不回迁 warm_idle（CAS 重读
+ *   重试不得追上 fault-handler 的处置写入），租约照常释放、事件照记。
+ * - 占用全败：acquireInflightSlot 一律 {ok:false} → 拒绝且 agent 零调用，事件
+ *   details.stage='occupancy'（与无候选的 selection 区分）。
  *
  * 2.4 铁律钉子：无可用身份的拒绝全部发生在 FakeSeatAgent.dispatch 之前（dispatchCalls 为空）；
  * SchedulingUnavailableError 不是 AppError，错误断言不依赖任何 draft 错误码。
@@ -410,5 +417,138 @@ describe('DispatchService（真实 PG + Redis，FakeSeatAgent 注入）', () => 
     // 服务内已释放过一次；同 leaseId 再释放必须返回 false 且不抛（释放幂等）。
     await expect(store.releaseInflightLease('agy-aaa', leaseId as string)).resolves.toBe(false);
     await expect(store.countInflight('agy-aaa')).resolves.toBe(0);
+  });
+
+  it('白名单外拒绝（concurrency_full）：绑定身份并发满 → 按无可用拒绝且绑定不变、无 sticky_rebind', async () => {
+    // 绑定身份 agy-old 满并发（maxConcurrency=1 + 一条存活租约），agy-new 健康在候选：
+    // concurrency_full 是暂态，即使池里还有其他候选也不重建绑定（会话迁移修不了暂态）。
+    await seedIdentity(identities, 'agy-old', { maxConcurrency: 1 });
+    await seedIdentity(identities, 'agy-new');
+    await store.acquireInflightLease('agy-old', 60_000);
+    const key = resolveSessionKey({ callerId: CALLER, sessionId: 'sess-full' });
+    await sticky.bind(key, 'agy-old', 'acp-old', { reason: 'first_dispatch', callerId: CALLER });
+    const agent = new FakeSeatAgent([]);
+    const service = buildService(agent);
+
+    let error: unknown;
+    try {
+      await service.dispatchRound({ ...makeRoundReq({ sessionId: 'sess-full' }) });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(SchedulingUnavailableError);
+    // 2.4 铁律：拒绝发生在调用 agent 之前（agy-new 在候选也不派）。
+    expect(agent.dispatchCalls).toHaveLength(0);
+    expect(agent.cancelCalls).toHaveLength(0);
+    // 绑定保持原样：不重建、不清除、无重绑定事件。
+    await expect(sticky.resolveBinding(key)).resolves.toMatchObject({ identityId: 'agy-old', generation: 1 });
+    await expect(events.list({ kind: 'sticky_rebind', limit: 10, offset: 0 })).resolves.toMatchObject({
+      total: 0,
+    });
+    // 事件已落：details 带绑定身份与排除原因（排除名单里无冷却截止，retryAfter 兜底 30s）。
+    const unavailableEvents = await events.list({ kind: 'dispatch_unavailable', limit: 10, offset: 0 });
+    expect(unavailableEvents.total).toBe(1);
+    expect(unavailableEvents.events[0]?.details).toMatchObject({
+      model: MODEL,
+      stage: 'selection',
+      bindingIdentityId: 'agy-old',
+      bindingExclusionReason: 'concurrency_full',
+      retryAfterSeconds: 30,
+      exclusions: [{ identityId: 'agy-old', reason: 'concurrency_full' }],
+    });
+  });
+
+  it('白名单外拒绝（model_mismatch）：绑定身份模型不匹配 → 按无可用拒绝且绑定不变', async () => {
+    // 绑定身份 agy-old 不支持请求模型（配置/调用不匹配，迁移会话修不了配置）；agy-new 支持。
+    await seedIdentity(identities, 'agy-old', { allowedModels: ['model-b'] });
+    await seedIdentity(identities, 'agy-new');
+    const key = resolveSessionKey({ callerId: CALLER, sessionId: 'sess-mismatch' });
+    await sticky.bind(key, 'agy-old', 'acp-old', { reason: 'first_dispatch', callerId: CALLER });
+    const agent = new FakeSeatAgent([]);
+    const service = buildService(agent);
+
+    let error: unknown;
+    try {
+      await service.dispatchRound({ ...makeRoundReq({ sessionId: 'sess-mismatch' }) });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(SchedulingUnavailableError);
+    expect(agent.dispatchCalls).toHaveLength(0);
+    expect(agent.cancelCalls).toHaveLength(0);
+    // 绑定保持原样：model_mismatch 属配置问题，重绑定不能修复它。
+    await expect(sticky.resolveBinding(key)).resolves.toMatchObject({ identityId: 'agy-old', generation: 1 });
+    await expect(events.list({ kind: 'sticky_rebind', limit: 10, offset: 0 })).resolves.toMatchObject({
+      total: 0,
+    });
+    const unavailableEvents = await events.list({ kind: 'dispatch_unavailable', limit: 10, offset: 0 });
+    expect(unavailableEvents.total).toBe(1);
+    expect(unavailableEvents.events[0]?.details).toMatchObject({
+      stage: 'selection',
+      bindingIdentityId: 'agy-old',
+      bindingExclusionReason: 'model_mismatch',
+    });
+  });
+
+  it('释放守卫：回合完成前身份被并发置 cooldown → 不回迁 warm_idle，租约照常释放、事件照记', async () => {
+    await seedIdentity(identities, 'agy-aaa');
+    const agent = new FakeSeatAgent([{ ok: true, attemptRef: 'att-guard', upstreamSessionId: 'acp-guard' }]);
+    // 包装 dispatch：派发返回前把身份状态盲写为 cooldown（模拟 fault-handler 的并发处置
+    // 写入，与 writeTransition 同款盲写 generation+1、清 pod）。
+    const innerDispatch = agent.dispatch.bind(agent);
+    agent.dispatch = async (req) => {
+      const current = await store.getState('agy-aaa');
+      await store.setState('agy-aaa', {
+        state: 'cooldown',
+        pod: null,
+        generation: (current?.generation ?? 0) + 1,
+        updatedAtMs: Date.now(),
+      });
+      return innerDispatch(req);
+    };
+    const service = buildService(agent);
+
+    const outcome = await service.dispatchRound({
+      ...makeRoundReq({ sessionId: 'sess-guard', attemptId: 'att-guard' }),
+    });
+
+    // 守卫只放弃状态迁移：回合照常完成，租约与收尾事件不受影响。
+    expect(outcome.status).toBe('completed');
+    expect(outcome.identityId).toBe('agy-aaa');
+    // 处置态保持 cooldown：CAS 重读重试不得把故障处置盲写回 warm_idle。
+    await expect(store.getState('agy-aaa')).resolves.toMatchObject({ state: 'cooldown', pod: null });
+    await expect(store.countInflight('agy-aaa')).resolves.toBe(0);
+    const finished = await events.list({ kind: 'dispatch_finished', limit: 10, offset: 0 });
+    expect(finished.events[0]?.details).toMatchObject({ outcome: 'completed', leaseId: expect.any(String) });
+  });
+
+  it('占用全败（occupancy）：acquireInflightSlot 一律 {ok:false} → 拒绝、agent 零调用、事件 stage=occupancy', async () => {
+    await seedIdentity(identities, 'agy-aaa');
+    const agent = new FakeSeatAgent([]);
+    const service = buildService(agent);
+    // 包装占用原语：候选存在但名额一律占用失败（选择与占用之间的并发满竞态钉子）。
+    const originalAcquire = store.acquireInflightSlot.bind(store);
+    store.acquireInflightSlot = async (): Promise<{ ok: false }> => ({ ok: false });
+    let error: unknown;
+    try {
+      await service.dispatchRound({ ...makeRoundReq({ sessionId: 'sess-occupancy' }) });
+    } catch (caught) {
+      error = caught;
+    } finally {
+      store.acquireInflightSlot = originalAcquire;
+    }
+    expect(error).toBeInstanceOf(SchedulingUnavailableError);
+    // 2.4 铁律：占用阶段的拒绝同样发生在调用 agent 之前。
+    expect(agent.dispatchCalls).toHaveLength(0);
+    expect(agent.cancelCalls).toHaveLength(0);
+    // 事件已落：stage=occupancy（有候选但全部占用失败，与无候选的 selection 区分）。
+    const unavailableEvents = await events.list({ kind: 'dispatch_unavailable', limit: 10, offset: 0 });
+    expect(unavailableEvents.total).toBe(1);
+    expect(unavailableEvents.events[0]?.details).toMatchObject({
+      model: MODEL,
+      stage: 'occupancy',
+      retryAfterSeconds: 30,
+      exclusions: [],
+    });
   });
 });
