@@ -2,9 +2,7 @@
 
 ### Requirement: 台账 API 契约
 
-contracts SHALL 提供 seat-ledger 台账查询 API 的 OpenAPI 文档，覆盖 8 条路径共 9 个操作：attempts 列表与详情、aggregate 两类查询、snapshots 查询与创建、reconciliation 查询、对账触发 run 与 newapi-import 导入。每个操作 MUST 声明路径参数、查询参数、POST 请求体（如适用）、成功响应结构与错误响应；列表响应 MUST 覆盖 items、total、page、page_size 字段。文档 MUST 以机器可读扩展标注各操作允许的管理角色（`x-allowed-roles`），并与 seat-ledger 实际路由守卫一致。文档 MUST 记录 seat-ledger 的 6 个局部错误码及其 HTTP 状态。
-
-文档 MUST 通过一致性校验：路由集合双向比对，无未文档化路由、无已下线路由；角色扩展与路由实际守卫一致；局部错误码与 `seat-ledger/src/errors.ts` 的联合类型及状态映射一致。contracts MUST NOT 为产出或校验该文档修改 `services/` 与 `web/` 下任何文件。
+contracts SHALL 提供 seat-ledger 台账查询 API 的 OpenAPI 文档，覆盖 attempts 列表与详情、aggregate 两类查询、snapshots 查询与创建、reconciliation 查询、对账触发 run 与 newapi-import 导入共 8 条路径 9 个操作。每个操作 MUST 声明路径参数、查询参数、POST 请求体（如适用）、成功响应结构与错误响应；列表响应 MUST 覆盖 items、total、page、page_size 字段。文档 MUST 以机器可读扩展标注各操作允许的管理角色（`x-allowed-roles`），MUST 记录 6 个局部错误码及其 HTTP 状态，并 MUST 通过对实际路由守卫与错误码实现的一致性校验。contracts MUST NOT 为产出或校验该文档修改 `services/` 与 `web/` 下任何文件。
 
 #### Scenario: 路由一致性双向比对
 
