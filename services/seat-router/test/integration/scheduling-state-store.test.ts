@@ -444,4 +444,98 @@ describe('IdentityStateStore（真实 Redis）', () => {
       expect(identityStateSchema.safeParse('warm-idle').success).toBe(false);
     });
   });
+
+  describe('条件式原子占用 acquireInflightSlot（tasks.md 2.2 存储侧）', () => {
+    let redisSlotB: Redis;
+    let storeSlotB: IdentityStateStore;
+
+    beforeAll(async () => {
+      redisSlotB = new Redis(integrationRedisUrl());
+      storeSlotB = new IdentityStateStore({ redis: redisSlotB });
+    });
+
+    afterAll(async () => {
+      await redisSlotB.quit();
+    });
+
+    it('空身份占用成功：{ok:true, leaseId=UUID}，value=nowMs+ttlMs，键级 PEXPIRE 落盘', async () => {
+      const result = await store.acquireInflightSlot('agy-slot-fresh', 2, 60_000, T0);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error('unreachable: fresh identity must acquire');
+      expect(result.leaseId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
+      expect(await redis.hlen('seat:sched:identity:agy-slot-fresh:inflight')).toBe(1);
+      const raw = await redis.hget('seat:sched:identity:agy-slot-fresh:inflight', result.leaseId);
+      expect(Number(raw)).toBe(T0 + 60_000);
+      const pttl = await redis.pttl('seat:sched:identity:agy-slot-fresh:inflight');
+      expect(pttl).toBeGreaterThan(0);
+      expect(pttl).toBeLessThanOrEqual(60_000);
+    });
+
+    it('达到 maxConcurrency 后再占用返回 {ok:false}：拒绝不写任何 field', async () => {
+      const first = await store.acquireInflightSlot('agy-slot-max', 2, 60_000, T0);
+      const second = await store.acquireInflightSlot('agy-slot-max', 2, 60_000, T0);
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(true);
+      if (!first.ok || !second.ok) throw new Error('unreachable: first two acquires have free slots');
+      expect(first.leaseId).not.toBe(second.leaseId);
+
+      const denied = await store.acquireInflightSlot('agy-slot-max', 2, 60_000, T0);
+      expect(denied).toEqual({ ok: false });
+      await expect(store.countInflight('agy-slot-max', T0 + 1)).resolves.toBe(2);
+      expect(await redis.hlen('seat:sched:identity:agy-slot-max:inflight')).toBe(2);
+    });
+
+    it('两个 store 实例（不同 Redis 连接）并行争抢名额 1：20 轮每轮恰一胜一败（跨连接 WATCH 保护回归）', async () => {
+      // 同实例内 withWatchLock 串行化，测不出跨实例竞态；两个实例必须各持独立连接
+      //（头注释「实例级互斥契约」：跨实例/跨连接并发由 Redis WATCH 本身保护）。
+      let storeAWins = 0;
+      let storeBWins = 0;
+      for (let round = 1; round <= 20; round += 1) {
+        const [ra, rb] = await Promise.all([
+          store.acquireInflightSlot('agy-slot-race', 1, 60_000, T0),
+          storeSlotB.acquireInflightSlot('agy-slot-race', 1, 60_000, T0),
+        ]);
+        expect([ra.ok, rb.ok].filter(Boolean)).toHaveLength(1);
+        if (ra.ok) storeAWins += 1;
+        if (rb.ok) storeBWins += 1;
+
+        // 恰一个存活租约落地。胜者租约当场释放（跨副本 release 合法：leaseId 服务端权威），
+        // 下一轮名额回到 0，保证每轮都是「最后一个名额」的争抢。
+        await expect(store.countInflight('agy-slot-race', T0 + 1)).resolves.toBe(1);
+        const winnerLeaseId = ra.ok ? ra.leaseId : rb.ok ? rb.leaseId : null;
+        if (winnerLeaseId === null) throw new Error('unreachable: exactly one winner asserted above');
+        await expect(store.releaseInflightLease('agy-slot-race', winnerLeaseId, T0 + 1)).resolves.toBe(true);
+        await expect(store.countInflight('agy-slot-race', T0 + 1)).resolves.toBe(0);
+      }
+      expect(storeAWins + storeBWins).toBe(20);
+    });
+
+    it('过期租约不占名额：注入 nowMs 越过租约 value（含 value==nowMs 边界）后名额即刻可用', async () => {
+      // 存活判定与 countInflight 同口径：value(过期毫秒) > nowMs 才存活，等于即视为过期。
+      const first = await store.acquireInflightSlot('agy-slot-expired', 2, 60_000, T0);
+      expect(first.ok).toBe(true);
+      if (!first.ok) throw new Error('unreachable: fresh identity must acquire');
+
+      // nowMs == value（T0+60_000）：恰好等于过期毫秒的租约不占名额（严格大于才存活）。
+      const atBoundary = await store.acquireInflightSlot('agy-slot-expired', 2, 60_000, T0 + 60_000);
+      expect(atBoundary.ok).toBe(true);
+      if (!atBoundary.ok) throw new Error('unreachable: lease at exact boundary is expired');
+
+      // nowMs 越过 value：旧租约继续让位，新租约占用成功。
+      const beyond = await store.acquireInflightSlot('agy-slot-expired', 2, 60_000, T0 + 60_001);
+      expect(beyond.ok).toBe(true);
+      if (!beyond.ok) throw new Error('unreachable: expired lease frees the slot');
+      expect(atBoundary.leaseId).not.toBe(first.leaseId);
+      expect(beyond.leaseId).not.toBe(atBoundary.leaseId);
+
+      // 读侧过滤不清理 field：3 条 field 全在（含 1 条过期），countInflight 只数 2 条存活。
+      expect(await redis.hlen('seat:sched:identity:agy-slot-expired:inflight')).toBe(3);
+      await expect(store.countInflight('agy-slot-expired', T0 + 60_002)).resolves.toBe(2);
+
+      // 2 条存活 = max：下一个占用被拒（过期租约让出的名额已被真实消费）。
+      const denied = await store.acquireInflightSlot('agy-slot-expired', 2, 60_000, T0 + 60_002);
+      expect(denied).toEqual({ ok: false });
+    });
+  });
 });
