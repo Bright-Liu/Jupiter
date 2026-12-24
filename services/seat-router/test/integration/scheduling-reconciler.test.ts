@@ -318,11 +318,15 @@ describe('StateReconciler（真实 PG + Redis）', () => {
         // A 复活后拿旧 leaseId 释放：存储层必须拒绝（返回 false），绝不影响 B 的新租约。
         await expect(storeA.releaseInflightLease('agy-lease-race', leaseA)).resolves.toBe(false);
         await expect(storeB.countInflight('agy-lease-race')).resolves.toBe(1);
-        // HGETALL 仍恰有 B 的 field：旧租约的 field 未被复活或误删。
+        // HGETALL 必含 B 的 field：旧租约的 field 未被复活或误删。
+        // 用 toContain 而非精确相等：waitFor 按测试进程时钟做读侧过滤判过期，而 Redis 按键级
+        // TTL（服务器时钟）回收整个 Hash；若 B 的 acquire 恰落在这两个时钟的间隙里，A 的过期
+        // field 会被 PEXPIRE 60_000 的新哈希带走共存——这是 store 契约允许的合法行为
+        // （countInflight 读侧过滤不做破坏性清理，键级 TTL 跟随最近一次 acquire）。
         const fields = Object.keys(
           await redisB.hgetall(SCHEDULING_KEY_PREFIX + buildIdentityInflightKey('agy-lease-race'))
         );
-        expect(fields).toEqual([leaseB]);
+        expect(fields).toContain(leaseB);
       } finally {
         await redisA.quit();
         await redisB.quit();
