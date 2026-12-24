@@ -153,6 +153,25 @@ describe('IdentityStateStore（真实 Redis）', () => {
       await expect(store.compareAndSetState('agy-cas-init', 0, first)).resolves.toBe(true);
       await expect(store.getState('agy-cas-init')).resolves.toEqual(first);
     });
+
+    it('同一 store 实例并发 CAS（同连接）：互斥串行保证恰好一个成功（WATCH 互斥回归）', async () => {
+      // 评审实证的缺陷：EXEC 清除同连接全部 WATCH，ioredis 在 exec() 时才发 MULTI…EXEC，
+      // 同一连接上两个重叠 watch 段双双无保护执行（并发 CAS 同代次双 true、静默丢更新）。
+      // 修复 = store 实例内置 async mutex 串行化 watch→exec 段；本测试锁死该行为。
+      await store.setState('agy-cas-race', makeEntry({ generation: 1 }));
+      const a = makeEntry({ state: 'busy', pod: 'pod-a', generation: 2, updatedAtMs: T0 + 1 });
+      const b = makeEntry({ state: 'cold', pod: 'pod-b', generation: 2, updatedAtMs: T0 + 2 });
+
+      const [ra, rb] = await Promise.all([
+        store.compareAndSetState('agy-cas-race', 1, a),
+        store.compareAndSetState('agy-cas-race', 1, b),
+      ]);
+
+      expect([ra, rb].filter(Boolean)).toHaveLength(1);
+      const final = await store.getState('agy-cas-race');
+      expect(final?.generation).toBe(2);
+      expect(final).toEqual(ra ? a : b);
+    });
   });
 
   describe('并发租约（HASH，field=服务端 randomUUID，value=过期毫秒）', () => {

@@ -41,6 +41,17 @@ import type { Redis } from 'ioredis';
  *   按冲突重试，最多 CAS_MAX_RETRIES 次重试仍冲突则抛错（不静默吞冲突）。
  * - 无读依赖的盲写（acquire 的 HSET+PEXPIRE）用 MULTI 打包即可，无需 WATCH。
  *
+ * 实例级互斥契约（评审修复：共享连接上的 WATCH/MULTI 失护）：
+ * - EXEC 会清除同一连接上的全部 WATCH，而 ioredis 在 exec() 时才把 MULTI…EXEC 批量发出；
+ *   因此同一注入连接上两个重叠的 watch 类调用会相互清掉对方的 WATCH，双双无保护执行
+ *   （评审实证：同连接并发 CAS 同代次双 true、静默丢更新）。跨连接并发不受影响——
+ *   这正是单连接集成测试测不出的盲区。
+ * - 本 store 实例内置进程级 async mutex（自实现 promise 链，不新增依赖），串行化全部
+ *   watch→exec 段（CAS / release / recordRate429 / setRate429Cooldown）；无 watch 的
+ *   读写（getState/setState、acquire/countInflight、粘滞）不进锁，单命令本身原子。
+ * - 装配约定：一个 store 实例独占一个注入连接（每进程一连接是组 1.3 的正常消费模式）；
+ *   跨实例 / 跨连接并发由 Redis WATCH 本身保护。不要让两个 store 实例共享同一连接。
+ *
  * rate429 存储形态（简报允许自行选择，此处选 HASH 多字段而非 JSON）：
  * - `count`（窗口内计数）、`window_start_ms`（窗口起点）、`window_ms`（窗口宽度）、
  *   可选 `cooldown_until_ms`（冷却截止）。选 HASH 的理由：setRate429Cooldown 只写单个 field，
@@ -141,6 +152,9 @@ export class IdentityStateStore {
   private readonly stickyTtlMs: number;
   private readonly logger?: StoreEventLogger;
 
+  /** 实例级 watch 互斥锁的队尾 promise（见头注释「实例级互斥契约」）。 */
+  private watchLockTail: Promise<unknown> = Promise.resolve();
+
   constructor(deps: {
     /** 调用方注入的 ioredis 客户端；本模块不建连接、不关闭连接。 */
     redis: Redis;
@@ -152,6 +166,21 @@ export class IdentityStateStore {
     this.redis = deps.redis;
     this.stickyTtlMs = deps.stickyTtlMs ?? DEFAULT_STICKY_TTL_MS;
     this.logger = deps.logger;
+  }
+
+  /**
+   * 在实例级互斥锁下执行 fn：同一 store 实例上的 watch→exec 段严格串行。
+   * 自实现 promise 链（不新增依赖）：调用接在队尾之后，fn 结果原样返回给本次调用者；
+   * fn 抛错只传播给调用者，不传染锁链（队尾恒为 settled，后续排队者照常执行）。
+   * 锁内不得再进锁（四个 watch 段互不嵌套，无死锁路径）。
+   */
+  private withWatchLock<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.watchLockTail.then(fn);
+    this.watchLockTail = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
   }
 
   // ---- 键构造（contracts 正本 + 部署层前缀；非法组件在此抛 ZodError） ----
@@ -210,6 +239,7 @@ export class IdentityStateStore {
    * WATCH/MULTI 原子 CAS：当前 generation 与 expectGeneration 一致才覆盖写。
    * 键不存在视为代次 0（expectGeneration=0 的初始写入路径）；代次不符 unwatch 返回 false；
    * EXEC 返回 null（WATCH 被并发写入打断）按冲突重试，超过上限抛错。
+   * watch→exec 段经实例级互斥锁串行（同连接重叠调用的 WATCH 失护，见头注释）。
    */
   async compareAndSetState(
     identityId: string,
@@ -218,20 +248,22 @@ export class IdentityStateStore {
   ): Promise<boolean> {
     const key = this.stateKey(identityId);
     identityStateSchema.parse(next.state);
-    for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
-      await this.redis.watch(key);
-      const currentGeneration = this.readGeneration(await this.redis.get(key), key);
-      if (currentGeneration !== expectGeneration) {
-        await this.redis.unwatch();
-        return false;
+    return this.withWatchLock(async () => {
+      for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+        await this.redis.watch(key);
+        const currentGeneration = this.readGeneration(await this.redis.get(key), key);
+        if (currentGeneration !== expectGeneration) {
+          await this.redis.unwatch();
+          return false;
+        }
+        const execResult = await this.redis.multi().set(key, JSON.stringify(next)).exec();
+        if (execResult === null) continue; // WATCH 被打断：并发写入冲突，重试。
+        const execError = execResult[0]?.[0];
+        if (execError) throw new Error(`identity state CAS write failed: ${key}`, { cause: execError });
+        return true;
       }
-      const execResult = await this.redis.multi().set(key, JSON.stringify(next)).exec();
-      if (execResult === null) continue; // WATCH 被打断：并发写入冲突，重试。
-      const execError = execResult[0]?.[0];
-      if (execError) throw new Error(`identity state CAS write failed: ${key}`, { cause: execError });
-      return true;
-    }
-    throw new Error(`identity state CAS conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+      throw new Error(`identity state CAS conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+    });
   }
 
   /** 读当前代次：键不存在或脏数据按 0 处理（0 = 可被 expectGeneration=0 的 CAS 覆写重建）。 */
@@ -269,26 +301,29 @@ export class IdentityStateStore {
    * WATCH 键 → HGET 校验 field 存在且未过期 → 才 MULTI HDEL；过期或不存在返回 false 且
    * 绝不影响其他 field（「旧 Pod 过期租约释放不了新占用」的存储层保证）。幂等：同一
    * leaseId 重复 release，第二次因 field 已不存在返回 false。
+   * watch→exec 段经实例级互斥锁串行（同连接重叠调用的 WATCH 失护，见头注释）。
    */
   async releaseInflightLease(identityId: string, leaseId: string, nowMs: number = Date.now()): Promise<boolean> {
     const key = this.inflightKey(identityId);
-    for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
-      await this.redis.watch(key);
-      const rawExpireAt = await this.redis.hget(key, leaseId);
-      const expireAt = hashNumberOrNull(rawExpireAt);
-      if (expireAt === null || expireAt <= nowMs) {
-        // 不存在、损坏或已过期：一律不动任何 field，靠读侧过滤与键级 TTL 回收。
-        await this.redis.unwatch();
-        return false;
+    return this.withWatchLock(async () => {
+      for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+        await this.redis.watch(key);
+        const rawExpireAt = await this.redis.hget(key, leaseId);
+        const expireAt = hashNumberOrNull(rawExpireAt);
+        if (expireAt === null || expireAt <= nowMs) {
+          // 不存在、损坏或已过期：一律不动任何 field，靠读侧过滤与键级 TTL 回收。
+          await this.redis.unwatch();
+          return false;
+        }
+        const execResult = await this.redis.multi().hdel(key, leaseId).exec();
+        if (execResult === null) continue; // WATCH 被打断：键被并发修改，重试。
+        const execError = execResult[0]?.[0];
+        if (execError) throw new Error(`inflight lease release failed: ${key}`, { cause: execError });
+        const deleted = Number(execResult[0]?.[1] ?? 0);
+        return deleted === 1;
       }
-      const execResult = await this.redis.multi().hdel(key, leaseId).exec();
-      if (execResult === null) continue; // WATCH 被打断：键被并发修改，重试。
-      const execError = execResult[0]?.[0];
-      if (execError) throw new Error(`inflight lease release failed: ${key}`, { cause: execError });
-      const deleted = Number(execResult[0]?.[1] ?? 0);
-      return deleted === 1;
-    }
-    throw new Error(`inflight lease release conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+      throw new Error(`inflight lease release conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+    });
   }
 
   /** 存活租约计数：HGETALL 后只数 value(过期毫秒) > nowMs 的 field（读侧过滤，不清理）。 */
@@ -316,73 +351,79 @@ export class IdentityStateStore {
    * 记录一次 429：窗口内（now - window_start_ms < window_ms）计数 +1；超窗重置 count=1
    * 并更新窗口起点。WATCH/MULTI 乐观锁，冲突重试后仍失败抛错。键 TTL 取
    * max(windowMs, 现存 PTTL)：既盖住窗口终点，又不缩短 setRate429Cooldown 伸出去的冷却 TTL。
+   * watch→exec 段经实例级互斥锁串行（同连接重叠调用的 WATCH 失护，见头注释）。
    */
   async recordRate429(identityId: string, windowMs: number, nowMs: number = Date.now()): Promise<Rate429Snapshot> {
     const key = this.rate429Key(identityId);
-    for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
-      await this.redis.watch(key);
-      const rawCount = await this.redis.hget(key, 'count');
-      const rawWindowStart = await this.redis.hget(key, 'window_start_ms');
-      const rawWindowMs = await this.redis.hget(key, 'window_ms');
-      const rawCooldown = await this.redis.hget(key, 'cooldown_until_ms');
-      const pttl = await this.redis.pttl(key);
+    return this.withWatchLock(async () => {
+      for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+        await this.redis.watch(key);
+        const rawCount = await this.redis.hget(key, 'count');
+        const rawWindowStart = await this.redis.hget(key, 'window_start_ms');
+        const rawWindowMs = await this.redis.hget(key, 'window_ms');
+        const rawCooldown = await this.redis.hget(key, 'cooldown_until_ms');
+        const pttl = await this.redis.pttl(key);
 
-      const prevCount = hashNumberOrNull(rawCount);
-      if (rawCount !== undefined && rawCount !== null && prevCount === null) {
-        this.logger?.warn({ key, field: 'count' }, 'identity rate429 count value unreadable; reset to 0');
+        const prevCount = hashNumberOrNull(rawCount);
+        if (rawCount !== undefined && rawCount !== null && prevCount === null) {
+          this.logger?.warn({ key, field: 'count' }, 'identity rate429 count value unreadable; reset to 0');
+        }
+        const windowStart = hashNumberOrNull(rawWindowStart);
+        const storedWindowMs = hashNumberOrNull(rawWindowMs);
+
+        // 窗口判定：无窗口、或 now 已超出 window_start + window_ms 即超窗（含窗口宽度缺失的
+        // 防御分支——窗口宽度是本模块写入的，正常恒存在）。
+        const windowMsSafe = storedWindowMs !== null && storedWindowMs > 0 ? storedWindowMs : windowMs;
+        const inWindow =
+          windowStart !== null && storedWindowMs !== null && nowMs - windowStart < windowMsSafe;
+
+        const count = inWindow ? (prevCount ?? 0) + 1 : 1;
+        const newWindowStart = inWindow && windowStart !== null ? windowStart : nowMs;
+        const ttlMs = Math.max(windowMs, pttl > 0 ? pttl : 0);
+
+        const execResult = await this.redis
+          .multi()
+          .hset(key, 'count', String(count))
+          .hset(key, 'window_start_ms', String(newWindowStart))
+          .hset(key, 'window_ms', String(windowMs))
+          .pexpire(key, ttlMs)
+          .exec();
+        if (execResult === null) continue; // WATCH 被打断：并发写入冲突，重试。
+        const execError = execResult.find(([error]) => error !== null)?.[0];
+        if (execError) throw new Error(`identity rate429 record failed: ${key}`, { cause: execError });
+        return { count, windowStartMs: newWindowStart, cooldownUntilMs: hashNumberOrNull(rawCooldown) };
       }
-      const windowStart = hashNumberOrNull(rawWindowStart);
-      const storedWindowMs = hashNumberOrNull(rawWindowMs);
-
-      // 窗口判定：无窗口、或 now 已超出 window_start + window_ms 即超窗（含窗口宽度缺失的
-      // 防御分支——窗口宽度是本模块写入的，正常恒存在）。
-      const windowMsSafe = storedWindowMs !== null && storedWindowMs > 0 ? storedWindowMs : windowMs;
-      const inWindow =
-        windowStart !== null && storedWindowMs !== null && nowMs - windowStart < windowMsSafe;
-
-      const count = inWindow ? (prevCount ?? 0) + 1 : 1;
-      const newWindowStart = inWindow && windowStart !== null ? windowStart : nowMs;
-      const ttlMs = Math.max(windowMs, pttl > 0 ? pttl : 0);
-
-      const execResult = await this.redis
-        .multi()
-        .hset(key, 'count', String(count))
-        .hset(key, 'window_start_ms', String(newWindowStart))
-        .hset(key, 'window_ms', String(windowMs))
-        .pexpire(key, ttlMs)
-        .exec();
-      if (execResult === null) continue; // WATCH 被打断：并发写入冲突，重试。
-      const execError = execResult.find(([error]) => error !== null)?.[0];
-      if (execError) throw new Error(`identity rate429 record failed: ${key}`, { cause: execError });
-      return { count, windowStartMs: newWindowStart, cooldownUntilMs: hashNumberOrNull(rawCooldown) };
-    }
-    throw new Error(`identity rate429 record conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+      throw new Error(`identity rate429 record conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+    });
   }
 
   /**
    * 写限速冷却截止并把键 TTL 伸到冷却截止（只伸不缩：冷却与窗口计数同键，缩短会抹掉
    * 窗口数据；用 WATCH/MULTI 防并发 TTL 回退）。冷却截止已过时为 no-op（写过去的时间戳
    * 只会造出无活跃语义的字段，还会给键续命）。
+   * watch→exec 段经实例级互斥锁串行（同连接重叠调用的 WATCH 失护，见头注释）。
    */
   async setRate429Cooldown(identityId: string, cooldownUntilMs: number, nowMs: number = Date.now()): Promise<void> {
     const key = this.rate429Key(identityId);
     const remainingMs = cooldownUntilMs - nowMs;
     if (remainingMs <= 0) return;
-    for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
-      await this.redis.watch(key);
-      const pttl = await this.redis.pttl(key);
-      const ttlMs = Math.max(pttl > 0 ? pttl : 0, remainingMs);
-      const execResult = await this.redis
-        .multi()
-        .hset(key, 'cooldown_until_ms', String(cooldownUntilMs))
-        .pexpire(key, ttlMs)
-        .exec();
-      if (execResult === null) continue; // WATCH 被打断：并发写入冲突，重试。
-      const execError = execResult.find(([error]) => error !== null)?.[0];
-      if (execError) throw new Error(`identity rate429 cooldown failed: ${key}`, { cause: execError });
-      return;
-    }
-    throw new Error(`identity rate429 cooldown conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+    return this.withWatchLock(async () => {
+      for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+        await this.redis.watch(key);
+        const pttl = await this.redis.pttl(key);
+        const ttlMs = Math.max(pttl > 0 ? pttl : 0, remainingMs);
+        const execResult = await this.redis
+          .multi()
+          .hset(key, 'cooldown_until_ms', String(cooldownUntilMs))
+          .pexpire(key, ttlMs)
+          .exec();
+        if (execResult === null) continue; // WATCH 被打断：并发写入冲突，重试。
+        const execError = execResult.find(([error]) => error !== null)?.[0];
+        if (execError) throw new Error(`identity rate429 cooldown failed: ${key}`, { cause: execError });
+        return;
+      }
+      throw new Error(`identity rate429 cooldown conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+    });
   }
 
   /**
