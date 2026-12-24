@@ -170,6 +170,130 @@ curl -s -X POST http://localhost:3000/admin/v1/callers/newapi-test-01/keys/<旧k
 
 每个请求另有一行结构化请求日志（pino 单行 JSON），字段含 `route`、`status_code`、`duration_ms`、`caller_id`、`correlation_id`、`source_ip`、`error_code`。日志管道全程脱敏：Authorization 头、`sk-seat-…` 密文、管理员 token、提示词字段不会出现在任何日志里。
 
+## 容量管控（manual）
+
+容量管理 API 前缀 `/admin/v1/capacity`，凭证与角色规则同「管理 API 快速上手」（admin 可写，ops 只读）。自动模式（auto）在校准结论（E4/E7）给出前全局禁用：`PATCH /config` 带 `"mode": "auto"` 一律 400。快照里的 `queue_depth`、`dispatch_wait_p95_ms` 与登入计数当前是占位读数（0 或 null，对应管道未接线），判断字段可信度看响应里的 `data_quality` 注记。
+
+| 术语 | 一句话解释 |
+| :--- | :--- |
+| active_target | 目标激活身份数，人工扩缩容调整的核心数值 |
+| 硬上限 | 四个不可越过的天花板：`max_total_slots`、`max_active_identities`、`max_new_logins_per_hour`、`max_identity_turnover_percent` |
+| slot_capacity | 各 Pod 物理槽位数的总和，由环境变量静态声明，服务不自动感知 Pod 扩缩 |
+| draining（排空中） | 身份或 Pod 的退出过渡态：不再接新会话，等在途回合与粘滞绑定自然结束 |
+| 粘滞绑定 | 会话与身份的短期绑定，绑定未过期的身份不会被排空回收 |
+
+### 查看容量快照
+
+```sh
+curl -s http://localhost:3000/admin/v1/capacity \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+预期 HTTP 200，响应体含 `snapshot`（`slot_capacity`、`actual_active`、`dispatchable_concurrency`、`slot_utilization`、`reserve` 等字段）、`config`（从未 PATCH 过时为 `null`）与 `data_quality` 三条注记。失败判断：401 `admin_unauthorized` 表示 token 不对。
+
+### 修改容量配置
+
+新库默认值是「试点全禁」：`mode` 为 `off`、`active_target` 为 0、四个硬上限全 0。所以首次上调 `activeTarget` 之前必须先抬 `maxActiveIdentities`，否则会被硬上限拒绝。第一步抬上限：
+
+```sh
+curl -s -X PATCH http://localhost:3000/admin/v1/capacity/config \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"reason": "首批身份上线，放宽激活上限", "maxActiveIdentities": 20}'
+```
+
+预期 HTTP 200，响应体 `config.max_active_identities` 为 20、`version` 为 1（首次 PATCH 建行，之后每次 PATCH 加 1）。第二步调目标：
+
+```sh
+curl -s -X PATCH http://localhost:3000/admin/v1/capacity/config \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"reason": "排队上升，扩大激活目标", "mode": "manual", "activeTarget": 14}'
+```
+
+预期 HTTP 200，`config.active_target` 变 14、`version` 变 2。每次 PATCH 都同事务落审计行与 `capacity_config_updated` 事件行（含前后值、actor、来源 IP、correlation_id），可用 `GET /admin/v1/capacity/events?kind=capacity_config_updated` 回看。
+
+失败判断（前两条是 400 `invalid_capacity_params`，message 指明具体字段）：
+
+- message 含 `max_active_identities`：目标越过激活上限。先抬上限或调低目标。
+- message 含 `E4/E7`：请求把 `mode` 设成了 `auto`。校准完成前不可用，改用 `manual`。
+- HTTP 422 `invalid_request_body`：缺 `reason`、字段类型不对或带了未知字段（`reason` 必填，1-512 字符；只提交 reason 不带任何配置字段也是 400）。
+- HTTP 403 `admin_forbidden`：ops token 调写接口。ops 只能 GET。
+
+### 身份排空（缩容下线单个身份）
+
+排空是安全下线：身份标记 draining 后不再接新会话，等在途回合与粘滞绑定自然结束才收尾（PG `enabled=false`，Redis 状态置 frozen）。身份行不物理删除，审计可回看。
+
+```sh
+curl -s -X POST http://localhost:3000/admin/v1/capacity/drain \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"scope": "identity", "identityId": "agy-gem-001", "reason": "缩容下线"}'
+```
+
+预期 HTTP 202，响应体 `drain.status` 为 `"draining"`。失败判断：404 `identity_not_found` 表示身份 ID 不存在。
+
+之后轮询任务状态（GET 会对每个未完成任务做惰性求值，条件满足时自动收尾）：
+
+```sh
+curl -s http://localhost:3000/admin/v1/capacity/drain \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+预期 HTTP 200。目标身份条目的 `status` 从 `"draining"` 变 `"completed"` 即收尾完成。绑定未过期时状态停在 `"draining"` 属预期行为，等绑定过期后再查一次即完成。
+
+### Pod 排空（下线整个 Pod 的身份）
+
+```sh
+curl -s -X POST http://localhost:3000/admin/v1/capacity/drain \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"scope": "pod", "podId": "seat-router-pod-3", "reason": "节点回收", "timeoutMs": 600000}'
+```
+
+预期 HTTP 202，`drain.status` 为 `"draining"`，`deadline_at` 为受理时刻加 `timeoutMs`。失败判断：400 `invalid_capacity_params` 表示 podId 或 timeoutMs 非法（podId 限小写字母数字与 `.-`、1-64 字符；timeoutMs 须为正整数）。
+
+超时后再查同一接口：仍有在途回合的身份列在该条目的 `pending` 清单里（含 `identity_id`、`inflight`、`sticky_count`），`status` 变 `"timeout"`。超时只报告不强杀，正在输出的回合不会被中断；pending 身份需人工逐一复核处置。
+
+### 提交 Pod 扩容事件
+
+本服务不执行 Pod 扩容，只留痕：提交事件后由 SRE 执行实际扩容并同步更新 `SLOT_CAPACITY_PODS`。
+
+```sh
+curl -s -X POST http://localhost:3000/admin/v1/capacity/pod-scale-events \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"reason": "active_target 已达 slot_capacity，申请加 Pod"}'
+```
+
+预期 HTTP 201，响应体 `event.kind` 为 `"pod_scale_requested"`，含 `event_id`、`actor`、`source_ip`、`correlation_id`。失败判断：422 表示缺 `reason`；403 表示 ops token。事后回看事件台账：
+
+```sh
+curl -s 'http://localhost:3000/admin/v1/capacity/events?kind=pod_scale_requested&limit=50' \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+预期 HTTP 200，`events` 按时间倒序，`total` 为过滤后总数。
+
+### SLOT_CAPACITY_PODS 配置
+
+`slot_capacity` 的数据源是环境变量 `SLOT_CAPACITY_PODS`，格式为逗号分隔的 `pod名:槽位数`：
+
+```sh
+SLOT_CAPACITY_PODS='seat-router-pod-1:4,seat-router-pod-2:4'
+```
+
+- 未设置时不报错，快照 `slot_capacity.total` 为 0。
+- pod 名限小写字母数字与 `.-`（1-64 字符），槽位为正整数，每个 Pod 至多出现一次。
+- 配置非法时进程启动即退出，报错含变量名与条目序号，不含变量值。
+- 改槽位数值需重启进程生效；扩容后旧值一直用到重启为止。
+
+### 回滚
+
+- 模式回 off：`PATCH /config` 把 `mode` 改回 `"off"`（预期 200，`GET /recommendations` 的 `items` 变 `[]`）。容量视图仍可读，只是不再产建议。
+- active_target 回调：`PATCH /config` 调低 `activeTarget`。下调恒放行，不受硬上限与冷却限制。
+- 数据不自动回滚：`capacity_config` 与 `capacity_drains` 是配置与审计留痕，回滚镜像不清表；回退结构变更按「回滚」节的纪律写新的前向迁移。
+
 ## 错误码表
 
 数据面（模型接口，OpenAI 兼容 `error` 对象，含 `code`、`message`、`request_id`）：
