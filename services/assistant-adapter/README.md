@@ -34,17 +34,17 @@ Jupiter 坐席池化平台的 GE 通道服务：把 GE（Google Cloud Discovery 
 2. 控制台：本地开发把 `VITE_API_MODE` 设为 `mock` 即切回 mock 数据集（`web/console/src/api/client.ts`：`mock|live` 两值，缺省 mock）；通道页的 adapter 区块（健康、模型清单、版本信息）随 live 数据源消失自动回到占位显示。注意 k8s 的 web-console 镜像在构建期固化了 `VITE_API_MODE=live`（`deploy/k8s/web-console.yaml`），该环境下切回 mock 需以 `VITE_API_MODE=mock` 重新构建镜像。
 3. 共享包抽取（`shared/admission` + seat-router shim 化）：等价抽取、行为零变化——seat-router 侧改为 re-export shim 或仅保留常量字面量（`src/health/routes.ts`、`src/errors.ts`、`src/correlation.ts`），运行时正本在共享包；一致性由 `shared/admission/test/sync-with-seat-router.test.ts` 钉住（任一侧漂移即红），并经 seat-router 全量回归（单测 176 例 + 集成 169 例）覆盖。若需整体回退代码，回退本 change（add-assistant-adapter）的提交区间即可，shim 化本身不改变 seat-router 的运行时语义。
 
-## 外部验收状态（更新于 2026-12-24）
+## 外部验收状态（更新于 2026-12-24，4.2 实弹完成后）
 
 已完成（证据见 `openspec/changes/add-assistant-adapter/verification-report.md`）：
 
 - 4.1 集成测试：真实 Redis/PostgreSQL 下 14/14 通过（阶段二轮验证并登记）。
 - 3.1–3.3：共享准入包抽取、adapter 准入装配、健康/模型/指标端点与优雅关闭，场景追踪全表通过。
+- 4.2 真实 streamAssist 实弹查询（2026-12-24，用户批准后执行）：一次最小查询经完整链路打 webshop-ge-gosun 的 GE Standard 坐席（`lkaixin875@gmail.com`，引擎 `gemini-enterprise-17971526_1797152605642`、assistant `default_assistant`），HTTP 200 回复 `OK`，关联 ID `req_1effc1b9-a4d2-4370-a12e-58e949f76136`，台账 success、指标 +1；消耗 1 次 Assistant 查询。身份、项目、消耗与关联 ID 的完整证据见验证报告「4.2 实弹验证报告」一节。
 - 控制台接线（4.3）：通道页 adapter 健康直连（匿名 `GET /health/ready`）；模型清单走独立 caller key 平面（`GET /v1/models`，`sk-seat-` 前缀 key，与管理 token 相互独立）；版本信息恒占位——adapter 的健康与模型端点都没有版本字段，页面不伪造；PAYG 状态等仅存在于演示数据集的字段，live 模式显示「—」。
 - 4.4 门禁与场景追踪：typecheck（web/console 与 adapter 两侧）、两侧单元测试、`openspec validate add-assistant-adapter --strict` 全部通过（数字见验证报告「4.3/4.4 收尾轮」小节）。
 
 未完成：
 
-- 4.2 真实 streamAssist 实弹查询：消耗真实 Google 配额，等用户批准后才执行；本文更新时 tasks.md 该项保持未勾选。
 - E6 现场联调：未执行。
 - k8s 部署：`deploy/k8s/` 尚无本服务清单；web-console 的 nginx 反代也未配 `/adapter` location，部署时一并补。

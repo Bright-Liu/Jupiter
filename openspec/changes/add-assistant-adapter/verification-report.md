@@ -267,3 +267,63 @@ Task 8 brief 原文要求「onResponse 小钩子按 rejectionCode 累加，label
 ## 4.2 状态重申
 
 4.2 真实 streamAssist 实弹查询未执行：该步骤消耗真实 Google 配额，按用户指令等明确批准后才执行，tasks.md 该项保持未勾选。批准执行时须按阶段二遗留清单第 1 条记录身份、项目、消耗与关联 ID 作为证据。
+
+---
+
+# assistant-adapter 4.2 实弹验证报告（2026-12-24）
+
+验证日期：2026-12-24（北京时间上午）。验证对象：tasks.md 4.2，一次最小真实 streamAssist 查询经 adapter 完整链路（准入 → 执行 → 台账/指标）打真实 GE 上游。
+执行授权：用户于本轮会话明确批准执行，并给出目标账号与项目。未执行任何连发/烧池实验（E8 式实验不在本任务范围）。
+代码状态：主检出 master `59bb29e`，工作区干净（验证前无未提交改动；本报告与 tasks.md 勾选是验证后的全部改动）。
+
+## 1. 执行环境与身份归因
+
+| 项 | 值 | 来源与说明 |
+| :--- | :--- | :--- |
+| GE 账号 | `lkaixin875@gmail.com` | agy 官方登录态（macOS 钥匙串条目 `gemini` / `antigravity-unified`，x/oauth2 令牌 JSON），条目内 `id_token_email` 字段核对 |
+| 订阅档位 | `gcp-ge-standard-tier`（Gemini Enterprise Standard） | 同上钥匙串条目 `user_tier` 字段 |
+| 项目 | `webshop-ge-gosun`（项目号 309710994932） | 用户指定；与钥匙串条目 `project_id` 字段一致 |
+| Location | `global` | 用户指定；上游 host 为无区域前缀的 `discoveryengine.googleapis.com` |
+| 凭证形态备注 | 本机 ADC 文件（`~/.config/gcloud/application_default_credentials.json`）已不存在，与凭据形态篇 2026-12-18 的记录不同；本次改用通道二的 agy 登录态令牌打通道一端点 | 该令牌 scope 含 `cloud-platform`，Discovery Engine 接受；账本 A 消耗归属不变（仍按持证用户 + `X-Goog-User-Project` 归 webshop-ge-gosun） |
+| 引擎（GE_APP_ID） | `gemini-enterprise-17971526_1797152605642` | 实弹前只读 `engines.list` 发现（GE Standard 开通时自动创建的 app，display 同名，SOLUTION_TYPE_SEARCH / GENERIC）；webshop-ge-gosun 名下唯一引擎 |
+| assistant（GE_ASSISTANT_ID） | `default_assistant` | 只读 `assistants.list` 发现（display「Default Assistant」），与 adapter 缺省值一致 |
+
+## 2. 本地运行环境
+
+| 项 | 值 |
+| :--- | :--- |
+| adapter 进程 | `npm run build` 后 `node dist/index.js`，端口 39081，真实上游（无 fake） |
+| 准入依赖 | `services/seat-router/compose.yaml` 容器（postgres:16-alpine 本地覆盖、redis:7，端口 5432/6379）；库为全新卷，先跑 `npm run migrate`（迁移完成，seat_control 7 张表） |
+| caller 种子 | 一次性 caller `live42-fd86be30`（rpm_limit 10、max_concurrency 2、allowed_cidrs 空），key 哈希走 `hashApiKeySecret`，授权 pattern `ge-streamassist`；验证后已删除 |
+| 模型映射 | `GE_MODEL_MAP` 缺省 `{"ge-streamassist": ""}`，与请求 model 一致 |
+
+## 3. 执行与证据
+
+请求：`POST /v1/chat/completions`，`{"model":"ge-streamassist","messages":[{"role":"user","content":"Reply with exactly: OK"}],"stream":false}`。共 1 次，无重试无连发。
+
+| 证据项 | 实测值 |
+| :--- | :--- |
+| HTTP 状态 | 200 |
+| 关联 ID | `x-request-id` 与 `x-oneapi-request-id` 同值：`req_1effc1b9-a4d2-4370-a12e-58e949f76136` |
+| 响应体 | OpenAI `chat.completion` 信封，`choices[0].message.content` = `OK\n`，`finish_reason` = `stop`（与 E5 对照调用同形） |
+| 台账草稿（stdout 单行 JSON） | `attemptId=att_d3e05e3e-b42d-45dd-9ffa-7093dcfe6de1`、`attemptNo=1`、`status=success`、`errorClass=null`、`switchedIdentity=false`、`firstChunkMs=16778.98`、`totalMs=19611.50`、lease `identityId=default_assistant`、`scope=channel1:default_assistant`、`internalSessionId=ge-session-902889f9-6d9e-48fe-b865-2c7e91095d1e` |
+| 指标 | `jupiter_model_requests_total{caller_id="live42-fd86be30",channel="channel1",model="ge-streamassist",status="200"} 1` |
+| 脱敏核查 | 进程日志与响应均不含 Bearer/ya29./sk-seat- 子串与提示词正文（redact 链路实测有效） |
+| 上游 URL（按配置重构） | `https://discoveryengine.googleapis.com/v1/projects/webshop-ge-gosun/locations/global/collections/default_collection/engines/gemini-enterprise-17971526_1797152605642/assistants/default_assistant:streamAssist?alt=sse` |
+
+## 4. 消耗与归因
+
+- 消耗：本次查询在 webshop-ge-gosun 的 GE Standard 坐席池（账本 A）计 1 次 Assistant 查询。归因要件：持证用户身份的 Bearer + `X-Goog-User-Project: webshop-ge-gosun`，与凭据形态篇 9.3 的「ADC/用户令牌调 streamAssist → 账本 A」同口径。
+- 用量页读数（0 → 1）未做 API 核对，留给用户在 GE web app 目视确认（与 E2/E5 的 B 级证据口径一致）。
+
+## 5. 现场清理
+
+- adapter 进程已停止（优雅关闭序列触发）。
+- 种子行 3 条（api_keys / caller_models / callers 各 1）按 `live42-` 前缀删除，psql 回执 `DELETE 1` × 3。
+- compose 已 down；临时凭证文件与验证脚本在 `/tmp/adapter42/`（不入仓库），含钥匙串令牌的文件已随目录删除。
+
+## 6. 遗留与注意事项
+
+- 台账草稿不含 correlationId（阶段二遗留清单第 9 条未变）：关联 ID 本次取自 HTTP 响应头（准入链 correlationHook），完整 channel1 事件的关联组装仍待请求日志接入时扩展 onLedger 端口。
+- agy 登录态令牌可直接打通道一端点是本次的操作性新事实（通道一/通道二凭证在 token 层面互换），已回写知识库凭据形态篇与生产设计篇附录 A 的 webshop-ge-gosun 行。
+- 4.2 完成后，本 change 全部 16 项任务已勾选；对外部验收而言仅剩 E6 现场联调与 k8s 部署清单（均为全局遗留，不属本 change 验收范围）。

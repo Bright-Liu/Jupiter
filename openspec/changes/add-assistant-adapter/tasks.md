@@ -22,6 +22,6 @@
 ## 4. 联调与验收
 
 - [x] 4.1 使用 fake upstream 与真实 Redis/PostgreSQL 跑集成测试，预期覆盖 401、403、429、503、取消、断流与多副本 RPM/并发共享。
-- [ ] 4.2 执行一次最小真实 streamAssist 查询并记录身份、项目、消耗和关联 ID，预期成功或失败均有证据；该步骤消耗真实额度，未经用户确认不执行 E8 式连发实验。
+- [x] 4.2 执行一次最小真实 streamAssist 查询并记录身份、项目、消耗和关联 ID，预期成功或失败均有证据；该步骤消耗真实额度，未经用户确认不执行 E8 式连发实验。
 - [x] 4.3 为控制台通道与模型页增加 assistant-adapter 健康、模型与版本信息 live 适配，预期未就绪显示占位。
 - [x] 4.4 运行 typecheck、单元/集成测试、`openspec validate add-assistant-adapter --strict`，预期全部通过并建立场景追踪；README 写明单身份限制、回滚与外部验收状态。
