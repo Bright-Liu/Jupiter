@@ -1,0 +1,386 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { Redis } from 'ioredis';
+import { type Client as PgAdminClient, type Pool } from 'pg';
+
+import { closeDb, createDb } from '../../src/db/client.js';
+import { runMigrations } from '../../src/db/migrate.js';
+import { SchedulingBreakerStore } from '../../src/scheduling/breaker-store.js';
+import { CandidateSelector } from '../../src/scheduling/candidate-selector.js';
+import { DispatchService, type DispatchOutcome } from '../../src/scheduling/dispatch-service.js';
+import { FaultHandler } from '../../src/scheduling/fault-handler.js';
+import { IdentityRepository, type PoolIdentityCreateInput } from '../../src/scheduling/identity-repository.js';
+import { IdentityStateStore, SCHEDULING_KEY_PREFIX } from '../../src/scheduling/identity-state-store.js';
+import { ModelBlockStore } from '../../src/scheduling/model-block-store.js';
+import { SchedulingEventRepository } from '../../src/scheduling/scheduling-event-repository.js';
+import { SchedulingUnavailableError } from '../../src/scheduling/scheduling-errors.js';
+import { resolveSessionKey } from '../../src/scheduling/session-resolver.js';
+import { PENDING_DISPATCH, FakeSeatAgent } from '../../src/scheduling/seat-agent.js';
+import { StickyManager } from '../../src/scheduling/sticky-manager.js';
+import {
+  createAdminClient,
+  dropSeatControlSchema,
+  integrationDatabaseUrl,
+  integrationRedisUrl,
+  truncateSchedulingTables,
+} from './support.js';
+
+/**
+ * 双副本一致性集成测试（tasks.md 6.1 的 fake core 验证 + Task 12 brief Step 1 逐字）。
+ *
+ * 执行状态 DEFERRED（2026-12-24 本地资源裁定）：本文件需要真实 PostgreSQL + Redis，
+ * 本地容器验证移至真机环境统一执行，本地权威验证只有 npm test（unit）、
+ * npm run typecheck 与对本文件的 standalone 严格 tsc。运行前置与其余集成测试一致：
+ * `docker compose up -d` 后以 DATABASE_URL / REDIS_URL 提供连接串。
+ *
+ * 6.1 阻塞记录：seat-ledger 真实聚合与 add-agy-runtime 测试实例未就绪，按 tasks.md 6.1
+ * 原文「若依赖未就绪，记录阻塞并用 fake 完成 core 验证」执行——本文件即该 fake core 验证。
+ * 未覆盖、留待真机的部分：真实双进程（本文件是单进程内两个独立装配，共享同一 PG pool 与
+ * 同一 Redis 实例）、seat-ledger 聚合、agy-runtime 测试实例。
+ *
+ * 副本模拟方式（brief Interfaces 逐字「两个 DispatchService 实例、两个 IdentityStateStore
+ * 实例共享同 Redis/PG，模拟两副本进程内隔离」）：
+ * - 副本 A / 副本 B 各自独立装配 DispatchService + StickyManager + CandidateSelector +
+ *   FaultHandler + IdentityStateStore，互不共享任何实例。
+ * - IdentityStateStore 连接铁律（identity-state-store 头注释「实例级互斥契约」）：一个
+ *   store 实例独占一条 ioredis 连接，两个 store 实例 = 两条 new Redis(url) 连接。副本间
+ *   并发（用例 2 的单名额竞抢）正是跨连接并发，由 Redis WATCH 本身保护。
+ * - PG 共享同一连接池（一个 createDb pool，两个副本各建自己的仓库实例跑在它上面）；
+ *   仓库无实例态，隔离边界在 Redis 连接与装配，不在 pool。
+ * - 上游数据面用真实现而非桩：熔断读/写走 PG scheduling_breakers（SchedulingBreakerStore）、
+ *   模型封锁走 scheduling_model_blocks（ModelBlockStore），使跨副本可见性测试的是真实
+ *   持久层而非测试桩；健康 Pod 集合注入两个副本的 POD_ID（副本各自上报自己的 Pod）。
+ *
+ * 四个场景（brief Step 1 逐条）：
+ * 1. 粘滞跨副本：副本 A 的 StickyManager bind → 副本 B 的 dispatchRound 命中同一身份
+ *    （Fake agent 记录的 identityId 即绑定身份，携带原上游会话号，不发生重绑定）。
+ * 2. 并发单名额：max_concurrency=1，两副本同时 dispatchRound 同一模型 → 恰一 completed
+ *    一 SchedulingUnavailableError，且败方 FakeSeatAgent.dispatchCalls 为空（2.4 铁律
+ *    「拒绝发生在调用 agent 之前」在跨副本下成立）。
+ * 3. 熔断跨副本：副本 A 触发 tos 403（FaultHandler.handle403）→ 副本 B 的
+ *    CandidateSelector.select 立即为空（breaker active），且 Redis 状态 frozen。
+ * 4. key 吊销跨副本：副本 A 经 PG update enabled=false 停用身份 → 副本 B 候选过滤即时排除。
+ *
+ * 铁律钉子：租约 field 恒为 store 服务端 randomUUID（本文件从不构造租约 field）；错误断言
+ * 只认 SchedulingUnavailableError 实例类型（有意不是 AppError），draft 错误码零出现。
+ */
+
+/** 两个副本的 POD_ID（DispatchService 构造注入）；健康 Pod 集合含两者。 */
+const POD_A = 'pod-replica-a';
+const POD_B = 'pod-replica-b';
+
+/** 固定调用方与请求模型。 */
+const CALLER = 'new-api-1';
+const MODEL = 'model-a';
+
+/** SCAN 遍历并删除全部调度键（共享 Redis 键空间，任一连接删即可），用例间从空键空间开始。 */
+async function deleteSchedulingKeys(redis: Pick<Redis, 'scan' | 'del'>): Promise<void> {
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', `${SCHEDULING_KEY_PREFIX}*`, 'COUNT', 100);
+    cursor = next;
+    if (keys.length > 0) await redis.del(...keys);
+  } while (cursor !== '0');
+}
+
+/**
+ * 一个副本的独立装配：store 独占传入的 Redis 连接，PG 仓库共享外层 pool。
+ * agent 随用例而异，DispatchService 在用例内经 buildService 装配。
+ */
+interface ReplicaHarness {
+  readonly podId: string;
+  readonly store: IdentityStateStore;
+  readonly sticky: StickyManager;
+  readonly selector: CandidateSelector;
+  readonly identities: IdentityRepository;
+  readonly events: SchedulingEventRepository;
+  readonly breakers: SchedulingBreakerStore;
+  readonly faultHandler: FaultHandler;
+}
+
+/** 装配一个副本：全部新实例（store 独占 redis 连接），PG 面共享 pool。 */
+function buildReplica(podId: string, redis: Redis, pool: Pool): ReplicaHarness {
+  const store = new IdentityStateStore({ redis });
+  const identities = new IdentityRepository(pool);
+  const events = new SchedulingEventRepository(pool);
+  const breakers = new SchedulingBreakerStore(pool);
+  const modelBlocks = new ModelBlockStore(pool);
+  const sticky = new StickyManager({ store, events });
+  const selector = new CandidateSelector({
+    identities,
+    store,
+    breakers,
+    modelBlocks,
+    // 健康 Pod 集合含两个副本：身份状态里的 pod 可能是任一副本写入，都不该判不健康。
+    healthyPods: () => Promise.resolve(new Set([POD_A, POD_B])),
+  });
+  const faultHandler = new FaultHandler({ identities, store, events, breakers });
+  return { podId, store, sticky, selector, identities, events, breakers, faultHandler };
+}
+
+/** 按副本装配 DispatchService（agent 脚本各用例不同，逐例新建）。 */
+function buildService(replica: ReplicaHarness, agent: FakeSeatAgent): DispatchService {
+  return new DispatchService({
+    sticky: replica.sticky,
+    selector: replica.selector,
+    store: replica.store,
+    identities: replica.identities,
+    events: replica.events,
+    agent,
+    podId: replica.podId,
+  });
+}
+
+/** 登记一条最小合法身份（pool_identities），默认全健康（启用、未冻结、无冷却、有余量）。 */
+async function seedIdentity(
+  replica: ReplicaHarness,
+  identityId: string,
+  overrides: Partial<PoolIdentityCreateInput> = {}
+): Promise<void> {
+  await replica.identities.create({
+    identityId,
+    channel: 'channel1',
+    projectRef: 'proj-a',
+    credentialRef: `k8s:secret/jupiter/credentials/${identityId}`,
+    allowedModels: [MODEL],
+    maxConcurrency: 2,
+    ...overrides,
+  });
+}
+
+/** 一次派发回合的最小请求：会话/关联/attempt 可覆盖，timeoutMs 给足 5s（本文件不测超时）。 */
+function makeRoundReq(overrides: {
+  sessionId: string;
+  attemptId: string;
+  correlationId?: string;
+} & Partial<{ timeoutMs: number }>): {
+  callerId: string;
+  model: string;
+  correlationId: string;
+  session: ReturnType<typeof resolveSessionKey>;
+  attemptId: string;
+  timeoutMs: number;
+} {
+  return {
+    callerId: CALLER,
+    model: MODEL,
+    correlationId: overrides.correlationId ?? overrides.attemptId,
+    session: resolveSessionKey({ callerId: CALLER, sessionId: overrides.sessionId }),
+    attemptId: overrides.attemptId,
+    timeoutMs: overrides.timeoutMs ?? 5_000,
+  };
+}
+
+function isFulfilled(r: PromiseSettledResult<DispatchOutcome>): r is PromiseFulfilledResult<DispatchOutcome> {
+  return r.status === 'fulfilled';
+}
+
+function isRejected(r: PromiseSettledResult<DispatchOutcome>): r is PromiseRejectedResult {
+  return r.status === 'rejected';
+}
+
+describe('双副本一致性（两个独立装配共享同 PG/Redis，FakeSeatAgent 注入）', () => {
+  let admin: PgAdminClient;
+  let pool: Pool;
+  let redisA: Redis;
+  let redisB: Redis;
+  let replicaA: ReplicaHarness;
+  let replicaB: ReplicaHarness;
+
+  beforeAll(async () => {
+    const databaseUrl = integrationDatabaseUrl();
+    admin = await createAdminClient(databaseUrl);
+    await dropSeatControlSchema(admin);
+    await runMigrations({ databaseUrl });
+    pool = await createDb({ databaseUrl });
+    // 两个 store 实例 = 两条独立 ioredis 连接（identity-state-store 实例级互斥契约铁律）。
+    redisA = new Redis(integrationRedisUrl());
+    redisB = new Redis(integrationRedisUrl());
+    replicaA = buildReplica(POD_A, redisA, pool);
+    replicaB = buildReplica(POD_B, redisB, pool);
+  });
+
+  beforeEach(async () => {
+    await truncateSchedulingTables(admin);
+    await deleteSchedulingKeys(redisA);
+  });
+
+  afterAll(async () => {
+    await redisA.quit();
+    await redisB.quit();
+    await closeDb(pool);
+    await admin.end();
+  });
+
+  it('粘滞跨副本：副本 A bind → 副本 B dispatchRound 命中同一身份', async () => {
+    // 字典序更大的 agy-zzz 被绑定：若副本 B 不读共享绑定而按候选序，会错派 agy-aaa。
+    await seedIdentity(replicaA, 'agy-aaa');
+    await seedIdentity(replicaA, 'agy-zzz');
+    const key = resolveSessionKey({ callerId: CALLER, sessionId: 'sess-cross' });
+    await replicaA.sticky.bind(key, 'agy-zzz', 'acp-existing', { reason: 'first_dispatch', callerId: CALLER });
+
+    // 副本 B 经自己的 Redis 连接读到同一绑定（跨副本可见性的直接证据）。
+    await expect(replicaB.sticky.resolveBinding(key)).resolves.toMatchObject({
+      identityId: 'agy-zzz',
+      upstreamSessionId: 'acp-existing',
+    });
+
+    const agentB = new FakeSeatAgent([{ ok: true, attemptRef: 'att-cross-b', upstreamSessionId: 'acp-existing' }]);
+    const outcome = await buildService(replicaB, agentB).dispatchRound(makeRoundReq({
+      sessionId: 'sess-cross',
+      attemptId: 'att-cross-b',
+      correlationId: 'corr-cross-b',
+    }));
+
+    expect(outcome.status).toBe('completed');
+    expect(outcome.identityId).toBe('agy-zzz');
+    expect(outcome.upstreamSessionId).toBe('acp-existing');
+    // Fake agent 记录的 identityId 即绑定身份，且携带原上游会话号续会话。
+    expect(agentB.dispatchCalls).toHaveLength(1);
+    expect(agentB.dispatchCalls[0]?.identityId).toBe('agy-zzz');
+    expect(agentB.dispatchCalls[0]?.upstreamSessionId).toBe('acp-existing');
+    // 绑定身份仍可选：粘滞命中不重写绑定，无 sticky_rebind 事件。
+    await expect(replicaB.events.list({ kind: 'sticky_rebind', limit: 10, offset: 0 })).resolves.toMatchObject({
+      total: 0,
+    });
+  });
+
+  it('并发单名额：max=1 两副本同时 dispatchRound → 恰一 completed 一 unavailable，败方 agent 零调用', async () => {
+    await seedIdentity(replicaA, 'agy-solo', { maxConcurrency: 1 });
+    const agentA = new FakeSeatAgent([PENDING_DISPATCH]);
+    const agentB = new FakeSeatAgent([PENDING_DISPATCH]);
+    const roundA = buildService(replicaA, agentA).dispatchRound(makeRoundReq({
+      sessionId: 'sess-race-a',
+      attemptId: 'att-race-a',
+      correlationId: 'corr-race-a',
+    }));
+    const roundB = buildService(replicaB, agentB).dispatchRound(makeRoundReq({
+      sessionId: 'sess-race-b',
+      attemptId: 'att-race-b',
+      correlationId: 'corr-race-b',
+    }));
+
+    // 同时开跑（胜方派发挂起，租约在其完成前一直持有，败方不可能在释放后捡漏）。
+    const results = await Promise.allSettled([roundA, roundB]);
+    expect(results.filter(isFulfilled)).toHaveLength(1);
+    expect(results.filter(isRejected)).toHaveLength(1);
+    const winnerResult = results.find(isFulfilled)!;
+    const loserResult = results.find(isRejected)!;
+
+    // 败方：SchedulingUnavailableError（非 AppError，draft 错误码零出现）；agent 零调用
+    // —— 2.4 铁律「拒绝发生在调用 agent 之前」在跨副本竞抢下成立。
+    expect(loserResult.reason).toBeInstanceOf(SchedulingUnavailableError);
+    expect((loserResult.reason as SchedulingUnavailableError).retryAfterSeconds).toBe(30);
+    const agents = [agentA, agentB];
+    const loserAgents = agents.filter((agent) => agent.dispatchCalls.length === 0);
+    expect(loserAgents).toHaveLength(1);
+    const loserAgent = loserAgents[0]!;
+    expect(loserAgent.dispatchCalls).toHaveLength(0);
+    expect(loserAgent.cancelCalls).toHaveLength(0);
+    const winnerAgent = agents.find((agent) => agent !== loserAgent)!;
+    const winnerReplica = winnerAgent === agentA ? replicaA : replicaB;
+
+    // 胜方：唯一存活租约在手，状态 busy（pod=胜方 POD_ID）。
+    expect(winnerAgent.dispatchCalls).toHaveLength(1);
+    expect(winnerAgent.dispatchCalls[0]?.identityId).toBe('agy-solo');
+    await expect(winnerReplica.store.countInflight('agy-solo')).resolves.toBe(1);
+    await expect(winnerReplica.store.getState('agy-solo')).resolves.toMatchObject({
+      state: 'busy',
+      pod: winnerReplica.podId,
+    });
+    // 另一副本的 store（另一条 Redis 连接）读到同一租约事实：跨连接计数一致。
+    const otherReplica = winnerReplica === replicaA ? replicaB : replicaA;
+    await expect(otherReplica.store.countInflight('agy-solo')).resolves.toBe(1);
+
+    // 放行胜方挂起派发 → completed，租约释放、状态回 warm_idle（pod 沿用胜方）。
+    const pending = winnerAgent.pendingDispatches[0];
+    const winnerAttemptId = winnerAgent.dispatchCalls[0]?.attemptId;
+    expect(pending).toBeDefined();
+    expect(winnerAttemptId).toBeDefined();
+    pending!.resolve({ ok: true, attemptRef: winnerAttemptId!, upstreamSessionId: 'acp-race' });
+    const winnerOutcome = await winnerResult.value;
+    expect(winnerOutcome.status).toBe('completed');
+    expect(winnerOutcome.identityId).toBe('agy-solo');
+    await expect(winnerReplica.store.countInflight('agy-solo')).resolves.toBe(0);
+    await expect(winnerReplica.store.getState('agy-solo')).resolves.toMatchObject({
+      state: 'warm_idle',
+      pod: winnerReplica.podId,
+    });
+  });
+
+  it('熔断跨副本：副本 A tos 403 冻结 → 副本 B select 立即为空 + breaker active + Redis frozen', async () => {
+    // 唯一身份挂 channel2（tos_403 冻结的通道）：冻结后副本 B 候选应为空。
+    await seedIdentity(replicaA, 'agy-tos', { channel: 'channel2' });
+    const agentB = new FakeSeatAgent([]);
+
+    const outcome = await replicaA.faultHandler.handle403('agy-tos', 'tos_403', {
+      correlationId: 'corr-tos-a',
+      actor: 'fault-test',
+    });
+    expect(outcome).toBe('frozen_channel');
+
+    // PG 权威标记 + 熔断闸 active（副本 B 的读面：同一 pool、自己的仓库实例）。
+    await expect(replicaB.identities.findById('agy-tos')).resolves.toMatchObject({ tosFrozen: true });
+    await expect(replicaB.breakers.isBreaked('channel:channel2')).resolves.toBe(true);
+    // Redis 运行期视图（副本 B 自己的连接读）：frozen 且 pod 清空。
+    await expect(replicaB.store.getState('agy-tos')).resolves.toMatchObject({ state: 'frozen', pod: null });
+    // 审计事件已落：channel_frozen（熔断存储经事件仓库写入）。
+    await expect(replicaB.events.list({ kind: 'channel_frozen', limit: 10, offset: 0 })).resolves.toMatchObject({
+      total: 1,
+    });
+
+    // 副本 B 候选过滤立即为空：唯一身份被 channel_breaked 排除（熔断全局闸先于逐身份规则）。
+    const selection = await replicaB.selector.select({ model: MODEL });
+    expect(selection.candidates).toEqual([]);
+    expect(selection.excluded).toEqual([{ identityId: 'agy-tos', reason: 'channel_breaked' }]);
+
+    // 端到端钉子：副本 B dispatchRound 同样拒绝且 agent 零调用（2.4 铁律）。
+    let error: unknown;
+    try {
+      await buildService(replicaB, agentB).dispatchRound(makeRoundReq({
+        sessionId: 'sess-breaker-b',
+        attemptId: 'att-breaker-b',
+        correlationId: 'corr-breaker-b',
+      }));
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(SchedulingUnavailableError);
+    expect(agentB.dispatchCalls).toHaveLength(0);
+    expect(agentB.cancelCalls).toHaveLength(0);
+    // 排除名单无任何冷却截止（channel_breaked 不带截止）：retryAfter 取兜底 30s。
+    expect((error as SchedulingUnavailableError).retryAfterSeconds).toBe(30);
+  });
+
+  it('key 吊销跨副本：副本 A enabled=false → 副本 B 候选过滤即时排除', async () => {
+    await seedIdentity(replicaA, 'agy-revoke');
+    // 吊销前基线：副本 B 候选含该身份（之后的排除确因吊销，而非种子状态）。
+    const before = await replicaB.selector.select({ model: MODEL });
+    expect(before.candidates.map((record) => record.identityId)).toEqual(['agy-revoke']);
+    expect(before.excluded).toEqual([]);
+
+    const agentB = new FakeSeatAgent([]);
+    // 副本 A 经 PG update 停用身份（管理停用的持久权威路径，一期无物理删除）。
+    const updated = await replicaA.identities.update('agy-revoke', { enabled: false });
+    expect(updated?.enabled).toBe(false);
+
+    // 副本 B 立即排除：候选过滤直接读共享 PG，无本地缓存可滞后。
+    const after = await replicaB.selector.select({ model: MODEL });
+    expect(after.candidates).toEqual([]);
+    expect(after.excluded).toEqual([{ identityId: 'agy-revoke', reason: 'disabled' }]);
+
+    // 端到端钉子：副本 B dispatchRound 拒绝且 agent 零调用（2.4 铁律）。
+    let error: unknown;
+    try {
+      await buildService(replicaB, agentB).dispatchRound(makeRoundReq({
+        sessionId: 'sess-revoke-b',
+        attemptId: 'att-revoke-b',
+        correlationId: 'corr-revoke-b',
+      }));
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(SchedulingUnavailableError);
+    expect(agentB.dispatchCalls).toHaveLength(0);
+    expect(agentB.cancelCalls).toHaveLength(0);
+  });
+});
