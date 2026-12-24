@@ -1,0 +1,786 @@
+# Jupiter 台账 API OpenAPI 契约。
+#
+# 来源：services/seat-ledger/src/routes/（attempts、aggregate、snapshots、
+# reconciliation）实际注册的 /ledger/v1/* 路由，逐字段对照各查询的 SQL 投影、
+# 请求解析函数与返回对象（ATTEMPT_PROJECTION、SNAPSHOT_PROJECTION、
+# REPORT_PROJECTION、ledger-client queryIdentityUsage）。
+# 与实现的一致性由 test/ledger-api-routes.test.ts 做双向比对校验
+# （路由集合、x-allowed-roles 与局部错误码，design.md D2）。
+#
+# 写作纪律：以路由实际行为为准，不理想化。
+# - health/metrics（/health/live、/health/ready、/metrics）不入文档，与 admin-api.yaml 口径一致；
+# - 错误信封是 { error: { message, code, request_id } }，由 seat-ledger app.ts 的
+#   统一错误处理器渲染；与 admin-api 的 Error 信封不同，没有 type 字段；
+# - 台账 6 个局部错误码是 seat-ledger src/errors.ts 的服务局部码，不在
+#   shared/contracts 错误码目录（ERROR_CODE_CATALOG）内；
+# - bigint 列（token 五列、used_queries/used_tokens、对账计数值）pg 驱动以十进制
+#   字符串返回，文档按 string 声明以保持无精度损失透传；integer 计数列为 number。
+openapi: 3.1.0
+info:
+  title: Jupiter 台账 API（seat-ledger /ledger/v1）
+  version: 0.1.0
+  description: |
+    坐席台账查询 API：尝试明细（attempts）、按模型/身份聚合（aggregate）、官方额度
+    快照（snapshots）与对账报告（reconciliation）。契约单一来源为
+    shared/contracts/openapi/ledger-api.yaml，服务实现为 services/seat-ledger。
+
+    ## 鉴权
+
+    凭证只从 `Authorization: Bearer` 读取，与接入方 APIKey（sk-seat-…）体系完全独立。
+    两类静态 token（多值配置以支持轮换；seat-ledger 的 ADMIN_TOKENS / OPS_TOKENS
+    与 seat-router 的管理 token 是两套独立配置）：
+
+    - admin（ADMIN_TOKENS）：读 + 写全部台账操作；
+    - ops（OPS_TOKENS）：只读，访问写操作返回 403 `admin_role_denied`；
+    - 凭证缺失、格式错误或未知 token 返回 401 `admin_auth_required`；
+    - sk-seat- 前缀的 caller key 误用于台账 API 时返回 403 `admin_role_denied`
+      （读、写操作都可能出现）。
+
+    ## 错误响应
+
+    统一为 `{ error: { message, code, request_id } }`（见 components/schemas/Error），
+    由 app.ts 的统一错误处理器渲染；非受控异常一律映射为 500 `internal_error`，
+    不回显原始错误内容。`code` 是 seat-ledger 服务局部错误码
+    （services/seat-ledger/src/errors.ts），共六种：`admin_auth_required` 401、
+    `admin_role_denied` 403、`invalid_page_size` 400、`invalid_parameter` 400、
+    `not_found` 404、`internal_error` 500。各响应的 `x-error-codes` 扩展字段机读
+    列出该状态码下可能返回的错误码。校验失败类消息只含字段路径，不回显提交值。
+
+    ## 列表分页
+
+    attempts、aggregate/models、snapshots、reconciliation 四个列表操作共用分页规则：
+    `page` 缺省 1，`page_size` 缺省 20、上限 100。aggregate/identities 不分页。
+tags:
+  - name: attempts
+    description: 坐席尝试明细查询
+  - name: aggregate
+    description: 按模型与按身份的用量聚合查询
+  - name: snapshots
+    description: 官方额度快照写入与查询
+  - name: reconciliation
+    description: 对账报告查询、对账触发与 New API 聚合导入
+paths:
+  /ledger/v1/attempts:
+    get:
+      tags: [attempts]
+      summary: 尝试明细列表
+      description: |
+        分页查询坐席尝试明细，直查 seat_ledger.attempts。行字段为白名单投影
+        （correlation/seat/result/usage/time 五组），台账不含员工邮箱、令牌、提示词
+        与员工计费金额。按 received_at 降序、attempt_id 升序排列。
+        admin 与 ops 均可调用。
+      operationId: listAttempts
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PageSizeQuery'
+        - $ref: '#/components/parameters/CorrelationIdFilter'
+        - $ref: '#/components/parameters/CallerIdFilter'
+        - $ref: '#/components/parameters/IdentityIdFilter'
+        - $ref: '#/components/parameters/ModelFilter'
+        - $ref: '#/components/parameters/ChannelFilter'
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/EffectiveTimeFromFilter'
+        - $ref: '#/components/parameters/EffectiveTimeToFilter'
+      responses:
+        '200':
+          description: 尝试明细分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AttemptList' }
+        '400': { $ref: '#/components/responses/InvalidQuery' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/attempts/{attemptId}:
+    get:
+      tags: [attempts]
+      summary: 尝试明细详情
+      description: 按 attempt_id 返回单条尝试明细，字段与列表行一致。admin 与 ops 均可调用。
+      operationId: getAttempt
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - $ref: '#/components/parameters/AttemptIdPath'
+      responses:
+        '200':
+          description: 尝试明细行
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AttemptRow' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/aggregate/models:
+    get:
+      tags: [aggregate]
+      summary: 按模型聚合
+      description: |
+        直查 attempts 按 model 分组聚合，过滤参数与尝试明细列表一致。
+        计数语义与 shared/ledger-client 的 recomputeAggregates 一致：
+        attempts_count=count(*)，success_count 按 status='success'，
+        query_count 按 channel='channel1' 且 status<>'started'（通道一按次计量），
+        status_429/403_count 按 error_class 数字字符串精确匹配，token 五列为 sum。
+        按 attempts_count 降序、model 升序排列；total 为窗口内 distinct model 数。
+        admin 与 ops 均可调用。
+      operationId: aggregateModels
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PageSizeQuery'
+        - $ref: '#/components/parameters/CorrelationIdFilter'
+        - $ref: '#/components/parameters/CallerIdFilter'
+        - $ref: '#/components/parameters/IdentityIdFilter'
+        - $ref: '#/components/parameters/ModelFilter'
+        - $ref: '#/components/parameters/ChannelFilter'
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/EffectiveTimeFromFilter'
+        - $ref: '#/components/parameters/EffectiveTimeToFilter'
+      responses:
+        '200':
+          description: 按模型聚合分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelAggregateList' }
+        '400': { $ref: '#/components/responses/InvalidQuery' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/aggregate/identities:
+    get:
+      tags: [aggregate]
+      summary: 按身份聚合
+      description: |
+        透传 shared/ledger-client 的 queryIdentityUsage：identity_usage_daily 与
+        identity_usage_weekly 两表 UNION ALL，window_start 降序，不分页。
+        kinds 缺省查两表；since/until 按窗口起点 window_start 比较（均含）；
+        since 与 until 都未提供时 since 取调用时刻减 7 天，仅提供 until 时不再套
+        默认下界（避免历史回看被默认窗口静默清空）。admin 与 ops 均可调用。
+      operationId: aggregateIdentities
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - $ref: '#/components/parameters/IdentityIdFilter'
+        - name: kinds
+          in: query
+          required: false
+          description: |
+            账种列表，逗号分隔，取值 daily（日池，通道一聚合）与 weekly
+            （周池，通道二聚合）。缺省查两表；含非法值返回 400 invalid_parameter；
+            空串或纯逗号视为未提供。
+          schema: { type: string }
+          example: daily,weekly
+        - name: since
+          in: query
+          required: false
+          description: |
+            窗口起点下界（含），按 window_start 比较。无法解析为时间返回 400
+            invalid_parameter。缺省语义见操作 description。
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          required: false
+          description: 窗口起点上界（含），按 window_start 比较；无法解析返回 400 invalid_parameter
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: 按身份用量聚合列表（不分页，仅 items）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IdentityUsageList' }
+        '400': { $ref: '#/components/responses/InvalidParameter' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/snapshots:
+    get:
+      tags: [snapshots]
+      summary: 官方额度快照列表
+      description: |
+        分页查询官方 /usage 原始快照，按 collected_at 降序、snapshot_id 升序排列。
+        行字段为快照表全部业务列白名单投影。admin 与 ops 均可调用。
+      operationId: listSnapshots
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PageSizeQuery'
+        - $ref: '#/components/parameters/IdentityIdFilter'
+        - name: ledger_kind
+          in: query
+          required: false
+          description: 按账种过滤；非法值返回 400 invalid_parameter
+          schema: { type: string, enum: [daily, weekly, functional] }
+        - name: from
+          in: query
+          required: false
+          description: 采集时刻下界（含），按 collected_at 比较；无法解析返回 400 invalid_parameter
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          description: 采集时刻上界（含），按 collected_at 比较；无法解析返回 400 invalid_parameter
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: 官方额度快照分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotList' }
+        '400': { $ref: '#/components/responses/InvalidQuery' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [snapshots]
+      summary: 写入官方额度快照
+      description: |
+        仅 admin。官方 /usage 原始快照落 usage_snapshots，payload 保存官方原始结构，
+        服务端不做任何字段推算或改写。幂等 upsert：唯一约束
+        (identity_id, ledger_kind, collected_at) 冲突时按最新提交值覆盖
+        bucket_type/window_start/reset_time/used_queries/used_tokens/payload 六列，
+        重复提交同样返回 201，不新增行。
+        禁存红线：payload（含嵌套层）出现任一禁存键（employee_email、new_api_token、
+        prompt_text、employee_amount）返回 400 invalid_parameter，错误消息不含键名
+        与键值。ops 角色或 sk-seat- 前缀 token 返回 403 admin_role_denied。
+      operationId: createSnapshot
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnapshotCreateInput' }
+      responses:
+        '201':
+          description: 已写入（含幂等覆盖），返回快照行
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotRow' }
+        '400': { $ref: '#/components/responses/InvalidParameter' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/reconciliation:
+    get:
+      tags: [reconciliation]
+      summary: 对账报告列表
+      description: |
+        分页查询对账报告（只追加），按 window_start 降序、report_type 升序、
+        report_id 升序排列。from/to 按窗口起点 window_start 比较。
+        admin 与 ops 均可调用。
+      operationId: listReconciliationReports
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PageSizeQuery'
+        - name: report_type
+          in: query
+          required: false
+          description: 按报告类型过滤；非法值返回 400 invalid_parameter
+          schema: { type: string, enum: [quota_diff, aggregate_check] }
+        - name: status
+          in: query
+          required: false
+          description: 按报告状态过滤；非法值返回 400 invalid_parameter
+          schema: { type: string, enum: [flagged, ok, aggregate_only] }
+        - name: channel
+          in: query
+          required: false
+          description: 按通道精确匹配过滤（channel 为 NULL 的报告行不匹配）
+          schema: { type: string }
+        - name: model
+          in: query
+          required: false
+          description: 按模型名精确匹配过滤
+          schema: { type: string }
+        - name: from
+          in: query
+          required: false
+          description: 窗口起点下界（含），按 window_start 比较；无法解析返回 400 invalid_parameter
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          description: 窗口起点上界（含），按 window_start 比较；无法解析返回 400 invalid_parameter
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: 对账报告分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportList' }
+        '400': { $ref: '#/components/responses/InvalidQuery' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/reconciliation/run:
+    post:
+      tags: [reconciliation]
+      summary: 触发对账
+      description: |
+        仅 admin。按请求体 kind 分派：
+        - kind=quota_diff 走额度差异对账：对窗口内每个 (identity_id, ledger_kind,
+          model) 分组，比较 attempts 平台聚合与 usage_snapshots 同窗口最新官方快照，
+          差额超阈值产 flagged 行，否则 ok；ledger_kind=daily 只统计通道一并比
+          query_count，weekly 只统计通道二并比 total_tokens，functional 两通道都参与、
+          两口径各产一行。
+        - kind=aggregate_check 对窗口内（及可选 channel/model）已导入的
+          aggregate_only 候选行就地回填平台侧计数，行 status 恒为 aggregate_only，
+          不产生 flagged 判定。
+        flagged 行数累加 Prometheus 指标 jupiter_ledger_reconciliation_diffs_total
+        （label report_type）。threshold_pct 缺省用服务端配置阈值
+        （RECONCILIATION_DIFF_THRESHOLD_PCT，默认 5）。
+        窗口起点晚于终点返回 400 invalid_parameter。
+        官方数值只来自显式导入的数据库行，本操作不建立任何到 New API 的连接。
+      operationId: runReconciliation
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReconciliationRunInput' }
+      responses:
+        '200':
+          description: 对账结果（新产出或回填的报告行与 flagged 行数）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReconciliationRunResult' }
+        '400': { $ref: '#/components/responses/InvalidParameter' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/reconciliation/newapi-import:
+    post:
+      tags: [reconciliation]
+      summary: 导入 New API 聚合计数
+      description: |
+        仅 admin。New API 聚合计数（requests/successes）的显式导入，落一条
+        report_type='aggregate_check'、status='aggregate_only' 的候选行：
+        official_requests/official_successes 存导入值，platform_* 四列为 NULL，
+        note 记录 source 来源标识，供 run（kind=aggregate_check）就地回填平台侧计数。
+        不建立任何到 New API 的数据库或 HTTP 连接，官方数值只来自本请求体。
+        window_start 晚于 window_end 返回 400 invalid_parameter。
+      operationId: importNewapiAggregate
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewapiImportInput' }
+      responses:
+        '201':
+          description: 已落候选行，返回对账报告行
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportRow' }
+        '400': { $ref: '#/components/responses/InvalidParameter' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '500': { $ref: '#/components/responses/InternalError' }
+components:
+  securitySchemes:
+    ledgerBearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        台账服务静态 token（admin 或 ops 角色），与接入方 APIKey 体系独立；
+        配置为 seat-ledger 的 ADMIN_TOKENS / OPS_TOKENS。
+  parameters:
+    AttemptIdPath:
+      name: attemptId
+      in: path
+      required: true
+      description: 尝试 ID（seat_ledger.attempts.attempt_id）
+      schema: { type: string, minLength: 1 }
+    PageQuery:
+      name: page
+      in: query
+      required: false
+      description: 页码，从 1 开始；非纯数字串或 0 返回 400 invalid_parameter
+      schema: { type: integer, minimum: 1, default: 1 }
+    PageSizeQuery:
+      name: page_size
+      in: query
+      required: false
+      description: 每页条数，上限 100；非纯数字串、0 或超过上限返回 400 invalid_page_size
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    CorrelationIdFilter:
+      name: correlation_id
+      in: query
+      required: false
+      description: 按 correlation_id 精确匹配过滤；空串视为未提供
+      schema: { type: string }
+    CallerIdFilter:
+      name: caller_id
+      in: query
+      required: false
+      description: 按接入方标识精确匹配过滤；空串视为未提供
+      schema: { type: string }
+    IdentityIdFilter:
+      name: identity_id
+      in: query
+      required: false
+      description: 按坐席身份 ID 精确匹配过滤；空串视为未提供
+      schema: { type: string }
+    ModelFilter:
+      name: model
+      in: query
+      required: false
+      description: 按模型名精确匹配过滤；空串视为未提供
+      schema: { type: string }
+    ChannelFilter:
+      name: channel
+      in: query
+      required: false
+      description: 按通道过滤；非法值返回 400 invalid_parameter
+      schema: { type: string, enum: [channel1, channel2] }
+    StatusFilter:
+      name: status
+      in: query
+      required: false
+      description: 按尝试状态过滤；非法值返回 400 invalid_parameter
+      schema: { type: string, enum: [started, success, failed] }
+    EffectiveTimeFromFilter:
+      name: from
+      in: query
+      required: false
+      description: 时间下界（含），按 coalesce(finished_at, started_at, received_at) 比较；无法解析为时间返回 400 invalid_parameter
+      schema: { type: string, format: date-time }
+    EffectiveTimeToFilter:
+      name: to
+      in: query
+      required: false
+      description: 时间上界（含），按 coalesce(finished_at, started_at, received_at) 比较；无法解析为时间返回 400 invalid_parameter
+      schema: { type: string, format: date-time }
+  responses:
+    AdminAuthRequired:
+      description: 凭证缺失、格式错误或未知 token
+      x-error-codes: [admin_auth_required]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    AdminRoleDenied:
+      description: ops 角色访问了仅 admin 可用的写操作，或 sk-seat- 前缀 caller key 误用于台账 API（读写操作均可触发）
+      x-error-codes: [admin_role_denied]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidQuery:
+      description: |
+        查询参数非法：过滤参数取值不在枚举内、时间串不可解析、page 非纯数字串或为 0
+        时返回 invalid_parameter；page_size 非纯数字串、为 0 或超过上限 100 时返回
+        invalid_page_size。
+      x-error-codes: [invalid_parameter, invalid_page_size]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidParameter:
+      description: |
+        请求内容非法：aggregate/identities 的 kinds/since/until 非法；POST 请求体形状
+        不符（未知字段、缺必填、类型错误）；snapshots payload 含禁存键；对账窗口起点
+        晚于终点。错误消息只含字段路径，不回显提交值。
+      x-error-codes: [invalid_parameter]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: 尝试不存在
+      x-error-codes: [not_found]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: 未分类服务端错误；快照或导入写入未返回行也归入本码
+      x-error-codes: [internal_error]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      description: 台账服务统一错误信封（app.ts 错误处理器渲染）；比 admin-api 的 Error 信封少 type 字段
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, code, request_id]
+          properties:
+            message:
+              type: string
+              description: 可读错误消息；校验失败类消息只含字段路径，不回显提交值
+            code:
+              type: string
+              description: seat-ledger 服务局部错误码，六种取值见各响应的 x-error-codes
+            request_id:
+              type: string
+              description: 本次请求的服务端标识（fastify request id）
+    AttemptRow:
+      type: object
+      description: |
+        尝试明细行，字段与 attempts 路由的 ATTEMPT_PROJECTION 白名单投影一一对应
+        （services/seat-ledger/src/routes/attempts.ts）。token 五列为 bigint，
+        pg 驱动以十进制字符串返回；可空列在响应中为 null。
+      required:
+        [attempt_id, correlation_id, attempt_no, caller_id, model, channel, identity_id, scope, internal_session_id, switched_identity, status, received_at]
+      properties:
+        attempt_id: { type: string, description: 尝试 ID（主键），每次换号另记一条 }
+        correlation_id: { type: string, description: 请求关联 ID，语义见 shared/contracts correlation 契约 }
+        new_api_request_id: { type: [string, 'null'], description: New API 侧请求 ID；上游未给时为 null }
+        attempt_no: { type: integer, description: 同一请求内的第 N 次尝试，从 1 递增 }
+        caller_id: { type: string, description: 接入方标识 }
+        model: { type: string, description: 模型名 }
+        channel: { type: string, enum: [channel1, channel2], description: 通道归属（channel1 查询池 / channel2 周池） }
+        identity_id: { type: string, description: 坐席身份 ID }
+        scope: { type: string, description: 身份作用域 }
+        pod: { type: [string, 'null'], description: 上游 pod 标识；无数据为 null }
+        slot: { type: [integer, 'null'], description: 上游槽位号；无数据为 null }
+        internal_session_id: { type: string, description: 服务内部会话 ID }
+        switched_identity: { type: boolean, description: 本请求是否换过身份 }
+        status: { type: string, enum: [started, success, failed], description: 尝试状态；started 表示尚未结束 }
+        error_class: { type: [string, 'null'], description: 失败分类；上游 HTTP 状态拒绝为数字字符串（如 429、403），其余为 null }
+        query_count: { type: [integer, 'null'], description: 通道一工具查询计数，恒为 1；通道二或尚未发生时为 null }
+        prompt_tokens: { type: [string, 'null'], description: bigint，十进制字符串；无数据为 null }
+        candidates_tokens: { type: [string, 'null'], description: bigint，十进制字符串；无数据为 null }
+        thoughts_tokens: { type: [string, 'null'], description: bigint，十进制字符串；无数据为 null }
+        cached_tokens: { type: [string, 'null'], description: bigint，十进制字符串；无数据为 null }
+        total_tokens: { type: [string, 'null'], description: bigint，十进制字符串；无数据为 null }
+        quotatype: { type: [string, 'null'], description: 上游额度类型原值；无数据为 null }
+        first_chunk_ms: { type: [integer, 'null'], description: 首块耗时毫秒；无数据为 null }
+        total_ms: { type: [integer, 'null'], description: 总耗时毫秒；未结束时为 null }
+        received_at: { type: string, format: date-time, description: 请求接收时刻 }
+        started_at: { type: [string, 'null'], format: date-time, description: 上游请求发出时刻；未开始为 null }
+        finished_at: { type: [string, 'null'], format: date-time, description: 尝试结束时刻；未结束为 null }
+        window_reset_at: { type: [string, 'null'], format: date-time, description: 官方窗口重置时刻快照；无数据为 null }
+    AttemptList:
+      type: object
+      description: 尝试明细分页列表；排序 received_at 降序、attempt_id 升序
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AttemptRow' }
+        total: { type: integer, description: 满足过滤条件的总行数（不受分页影响） }
+        page: { type: integer, description: 当前页码，从 1 开始 }
+        page_size: { type: integer, description: 本页条数（1-100） }
+    ModelAggregateRow:
+      type: object
+      description: |
+        按模型聚合行。计数列服务端已转 number；token 五列以 ::text 保持十进制
+        字符串形态（空组为 0），不做 number 转换以避免精度丢失。
+      required:
+        [model, attempts_count, success_count, query_count, status_429_count, status_403_count, prompt_tokens, candidates_tokens, thoughts_tokens, cached_tokens, total_tokens]
+      properties:
+        model: { type: string, description: 模型名 }
+        attempts_count: { type: integer, description: 该模型全部尝试数 count(*) }
+        success_count: { type: integer, description: status='success' 的尝试数 }
+        query_count: { type: integer, description: 通道一按次计量计数（channel='channel1' 且 status<>'started'） }
+        status_429_count: { type: integer, description: error_class='429' 的尝试数 }
+        status_403_count: { type: integer, description: error_class='403' 的尝试数 }
+        prompt_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        candidates_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        thoughts_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        cached_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        total_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+    ModelAggregateList:
+      type: object
+      description: 按模型聚合分页列表；排序 attempts_count 降序、model 升序
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ModelAggregateRow' }
+        total: { type: integer, description: 满足过滤条件的 distinct model 数（不受分页影响） }
+        page: { type: integer, description: 当前页码，从 1 开始 }
+        page_size: { type: integer, description: 本页条数（1-100） }
+    IdentityUsageRow:
+      type: object
+      description: |
+        身份用量聚合行，来自 identity_usage_daily / identity_usage_weekly 两表
+        （shared/ledger-client queryIdentityUsage 的 IdentityUsageRow）。计数列为
+        integer（number）；token 五列为 bigint（十进制字符串）；window_start 为
+        UTC 窗口起点（daily 当日零点、weekly 本周一零点）。
+      required:
+        [identity_id, ledger_kind, window_start, model, attempts_count, success_count, failed_count, query_count, status_429_count, status_403_count, prompt_tokens, candidates_tokens, thoughts_tokens, cached_tokens, total_tokens]
+      properties:
+        identity_id: { type: string, description: 坐席身份 ID }
+        ledger_kind: { type: string, enum: [daily, weekly, functional], description: 账种（daily 表存 daily/functional，weekly 表存 weekly） }
+        window_start: { type: string, format: date-time, description: 窗口起点（UTC 截断） }
+        model: { type: string, description: 模型名 }
+        attempts_count: { type: integer, description: 窗口内全部尝试数 }
+        success_count: { type: integer, description: status='success' 的尝试数 }
+        failed_count: { type: integer, description: status='failed' 的尝试数 }
+        query_count: { type: integer, description: 通道一按次计量计数（不含 started） }
+        status_429_count: { type: integer, description: error_class='429' 的尝试数 }
+        status_403_count: { type: integer, description: error_class='403' 的尝试数 }
+        prompt_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        candidates_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        thoughts_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        cached_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        total_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
+        last_used_at: { type: [string, 'null'], format: date-time, description: 窗口内最后一次使用时刻（max(coalesce(finished_at, received_at))）；无使用为 null }
+    IdentityUsageList:
+      type: object
+      description: 身份用量聚合列表（不分页，仅 items；window_start 降序）
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/IdentityUsageRow' }
+    SnapshotRow:
+      type: object
+      description: |
+        官方额度快照行，字段与快照路由的 SNAPSHOT_PROJECTION 投影一一对应
+        （services/seat-ledger/src/routes/snapshots.ts）。used_queries/used_tokens
+        为 bigint（十进制字符串）；payload 为官方原始结构，服务端原样保存返回。
+      required: [snapshot_id, identity_id, scope, ledger_kind, bucket_type, payload, collected_at, created_at]
+      properties:
+        snapshot_id: { type: string, format: uuid, description: 快照 ID（库端生成） }
+        identity_id: { type: string, description: 坐席身份 ID }
+        scope: { type: string, description: 身份作用域 }
+        ledger_kind: { type: string, enum: [daily, weekly, functional], description: 账种 }
+        bucket_type: { type: string, description: 官方返回的原始桶类型，不做归一化 }
+        window_start: { type: [string, 'null'], format: date-time, description: 官方窗口起点；未提供为 null }
+        reset_time: { type: [string, 'null'], format: date-time, description: 官方窗口重置时刻；官方给不出时为 null（CD 兜底情形） }
+        used_queries: { type: [string, 'null'], description: bigint，十进制字符串；官方已用查询数，未提供为 null }
+        used_tokens: { type: [string, 'null'], description: bigint，十进制字符串；官方已用 token 数，未提供为 null }
+        payload:
+          type: object
+          description: 官方 /usage 原始结构（jsonb），整体原样入存储与返回，不做字段推算或改写
+          additionalProperties: true
+        collected_at: { type: string, format: date-time, description: 采集时刻（幂等键之一） }
+        created_at: { type: string, format: date-time, description: 行写入时刻（库端生成） }
+    SnapshotList:
+      type: object
+      description: 官方额度快照分页列表；排序 collected_at 降序、snapshot_id 升序
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SnapshotRow' }
+        total: { type: integer, description: 满足过滤条件的总行数（不受分页影响） }
+        page: { type: integer, description: 当前页码，从 1 开始 }
+        page_size: { type: integer, description: 本页条数（1-100） }
+    SnapshotCreateInput:
+      type: object
+      description: |
+        创建快照请求体。未知字段直接拒绝（400 invalid_parameter）；payload（含嵌套层）
+        出现任一禁存键（employee_email、new_api_token、prompt_text、employee_amount）
+        同样 400，错误消息不含键名与键值。
+      required: [identity_id, scope, ledger_kind, bucket_type, collected_at, payload]
+      additionalProperties: false
+      properties:
+        identity_id: { type: string, minLength: 1, description: 坐席身份 ID }
+        scope: { type: string, minLength: 1, description: 身份作用域 }
+        ledger_kind: { type: string, enum: [daily, weekly, functional], description: 账种（幂等键之一） }
+        bucket_type: { type: string, minLength: 1, description: 官方返回的原始桶类型，服务端不做归一化 }
+        collected_at: { type: string, format: date-time, description: 采集时刻，ISO 8601，允许非 UTC 偏移；幂等键之一 }
+        window_start: { type: [string, 'null'], format: date-time, description: 官方窗口起点；省略或 null 落 NULL }
+        reset_time: { type: [string, 'null'], format: date-time, description: 官方窗口重置时刻；官方给不出时省略，落 NULL }
+        used_queries: { type: integer, minimum: 0, description: 官方已用查询数；省略落 NULL }
+        used_tokens: { type: integer, minimum: 0, description: 官方已用 token 数；省略落 NULL }
+        payload:
+          type: object
+          description: 官方 /usage 原始结构，整体原样入 jsonb；含禁存键即 400
+          additionalProperties: true
+    ReportRow:
+      type: object
+      description: |
+        对账报告行，字段与 quota-diff 的 REPORT_PROJECTION 投影一一对应
+        （services/seat-ledger/src/reconciliation/quota-diff.ts），quota_diff /
+        aggregate_check / GET 三处共用。计数值列为 bigint（十进制字符串）；
+        threshold_pct 为 numeric（十进制字符串）。
+      required: [report_id, report_type, window_start, window_end, threshold_pct, status, created_at]
+      properties:
+        report_id: { type: string, format: uuid, description: 报告 ID（库端生成） }
+        report_type: { type: string, enum: [quota_diff, aggregate_check], description: 报告类型 }
+        identity_id: { type: [string, 'null'], description: 坐席身份 ID；quota_diff 行为分组身份，导入候选行为 null }
+        ledger_kind: { type: [string, 'null'], description: 账种（daily/weekly/functional）；quota_diff 行有值，导入候选行为 null }
+        channel: { type: [string, 'null'], description: 通道（channel1/channel2）；quota_diff 行恒为 null，导入候选行按导入值 }
+        model: { type: [string, 'null'], description: 模型名；无该维度为 null }
+        window_start: { type: string, format: date-time, description: 对账窗口起点 }
+        window_end: { type: string, format: date-time, description: 对账窗口终点 }
+        platform_value: { type: [string, 'null'], description: bigint，十进制字符串；quota_diff 平台侧指标值（query_count 或 total_tokens，随 ledger_kind 而定），aggregate_check 行为 null }
+        official_value: { type: [string, 'null'], description: bigint，十进制字符串；quota_diff 官方侧指标值，aggregate_check 行为 null }
+        diff_value: { type: [string, 'null'], description: bigint，十进制字符串；平台值减官方值，aggregate_check 行为 null }
+        threshold_pct: { type: string, description: 差额百分比阈值（numeric，十进制字符串） }
+        platform_requests: { type: [string, 'null'], description: bigint，十进制字符串；aggregate_check 平台侧尝试总数（含 started），quota_diff 行为 null；未回填为 null }
+        official_requests: { type: [string, 'null'], description: bigint，十进制字符串；aggregate_check 导入的请求数，quota_diff 行为 null }
+        platform_successes: { type: [string, 'null'], description: bigint，十进制字符串；aggregate_check 平台侧成功数，quota_diff 行为 null；未回填为 null }
+        official_successes: { type: [string, 'null'], description: bigint，十进制字符串；aggregate_check 导入的成功数，quota_diff 行为 null }
+        status: { type: string, enum: [flagged, ok, aggregate_only], description: 报告状态；aggregate_only 表示仅呈现两侧总量、不产生 flagged 判定 }
+        note: { type: [string, 'null'], description: 备注文本；导入候选行记 source，回填后以聚合核对结论开头 }
+        created_at: { type: string, format: date-time, description: 行写入时刻（库端生成） }
+    ReportList:
+      type: object
+      description: 对账报告分页列表；排序 window_start 降序、report_type 升序、report_id 升序
+      required: [items, total, page, page_size]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ReportRow' }
+        total: { type: integer, description: 满足过滤条件的总行数（不受分页影响） }
+        page: { type: integer, description: 当前页码，从 1 开始 }
+        page_size: { type: integer, description: 本页条数（1-100） }
+    QuotaDiffRunInput:
+      type: object
+      description: kind=quota_diff 的对账触发请求体
+      required: [kind, window_start, window_end, ledger_kind]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: quota_diff, description: 对账类型字面量 }
+        window_start: { type: string, format: date-time, description: 对账窗口起点（含），ISO 8601；不得晚于 window_end }
+        window_end: { type: string, format: date-time, description: 对账窗口终点（不含），ISO 8601 }
+        ledger_kind: { type: string, enum: [daily, weekly, functional], description: 账种；决定通道过滤与比较口径 }
+        threshold_pct: { type: number, minimum: 0, exclusiveMinimum: true, maximum: 100, description: 差额百分比阈值；省略用服务端配置（默认 5） }
+    AggregateCheckRunInput:
+      type: object
+      description: kind=aggregate_check 的对账触发请求体
+      required: [kind, window_start, window_end]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: aggregate_check, description: 对账类型字面量 }
+        window_start: { type: string, format: date-time, description: 对账窗口起点（含），ISO 8601；须与候选行窗口一致才能命中 }
+        window_end: { type: string, format: date-time, description: 对账窗口终点（不含），ISO 8601 }
+        channel: { type: string, enum: [channel1, channel2], description: 可选通道过滤，只回填该通道的候选行 }
+        model: { type: string, minLength: 1, description: 可选模型过滤，只回填该模型的候选行 }
+    ReconciliationRunInput:
+      oneOf:
+        - $ref: '#/components/schemas/QuotaDiffRunInput'
+        - $ref: '#/components/schemas/AggregateCheckRunInput'
+      discriminator:
+        propertyName: kind
+        mapping:
+          quota_diff: '#/components/schemas/QuotaDiffRunInput'
+          aggregate_check: '#/components/schemas/AggregateCheckRunInput'
+    ReconciliationRunResult:
+      type: object
+      description: 对账触发结果；aggregate_check 的行 status 恒为 aggregate_only
+      required: [report_rows, flagged]
+      properties:
+        report_rows:
+          type: array
+          description: 本次新产出（quota_diff）或回填后（aggregate_check）的报告行
+          items: { $ref: '#/components/schemas/ReportRow' }
+        flagged: { type: integer, description: report_rows 中 status='flagged' 的行数（aggregate_check 恒为 0） }
+    NewapiImportInput:
+      type: object
+      description: |
+        New API 聚合计数导入请求体。未知字段直接拒绝（400 invalid_parameter）；
+        window_start 晚于 window_end 同样 400。
+      required: [window_start, window_end, requests, successes, source]
+      additionalProperties: false
+      properties:
+        window_start: { type: string, format: date-time, description: 聚合窗口起点（含），ISO 8601；不得晚于 window_end }
+        window_end: { type: string, format: date-time, description: 聚合窗口终点（不含），ISO 8601 }
+        channel: { type: string, enum: [channel1, channel2], description: 可选通道维度；省略落 NULL }
+        model: { type: string, minLength: 1, description: 可选模型维度；省略落 NULL }
+        requests: { type: integer, minimum: 0, description: New API 聚合请求总数 }
+        successes: { type: integer, minimum: 0, description: New API 聚合成功数 }
+        source: { type: string, minLength: 1, maxLength: 200, description: 导出来源标识（如 log_export_csv），记入候选行 note }
