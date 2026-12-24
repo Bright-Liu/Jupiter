@@ -1,0 +1,446 @@
+import type { IdentityRepository, PoolIdentityRecord } from './identity-repository.js';
+import type {
+  IdentityStateEntry,
+  IdentityStateStore,
+  StickyBinding,
+} from './identity-state-store.js';
+import type { CandidateSelector, CandidateExclusion } from './candidate-selector.js';
+import type { SchedulingEventRepository } from './scheduling-event-repository.js';
+import type { SeatAgentClient, SeatDispatchResult } from './seat-agent.js';
+import type { SchedulingSessionKey } from './session-resolver.js';
+import type { StickyManager } from './sticky-manager.js';
+import { SchedulingUnavailableError } from './scheduling-errors.js';
+
+/**
+ * 派发服务（tasks.md 2.3 后半 + 2.4）：「准入后 → 选身份 → 占用 → 派发 → 释放」全链路。
+ *
+ * 一回合的流程（design D3 派发流水线的调度侧主干）：
+ * 1. 请求级预检：signal 已 abort 直接返回 cancelled（未选身份、未占用、未记事件）。
+ * 2. 候选过滤（CandidateSelector）+ 粘滞解析（StickyManager）：
+ *    - 粘滞命中且绑定身份仍在候选 → 直接用绑定身份（不重新打分），且只尝试绑定身份——
+ *      粘滞语义严格，不为凑并发静默改道他人；绑定身份占用失败按无可用身份拒绝。
+ *    - 绑定身份被排除（frozen/用完/不可恢复）→ 记下排除原因作 rebindReason，从候选重选；
+ *      重绑定（含 sticky_rebind 事件与原因）在本回合派发成功后经 StickyManager.bind 落库，
+ *      新绑定上游会话 id 从 agent 返回值取（brief 指定）。派发不成功不落新绑定：上游错误
+ *      不换号（处置归 Task 9），取消/超时的会话去留未定，都不该提前改写粘滞指向。
+ *    - 无绑定 → 按候选序（identityId 字典序）取第一个。
+ * 3. 原子占用：acquireInflightSlot 按候选序逐个尝试（选择与占用之间的并发满由条件式占用
+ *    兜住）；全部失败按无可用身份处理。两种无可用身份（无候选 / 全部占用失败）都发生在
+ *    调用 agent 之前（tasks.md 2.4 铁律）：先 append `dispatch_unavailable` 事件，再抛
+ *    SchedulingUnavailableError，绝不发起任何 agent 调用。
+ * 4. 占用成功后 CAS 状态 busy（pod=构造注入的 POD_ID）：先 getState 读现值，CAS 期望代次
+ *    失败（并发方动过）重读重试 ≤ CAS_RETRY_ROUNDS 轮后放弃本次状态迁移——租约已持有的
+ *    占用不受影响，照常派发与释放。
+ * 5. 派发：agent.dispatch 与本地超时（timeoutMs）竞速。超时路径 cancel agent（对已结束
+ *    引用是 no-op）、释放租约、CAS 回 warm_idle；signal abort 由 agent 契约短路为
+ *    client_cancelled，同样走取消收尾。
+ * 6. 释放：租约 release 幂等（重复 release 返回 false 不抛）；completed/cancelled/timeout
+ *    CAS 回 warm_idle（pod 沿用现值——busy 由本实例写入时即 POD_ID）。结果为 upstream_error
+ *    时状态迁移交给 Task 9 故障处理器：本任务只释放租约并记 `dispatch_finished` 事件，
+ *    不换号、不迁移状态。agent 抛契约外异常按 upstream_error 兜底（同样只释放不迁移）。
+ * 7. 收尾事件：`dispatch_finished` 正常/取消/超时/上游错误收尾都记，details 带 outcome
+ *    （另附 leaseId 供审计与幂等验证；失败附 errorClass/httpStatus）。
+ *
+ * retryAfterSeconds（2.4）：全池最早冷却截止的剩余秒数——逐个被排除身份读 PG
+ * cooldownUntil（identities.findById）与 rate429 冷却截止（store.getRate429），取最早的未来
+ * 截止向上取整到秒；一个截止都拿不到（如仅 quota_exhausted、model_mismatch 排除）兜底 30s。
+ * Redis state=cooldown 但 PG 无截止贡献不了时间，计入兜底。这是拒绝响应 Retry-After 的
+ * 建议值，不承诺到点必有身份可用。
+ *
+ * 构造依赖与 brief 消费清单的偏差说明（StateReconciler 同款先例）：brief 只列
+ * sticky/selector/store/agent/events/podId，但「最早冷却截止」需要 PG 权威的 cooldownUntil，
+ * CandidateSelector 的输出只有排除原因不带截止时刻，故追加第 6 项
+ * `identities: Pick<IdentityRepository, 'findById'>`，只读不写。
+ *
+ * DispatchOutcome 的 'unavailable' 分支按 brief 逐字保留在 union 里，但 dispatchRound 对
+ * 无可用身份一律抛 SchedulingUnavailableError（brief 指定的失败信号），不会以该 status
+ * 正常返回；调用方 catch 后可自行组装该 outcome。
+ *
+ * 连接纪律：全部依赖注入，本类不建连接、不关闭连接、不持有回合外的本地状态。
+ */
+
+/** 回合终态：正常完成 / 客户端取消 / 本地或上游超时 / 上游错误 / 无可用身份（仅类型面）。 */
+export type DispatchStatus = 'completed' | 'cancelled' | 'timeout' | 'upstream_error' | 'unavailable';
+
+/** 一回合的终态载荷：completed 带 identityId+upstreamSessionId；重绑定附 rebindReason。 */
+export interface DispatchOutcome {
+  status: DispatchStatus;
+  identityId?: string;
+  upstreamSessionId?: string;
+  /** 无可用身份时的建议重试间隔（秒）；与 SchedulingUnavailableError.retryAfterSeconds 同值。 */
+  retryAfterSeconds?: number;
+  /** 本回合发生了粘滞重绑定时为绑定身份的排除原因（CANDIDATE_EXCLUSION_REASONS 词汇）。 */
+  rebindReason?: string;
+}
+
+/** dispatchRound 的输入：会话键恒为 resolveSessionKey 产物，attemptId 作 agent attemptRef。 */
+export interface DispatchRoundRequest {
+  callerId: string;
+  model: string;
+  correlationId: string;
+  session: SchedulingSessionKey;
+  attemptId: string;
+  /** 客户端取消信号：入口已 abort 直接短路；派发中 abort 由 agent 以 client_cancelled 结束。 */
+  signal?: AbortSignal;
+  /** 本地回合超时（毫秒）：超时即放弃等待并 cancel agent，不等 agent 自行结论。 */
+  timeoutMs: number;
+}
+
+/** 首次派发成功后的绑定 reason（无既有绑定时 StickyManager.bind 不记事件）。 */
+const FIRST_DISPATCH_BIND_REASON = 'first_dispatch';
+
+/** 无可用身份兜底重试间隔（秒）：全池拿不到任何冷却截止时的保守建议值（brief 钉死）。 */
+export const DEFAULT_RETRY_AFTER_SECONDS = 30;
+
+/** 并发租约默认 TTL（毫秒）：应大于最大回合超时，租约中途过期会让并发计数短暂失真。 */
+export const DEFAULT_LEASE_TTL_MS = 120_000;
+
+/** 状态 CAS 失败后的重读重试轮数上限（总尝试 = 1 + 该值），仍失败放弃本次状态迁移。 */
+const CAS_RETRY_ROUNDS = 2;
+
+/** 占用与状态迁移时段的当前毫秒；唯一时间源，测试经 timeoutMs/存储 TTL 控制时序。 */
+function nowMs(): number {
+  return Date.now();
+}
+
+export class DispatchService {
+  private readonly sticky: StickyManager;
+  private readonly selector: CandidateSelector;
+  private readonly store: IdentityStateStore;
+  private readonly identities: Pick<IdentityRepository, 'findById'>;
+  private readonly events: SchedulingEventRepository;
+  private readonly agent: SeatAgentClient;
+  /** 本副本标识：CAS busy 时写入 entry.pod，供健康判定与排查归属。 */
+  private readonly podId: string;
+  private readonly leaseTtlMs: number;
+
+  constructor(deps: {
+    sticky: StickyManager;
+    selector: CandidateSelector;
+    store: IdentityStateStore;
+    /** PG 身份库存的最小读取面（最早冷却截止的权威来源），本类只调 findById。 */
+    identities: Pick<IdentityRepository, 'findById'>;
+    events: SchedulingEventRepository;
+    agent: SeatAgentClient;
+    podId: string;
+    /** 并发租约 TTL（毫秒），默认 DEFAULT_LEASE_TTL_MS；同一身份宜保持统一 TTL。 */
+    leaseTtlMs?: number;
+  }) {
+    this.sticky = deps.sticky;
+    this.selector = deps.selector;
+    this.store = deps.store;
+    this.identities = deps.identities;
+    this.events = deps.events;
+    this.agent = deps.agent;
+    this.podId = deps.podId;
+    this.leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+  }
+
+  /** 跑一回合：选身份 → 占用 → CAS busy → 派发 → 释放/迁移/记事件。 */
+  async dispatchRound(req: DispatchRoundRequest): Promise<DispatchOutcome> {
+    if (!Number.isFinite(req.timeoutMs) || req.timeoutMs <= 0) {
+      throw new Error(`dispatchRound rejected: timeoutMs must be a positive number of milliseconds, got ${req.timeoutMs}`);
+    }
+    // 请求级预检：调用方已经放弃的回合不做任何选身份/占用/事件动作。
+    if (req.signal?.aborted) return { status: 'cancelled' };
+
+    const selection = await this.selector.select({ model: req.model });
+    const binding = await this.sticky.resolveBinding(req.session);
+
+    // 粘滞裁决：命中则只试绑定身份；被排除则记下原因走重选；无绑定按候选序。
+    let orderedCandidates: PoolIdentityRecord[];
+    let rebindReason: string | undefined;
+    if (binding !== null) {
+      const stickyRecord = selection.candidates.find((record) => record.identityId === binding.identityId);
+      if (stickyRecord !== undefined) {
+        orderedCandidates = [stickyRecord];
+      } else {
+        rebindReason =
+          selection.excluded.find((entry) => entry.identityId === binding.identityId)?.reason ?? 'unknown';
+        orderedCandidates = selection.candidates;
+      }
+    } else {
+      orderedCandidates = selection.candidates;
+    }
+
+    // 原子占用：逐候选尝试（粘滞命中时序列只有绑定身份）；全部失败同无可用身份，仍未调 agent。
+    let acquired: { record: PoolIdentityRecord; leaseId: string } | null = null;
+    for (const record of orderedCandidates) {
+      const slot = await this.store.acquireInflightSlot(record.identityId, record.maxConcurrency, this.leaseTtlMs);
+      if (slot.ok) {
+        acquired = { record, leaseId: slot.leaseId };
+        break;
+      }
+    }
+    if (acquired === null) {
+      return await this.rejectUnavailable(
+        req,
+        selection.excluded,
+        orderedCandidates.length > 0 ? 'occupancy' : 'selection'
+      );
+    }
+
+    const { record, leaseId } = acquired;
+    const identityId = record.identityId;
+    // 粘滞命中带原上游会话号续会话；新身份（首派或重绑定）从空会话开始。
+    const carriedUpstreamSessionId = binding !== null && binding.identityId === identityId
+      ? binding.upstreamSessionId
+      : null;
+
+    // 占用成功 → CAS busy（pod=本实例）。迁移失败不阻断派发：租约已持有，照常进行。
+    await this.casTransition(identityId, () => this.busyEntry());
+
+
+    const result = await this.runAgentRound(req, identityId, carriedUpstreamSessionId, leaseId);
+    return this.settleRound(req, {
+      identityId,
+      leaseId,
+      binding,
+      rebindReason,
+      result,
+    });
+  }
+
+  // ---- 派发与竞速 ----
+
+  /**
+   * 发起 agent 派发并与本地超时竞速。
+   * 返回 agent 结果；本地超时先到返回 null（调用方以 timedOut 收尾）。agent 抛契约外
+   * 异常不向上传播，包装成 upstream_error 结果兜底（只释放租约、不迁移状态，与上游
+   * 错误同路径）。
+   */
+  private async runAgentRound(
+    req: DispatchRoundRequest,
+    identityId: string,
+    upstreamSessionId: string | null,
+    leaseId: string
+  ): Promise<SeatDispatchResult | null> {
+    const dispatchPromise = this.agent.dispatch({
+      identityId,
+      model: req.model,
+      correlationId: req.correlationId,
+      attemptId: req.attemptId,
+      upstreamSessionId,
+      signal: req.signal,
+    });
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error(`dispatch round timed out after ${req.timeoutMs}ms (attempt ${req.attemptId})`));
+      }, req.timeoutMs);
+    });
+    try {
+      return await Promise.race([dispatchPromise, timeoutPromise]);
+    } catch (raceError) {
+      // 竞速负者可能稍后再 reject（agent 契约外异常）：挂上 no-op catch 防未处理拒绝。
+      dispatchPromise.catch(() => undefined);
+      if (timedOut) return null;
+      // 非超时的异常只可能来自 agent 本身：契约外抛错按 upstream_error 兜底。
+      return {
+        ok: false,
+        outcome: 'upstream_error',
+        retryable: false,
+        errorClass: `agent_threw:${raceError instanceof Error ? raceError.name : typeof raceError}`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 按 agent 结果收尾：释放租约、状态迁移、绑定落库与事件，产出终态。 */
+  private async settleRound(
+    req: DispatchRoundRequest,
+    ctx: {
+      identityId: string;
+      leaseId: string;
+      binding: StickyBinding | null;
+      rebindReason: string | undefined;
+      /** agent 结果；null = 本地超时先到（runAgentRound 的竞速结论）。 */
+      result: SeatDispatchResult | null;
+    }
+  ): Promise<DispatchOutcome> {
+    const { identityId, leaseId, binding, rebindReason, result } = ctx;
+
+    // 本地超时：不等 agent 结论，cancel（对已结束引用是 no-op）后照超时路径收尾。
+    if (result === null) {
+      await this.agent.cancel(req.attemptId);
+      return this.finishCancelledOrTimeout(req, identityId, leaseId, 'timeout');
+    }
+
+    if (result.ok) {
+      await this.store.releaseInflightLease(identityId, leaseId);
+      await this.casTransition(identityId, (current) => this.warmIdleEntry(current));
+      // 绑定只在完成回合落库：首派记 first_dispatch（无事件）；重绑定 reason=排除原因
+      // （sticky_rebind 事件由 StickyManager.bind 记录）。粘滞命中不重写绑定——bind 会把
+      // 替换记成重绑定事件，污染台账。
+      const finalOutcome: DispatchOutcome = {
+        status: 'completed',
+        identityId,
+        upstreamSessionId: result.upstreamSessionId,
+      };
+      if (binding === null) {
+        await this.sticky.bind(req.session, identityId, result.upstreamSessionId, {
+          reason: FIRST_DISPATCH_BIND_REASON,
+          correlationId: req.correlationId,
+          callerId: req.callerId,
+        });
+      } else if (rebindReason !== undefined) {
+        await this.sticky.bind(req.session, identityId, result.upstreamSessionId, {
+          reason: rebindReason,
+          correlationId: req.correlationId,
+          callerId: req.callerId,
+        });
+        finalOutcome.rebindReason = rebindReason;
+      }
+      await this.appendFinished(req, identityId, 'completed', { leaseId });
+      return finalOutcome;
+    }
+
+    if (result.outcome === 'client_cancelled') {
+      // brief：取消路径也 cancel agent——对 agent 已自行结论的引用是 no-op，不做二次区分。
+      await this.agent.cancel(req.attemptId);
+      return this.finishCancelledOrTimeout(req, identityId, leaseId, 'cancelled');
+    }
+    if (result.outcome === 'timeout') {
+      await this.agent.cancel(req.attemptId);
+      return this.finishCancelledOrTimeout(req, identityId, leaseId, 'timeout');
+    }
+
+    // upstream_error：只释放租约 + 记事件，不换号、不迁移状态（故障处置接线归 Task 9）。
+    await this.store.releaseInflightLease(identityId, leaseId);
+    await this.appendFinished(req, identityId, 'upstream_error', {
+      leaseId,
+      errorClass: result.errorClass,
+      httpStatus: result.httpStatus,
+    });
+    return { status: 'upstream_error', identityId };
+  }
+
+  /** 取消/超时共同收尾：cancel 已在调用方做过，这里释放租约、CAS 回 warm_idle、记事件。 */
+  private async finishCancelledOrTimeout(
+    req: DispatchRoundRequest,
+    identityId: string,
+    leaseId: string,
+    status: 'cancelled' | 'timeout'
+  ): Promise<DispatchOutcome> {
+    await this.store.releaseInflightLease(identityId, leaseId);
+    await this.casTransition(identityId, (current) => this.warmIdleEntry(current));
+    await this.appendFinished(req, identityId, status, { leaseId });
+    return { status, identityId };
+  }
+
+  // ---- 无可用身份（2.4：拒绝必须发生在调用 agent 之前） ----
+
+  /**
+   * 记 `dispatch_unavailable` 事件并抛 SchedulingUnavailableError。
+   * retryAfterSeconds = 全池最早冷却截止剩余秒（ceil），拿不到任何截止兜底 30s。
+   */
+  private async rejectUnavailable(
+    req: DispatchRoundRequest,
+    excluded: CandidateExclusion[],
+    stage: 'selection' | 'occupancy'
+  ): Promise<never> {
+    const retryAfterSeconds = await this.computeRetryAfterSeconds(excluded);
+    await this.events.append({
+      callerId: req.callerId,
+      kind: 'dispatch_unavailable',
+      reason: 'no_available_identity',
+      correlationId: req.correlationId,
+      details: { model: req.model, stage, retryAfterSeconds, exclusions: excluded },
+    });
+    throw new SchedulingUnavailableError(
+      `no available identity for model ${req.model} (excluded ${excluded.length})`,
+      retryAfterSeconds
+    );
+  }
+
+  /** 逐个被排除身份收集未来冷却截止（PG cooldownUntil + rate429 冷却），取最早剩余秒。 */
+  private async computeRetryAfterSeconds(excluded: CandidateExclusion[]): Promise<number> {
+    const now = nowMs();
+    let earliestDeadlineMs: number | null = null;
+    for (const { identityId } of excluded) {
+      for (const deadlineMs of await this.cooldownDeadlines(identityId, now)) {
+        if (deadlineMs > now && (earliestDeadlineMs === null || deadlineMs < earliestDeadlineMs)) {
+          earliestDeadlineMs = deadlineMs;
+        }
+      }
+    }
+    if (earliestDeadlineMs === null) return DEFAULT_RETRY_AFTER_SECONDS;
+    // 向上取整：绝不建议早于真实截止的重试时刻；剩余不足 1 秒时也给 1 秒。
+    return Math.max(1, Math.ceil((earliestDeadlineMs - now) / 1000));
+  }
+
+  /** 单个身份的两处截止来源：PG 权威 cooldownUntil 与 Redis rate429 冷却截止。 */
+  private async cooldownDeadlines(identityId: string, now: number): Promise<number[]> {
+    const [record, rate429] = await Promise.all([
+      this.identities.findById(identityId),
+      this.store.getRate429(identityId, now),
+    ]);
+    const deadlines: number[] = [];
+    if (record !== null && record.cooldownUntil !== null) {
+      deadlines.push(record.cooldownUntil.getTime());
+    }
+    if (rate429.cooldownUntilMs !== null) deadlines.push(rate429.cooldownUntilMs);
+    return deadlines;
+  }
+
+  // ---- 状态迁移（CAS 有界重试，失败放弃迁移不阻断派发） ----
+
+  /**
+   * 有界 CAS 状态迁移：getState 读现值 → 以其 generation 为期望代次 CAS 写 next。
+   * CAS false（并发方动过）重读重试 ≤ CAS_RETRY_ROUNDS 轮，仍失败放弃本次迁移并返回
+   * false——租约已持有的占用不受影响，照常释放；不抛错（状态迁移是尽力而为的伴生动作）。
+   */
+  private async casTransition(
+    identityId: string,
+    next: (current: IdentityStateEntry | null) => Omit<IdentityStateEntry, 'generation' | 'updatedAtMs'>
+  ): Promise<boolean> {
+    for (let round = 0; round <= CAS_RETRY_ROUNDS; round += 1) {
+      const current = await this.store.getState(identityId);
+      const entry: IdentityStateEntry = {
+        ...next(current),
+        generation: (current?.generation ?? 0) + 1,
+        updatedAtMs: nowMs(),
+      };
+      if (await this.store.compareAndSetState(identityId, current?.generation ?? 0, entry)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** busy 条目：pod 一律写本实例（本副本接管该身份的回合）。 */
+  private busyEntry(): Omit<IdentityStateEntry, 'generation' | 'updatedAtMs'> {
+    return { state: 'busy', pod: this.podId };
+  }
+
+  /** warm_idle 条目：pod 沿用现值（busy 由本实例写入时即本实例），无现值留空。 */
+  private warmIdleEntry(
+    current: IdentityStateEntry | null
+  ): Omit<IdentityStateEntry, 'generation' | 'updatedAtMs'> {
+    return { state: 'warm_idle', pod: current?.pod ?? null };
+  }
+
+  // ---- 收尾事件 ----
+
+  /** 记 `dispatch_finished`：details 必带 outcome，另附 leaseId 与失败时的分类信息。 */
+  private async appendFinished(
+    req: DispatchRoundRequest,
+    identityId: string,
+    outcome: DispatchStatus,
+    extras: { leaseId: string; errorClass?: string; httpStatus?: number }
+  ): Promise<void> {
+    const details: Record<string, unknown> = { outcome, leaseId: extras.leaseId };
+    if (extras.errorClass !== undefined) details.errorClass = extras.errorClass;
+    if (extras.httpStatus !== undefined) details.httpStatus = extras.httpStatus;
+    await this.events.append({
+      identityId,
+      callerId: req.callerId,
+      kind: 'dispatch_finished',
+      correlationId: req.correlationId,
+      details,
+    });
+  }
+}
