@@ -1,3 +1,4 @@
+import { identityStateSchema } from '@jupiter/contracts';
 import { z } from 'zod';
 
 /**
@@ -56,3 +57,37 @@ export const policyPatchBodySchema = z.strictObject({
 });
 
 export type PolicyPatchBody = z.infer<typeof policyPatchBodySchema>;
+
+/**
+ * GET /admin/v1/scheduling/state 查询参数（Task 11，与 admin/schemas.ts 的 auditQuerySchema
+ * 同风格：strict 拒绝未知参数，limit/offset 形状错误一律 400 invalid_scheduling_query）。
+ *
+ * 过滤参数语义（路由层只管形状，匹配规则在 SchedulingQueryService）：
+ * - identity_id / channel 按 PG 登记精确匹配；未知 channel 只会得到空结果，不做取值域闸
+ *   （filter 语义：不匹配 ≠ 非法，与 audit 的 caller_id/action 过滤同口径）。
+ * - state 按 Redis 运行态值过滤；取值域是 contracts 冻结的七态枚举（状态枚举封闭），
+ *   未知值在此直接 400 而不是静默空页。
+ * - limit 缺省 50 上限 200，与 audit 一致；offset 从 0 起。
+ */
+export const schedulingStateQuerySchema = z.strictObject({
+  identity_id: z.string().trim().min(1).max(128).optional(),
+  state: identityStateSchema.optional(),
+  channel: z.string().trim().min(1).max(64).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+export type SchedulingStateQueryParams = z.infer<typeof schedulingStateQuerySchema>;
+
+/**
+ * GET /admin/v1/scheduling/events 查询参数：identity_id / kind 精确过滤。kind 的词汇表
+ * 是开放集合（事件 kind 随调度链路演进），保持宽松字符串，未知 kind 过滤结果为空。
+ */
+export const schedulingEventsQuerySchema = z.strictObject({
+  identity_id: z.string().trim().min(1).max(128).optional(),
+  kind: z.string().trim().min(1).max(128).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+export type SchedulingEventsQueryParams = z.infer<typeof schedulingEventsQuerySchema>;

@@ -11,10 +11,17 @@ import { IdentityRepository } from '../scheduling/identity-repository.js';
 import { IdentityService, type IdentityRuntimeView } from '../scheduling/identity-service.js';
 import { IdentityStateStore } from '../scheduling/identity-state-store.js';
 import { type SchedulingPolicyRecord, PolicyRepository } from '../scheduling/policy-repository.js';
+import { SchedulingQueryService, type SchedulingStateRow } from '../scheduling/scheduling-query-service.js';
+import {
+  SchedulingEventRepository,
+  type SchedulingEventRecord,
+} from '../scheduling/scheduling-event-repository.js';
 import {
   identityCreateBodySchema,
   identityPatchBodySchema,
   policyPatchBodySchema,
+  schedulingEventsQuerySchema,
+  schedulingStateQuerySchema,
 } from './scheduling-schemas.js';
 
 /**
@@ -73,6 +80,53 @@ function policyDto(record: SchedulingPolicyRecord): Record<string, unknown> {
     updated_by: record.updatedBy,
     updated_at: record.updatedAt.toISOString(),
   };
+}
+
+/**
+ * 调度状态行 DTO（Task 11）：计划文档钉死的十个字段白名单，凭据引用列（credential_ref）
+ * 不在此视图——坐席池子视图只需要运行态与容量，登记敏感列留在 4.1 的身份管理端点。
+ */
+function schedulingStateDto(row: SchedulingStateRow): Record<string, unknown> {
+  return {
+    identity_id: row.identityId,
+    channel: row.channel,
+    state: row.state,
+    pod: row.pod,
+    inflight: row.inflight,
+    max_concurrency: row.maxConcurrency,
+    allowed_models: row.allowedModels,
+    cooldown_until: isoOrNull(row.cooldownUntil),
+    quota_exhausted: row.quotaExhausted,
+    last_error_class: row.lastErrorClass,
+  };
+}
+
+/**
+ * 调度事件 DTO（Task 11）：台账行原样透出（snake_case），details 含派单理由（reason 在
+ * reason 列或 details 键，随生产方形状），供坐席池子视图与告警熔断页取数。
+ */
+function schedulingEventDto(record: SchedulingEventRecord): Record<string, unknown> {
+  return {
+    event_id: record.eventId,
+    ts: record.ts.toISOString(),
+    identity_id: record.identityId,
+    caller_id: record.callerId,
+    kind: record.kind,
+    reason: record.reason,
+    correlation_id: record.correlationId,
+    actor: record.actor,
+    source_ip: record.sourceIp,
+    before_state: record.beforeState,
+    after_state: record.afterState,
+    details: record.details,
+  };
+}
+
+function invalidSchedulingQuery(): AppError {
+  return new AppError('invalid scheduling query parameters', {
+    code: 'invalid_scheduling_query',
+    statusCode: 400,
+  });
 }
 
 function invalidRequestBody(): AppError {
@@ -149,5 +203,41 @@ export function registerSchedulingAdminRoutes(app: FastifyInstance, deps: Schedu
   app.post('/admin/v1/scheduling/breakers/:scope/restore', { preHandler: requireAdmin }, async (request) => {
     const { scope } = request.params as { scope: string };
     return service.restoreBreaker(adminPrincipal(request), scope, auditContext(request, trustedProxyCidrs));
+  });
+
+  // ---- 调度状态与事件查询（tasks.md 4.2，Task 11）：reader 只读，读操作不入审计 ----
+
+  // 查询服务复用 service（IdentityService）做 PG × Redis 运行态合并——identity-state-store
+  // 的装配约定是一个实例独占一条 Redis 连接，本模块不再自建第二个 store；
+  // 事件仓库只读（list），与写路径共用连接池。
+  const queries = new SchedulingQueryService({
+    pool: deps.pool,
+    identities: service,
+    events: new SchedulingEventRepository(deps.pool),
+  });
+
+  app.get('/admin/v1/scheduling/state', { preHandler: requireReader }, async (request) => {
+    const parsed = schedulingStateQuerySchema.safeParse(request.query);
+    if (!parsed.success) throw invalidSchedulingQuery();
+    const page = await queries.listSchedulingState({
+      identityId: parsed.data.identity_id,
+      state: parsed.data.state,
+      channel: parsed.data.channel,
+      limit: parsed.data.limit,
+      offset: parsed.data.offset,
+    });
+    return { identities: page.identities.map(schedulingStateDto), total: page.total };
+  });
+
+  app.get('/admin/v1/scheduling/events', { preHandler: requireReader }, async (request) => {
+    const parsed = schedulingEventsQuerySchema.safeParse(request.query);
+    if (!parsed.success) throw invalidSchedulingQuery();
+    const page = await queries.listSchedulingEvents({
+      identityId: parsed.data.identity_id,
+      kind: parsed.data.kind,
+      limit: parsed.data.limit,
+      offset: parsed.data.offset,
+    });
+    return { events: page.events.map(schedulingEventDto), total: page.total };
   });
 }
