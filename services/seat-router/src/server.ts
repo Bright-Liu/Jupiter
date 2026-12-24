@@ -3,6 +3,7 @@ import { ConcurrencyLimiter } from './admission/concurrency-limiter.js';
 import { attachLeaseReleaseHooks, createAdmissionHook } from './admission/pipeline.js';
 import { RpmLimiter } from './admission/rpm-limiter.js';
 import { registerAdminRoutes } from './admin/routes.js';
+import { registerSchedulingAdminRoutes } from './admin/scheduling-routes.js';
 import { AuditRepository } from './audit/audit-repository.js';
 import { registerInferenceRoutes, buildApp } from './app.js';
 import { createCallerAuthHook } from './auth/caller-auth.js';
@@ -55,7 +56,15 @@ try {
     audit,
     trustedProxyCidrs: config.trustedProxyCidrs,
   });
-  // 模型接口：鉴权 preHandler 与 RPM 限制器共享同一批仓库与 Redis 连接。
+  // 调度管理面（4.1）：身份/策略/熔断恢复 API；IdentityStateStore 在注册内独占 redis 连接。
+  registerSchedulingAdminRoutes(app, {
+    adminTokens: config.adminTokens,
+    opsTokens: config.opsTokens,
+    pool,
+    redis,
+    audit,
+    trustedProxyCidrs: config.trustedProxyCidrs,
+  });  // 模型接口：鉴权 preHandler 与 RPM 限制器共享同一批仓库与 Redis 连接。
   const keys = new ApiKeyRepository(pool);
   const callers = new CallerRepository(pool);
   const callerAuth = createCallerAuthHook({ keys, callers, trustedProxyCidrs: config.trustedProxyCidrs });
