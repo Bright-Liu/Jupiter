@@ -43,6 +43,10 @@ import type { ClassificationRules, UpstreamErrorKind } from './upstream-error-cl
  * 跳过 Redis 状态写（不造 reconciler 清不掉之前就扩散的幽灵键）与指标，事件照记
  * （details.identityMissingInPg=true，审计不丢），返回 'recorded'。
  *
+ * rate_limit 分支不查 PG：限速是纯运行期计数处置（Redis 窗口 + 状态，PG 无对应持久
+ * 标记），也不做 PG 查无身份的读侧防御——幽灵 rate429/状态键统一归 state-reconciler
+ * 按 PG 清扫。
+ *
  * 连接纪律：三类仓库（PG/Redis/事件）由调用方注入，本类不建连接、不关闭连接。
  */
 
@@ -110,6 +114,15 @@ function backoffLadderMs(ladder: readonly number[], count: number): number {
   return value;
 }
 
+/**
+ * resetTime 入口校验（T7 遗留 minor 顺修）：非有限时间（如 new Date(NaN)）一律降级为
+ * null，两个分支都按「无服务端 reset_time」走各自兜底；null/undefined 语义不变。
+ */
+function normalizeResetTime(resetTime: Date | null | undefined): Date | null {
+  if (resetTime === null || resetTime === undefined) return null;
+  return Number.isFinite(resetTime.getTime()) ? resetTime : null;
+}
+
 export class FaultHandler {
   private readonly identities: IdentityRepository;
   private readonly store: IdentityStateStore;
@@ -147,8 +160,10 @@ export class FaultHandler {
     ctx: Handle429Context = {}
   ): Promise<Handle429Outcome> {
     const nowMs = ctx.nowMs ?? Date.now();
-    if (classification === 'quota_429') return this.handleQuota429(identityId, ctx, nowMs);
-    if (classification === 'rate_limit_429') return this.handleRateLimit429(identityId, ctx, nowMs);
+    // resetTime 非法值在入口统一降级为 null（见 normalizeResetTime），分支内不再各自防御。
+    const resetTime = normalizeResetTime(ctx.resetTime);
+    if (classification === 'quota_429') return this.handleQuota429(identityId, { ...ctx, resetTime }, nowMs);
+    if (classification === 'rate_limit_429') return this.handleRateLimit429(identityId, { ...ctx, resetTime }, nowMs);
     return this.handleUnknown429(identityId, ctx.correlationId);
   }
 
@@ -174,7 +189,7 @@ export class FaultHandler {
       return 'recorded';
     }
 
-    await this.writeTransition(identityId, existing, 'cooldown', { clearPod: true, nowMs });
+    const written = await this.writeTransition(identityId, existing, 'cooldown', { clearPod: true, nowMs });
     await this.events.append({
       identityId,
       kind: 'quota_exhausted',
@@ -185,6 +200,8 @@ export class FaultHandler {
         classification: 'quota_429',
         resetTimeIso: ctx.resetTime?.toISOString() ?? null,
         cooldownUntilIso: cooldownUntil.toISOString(),
+        // frozen 守卫跳过 Redis 写时如实标注：afterState 是 PG 权威的处置目标，Redis 视图仍为 frozen。
+        ...(written ? {} : { redisWriteSkippedFrozen: true }),
       },
     });
     this.metrics?.incIdentityRejection(identityId, '429');
@@ -206,7 +223,7 @@ export class FaultHandler {
     const cooldownUntilMs = usedServerResetTime ? ctx.resetTime!.getTime() : nowMs + backoffMs;
 
     const existing = await this.store.getState(identityId);
-    await this.writeTransition(identityId, existing, 'rate_limited', { clearPod: false, nowMs });
+    const written = await this.writeTransition(identityId, existing, 'rate_limited', { clearPod: false, nowMs });
     await this.store.setRate429Cooldown(identityId, cooldownUntilMs, nowMs);
     await this.events.append({
       identityId,
@@ -221,6 +238,8 @@ export class FaultHandler {
         cooldownUntilMs,
         resetTimeSource: usedServerResetTime ? 'server_reset_time' : 'backoff_ladder',
         backoffLadderMs: usedServerResetTime ? null : backoffMs,
+        // frozen 守卫跳过 Redis 写时如实标注（计数与冷却截止已真实落 rate429 键）。
+        ...(written ? {} : { redisWriteSkippedFrozen: true }),
       },
     });
     return 'rate_limited';
@@ -241,13 +260,19 @@ export class FaultHandler {
    * 权威接管式状态迁移：读到的现值之上盲写 generation+1（口径与 state-reconciler 的
    * forceWriteState 一致，理由见类头注释「Redis 状态写入口径」）。
    * clearPod=true 用于迁移到不占槽位的状态（cooldown）；rate_limited 仍占槽位，pod 保留。
+   * 返回 false = 命中 frozen 守卫（T7 遗留 minor 顺修）：frozen 是非槽位终态（条款冻结、
+   * 停用、管理员锁定），不被 429 处置写覆盖回 cooldown/rate_limited——覆盖会产生
+   * 「冻结身份占槽位」的运行期视图。跳过 Redis 写时 PG 处置标记照常生效、事件照记，
+   * 调用方以 details.redisWriteSkippedFrozen 标注 Redis 实际未迁移；Redis 视图由
+   * reconciler 按 PG 重建（frozen 优先级最高，重建即回 frozen）。
    */
   private async writeTransition(
     identityId: string,
     existing: IdentityStateEntry | null,
     nextState: IdentityState,
     opts: { clearPod: boolean; nowMs: number }
-  ): Promise<void> {
+  ): Promise<boolean> {
+    if (existing?.state === 'frozen') return false;
     const entry: IdentityStateEntry = {
       state: nextState,
       pod: opts.clearPod ? null : (existing?.pod ?? null),
@@ -255,5 +280,6 @@ export class FaultHandler {
       updatedAtMs: opts.nowMs,
     };
     await this.store.setState(identityId, entry);
+    return true;
   }
 }
