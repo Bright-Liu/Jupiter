@@ -42,11 +42,11 @@ export interface SeatAgentClient {
 }
 
 /** client_cancelled 结果的唯一定义处：cancel 与 signal 两条取消路径共用同一逐字值。 */
-const CLIENT_CANCELLED_RESULT: SeatDispatchResult = {
+const CLIENT_CANCELLED_RESULT: SeatDispatchResult = Object.freeze({
   ok: false,
   outcome: 'client_cancelled',
   retryable: false,
-};
+});
 
 /**
  * 挂起哨兵：脚本项为它（或脚本函数返回它）时，该次 dispatch 不返回结果而是挂起，
@@ -119,7 +119,13 @@ function makePendingDispatch(
     },
   };
 
-  // 到达这里时 signal 必然未 abort（dispatch 入口已把已 abort 的请求短路），直接挂监听。
+  // 挂监听前补一次 aborted 检查：dispatch 入口的短路检查与本行之间若有调用方提前 abort
+  // （如真实 agent 实现在入口检查后有异步间隙），abort 事件已经错过，挂上的监听永不触发，
+  // 派发将无限挂起；已 abort 直接以 client_cancelled resolve，不挂监听。
+  if (req.signal?.aborted) {
+    dispatch.resolve(CLIENT_CANCELLED_RESULT);
+    return dispatch;
+  }
   req.signal?.addEventListener('abort', onAbort, { once: true });
 
   return dispatch;
