@@ -4,9 +4,9 @@
 
 契约包现状：TypeScript 侧运行时正本是 Zod（`shared/contracts/src/`，743 行），语言中立工件只有 `openapi/admin-api.yaml` 一份手写 OpenAPI（544 行，含完整参数、请求体、响应 schema 与错误组件）。配套 `test/admin-api-routes.test.ts` 以纯文本解析 seat-router 源码做路由双向比对。
 
-台账 API（seat-ledger 已实现 8 路径 9 操作）无 OpenAPI。`services/seat-ledger/src/errors.ts` 定义 6 个局部错误码，其中 5 个不在全局 `ERROR_CODE_CATALOG`。zod 4 已实测原生 `z.toJSONSchema` 可用（draft 2020-12）。`add-console-ledger-live` 正在手写台账 client，ledger-api.yaml 是它的字段级对照验收物。
+台账 API（seat-ledger 已实现 8 路径 9 操作）无 OpenAPI。`services/seat-ledger/src/errors.ts` 定义 6 个局部错误码，其中 5 个不在全局 `ERROR_CODE_CATALOG`。zod 4 已实测原生 `z.toJSONSchema` 可用（draft 2020-12）。`add-console-ledger-live` 已合并归档（2026-12-24），其实施时台账 client 只能对源码手抄字段；ledger-api.yaml 现作为事后对照与回归守护物。
 
-约束：contracts 包 MUST NOT 依赖或修改 `services/`、`web/` 下任何文件；实施启动门=等 `add-assistant-adapter-3x` 合并 master（两边都动根锁文件）。
+约束：contracts 包 MUST NOT 依赖或修改 `services/`、`web/` 下任何文件；实施启动门原为等 `add-assistant-adapter` 阶段二分支 `add-assistant-adapter-3x` 合并 master（两边都动根锁文件），该分支已于 2026-12-24 并入 master，门已满足。
 
 ## Goals / Non-Goals
 
@@ -117,7 +117,7 @@ JSON Schema（6 个）：
 
 ### D7：依赖与锁文件
 
-新增 devDependencies：`ajv`、`ajv-formats`、`tsx`。与 `add-assistant-adapter-3x` 撞根锁文件，故等其合并后开工；合并门重跑 `npm install`，确认锁文件只有本 change 的增量。
+新增 devDependencies：`ajv`、`ajv-formats`、`tsx`。原与 `add-assistant-adapter` 阶段二分支 `add-assistant-adapter-3x` 撞根锁文件，该分支已于 2026-12-24 并入 master；开工前重跑 `npm install`，确认锁文件只有本 change 的增量。
 
 ## Risks / Trade-offs
 

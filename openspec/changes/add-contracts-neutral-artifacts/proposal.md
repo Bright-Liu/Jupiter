@@ -2,7 +2,7 @@
 
 ## Why
 
-契约的 TypeScript 运行时正本目前是 Zod，语言中立工件只有管理 API 一份 OpenAPI。台账查询 API 没有 OpenAPI——`add-console-ledger-live` 正在手写台账 client，只能对源码抄路径、参数与字段；台账事件、错误码、身份状态、缓存键与指标定义没有 JSON Schema 和跨语言测试向量，错误码与指标的实际目录值也没有中立数据。后端终态方向已定为 Go（团队主语言），scheduling core 是下一功能波次：两者都以这批契约为输入。缺中立工件，语言切换与并行开发都得从 TypeScript 代码里逆向契约。
+契约的 TypeScript 运行时正本目前是 Zod，语言中立工件只有管理 API 一份 OpenAPI。台账查询 API 没有 OpenAPI——`add-console-ledger-live`（2026-12-24 已合并归档）实施时台账 client 只能对源码抄路径、参数与字段；台账事件、错误码、身份状态、缓存键与指标定义没有 JSON Schema 和跨语言测试向量，错误码与指标的实际目录值也没有中立数据。后端终态方向已定为 Go（团队主语言），scheduling core 组2-4 已于 2026-12-24 合并 master：Go 重构与已合并的 scheduling 代码都以这批契约为输入。缺中立工件，语言切换与并行开发都得从 TypeScript 代码里逆向契约。
 
 ## What Changes
 
@@ -14,7 +14,7 @@
 - ajv 与 `ajv-formats` 为 `shared/contracts` 的 devDependency（动根锁文件，纯增量，合并门处理）。
 - 把 `admin-api-routes.test.ts` 中名不副实的“唯一文档”断言加强为 OpenAPI 文件精确集合 `{admin-api.yaml, ledger-api.yaml}`。
 
-实施启动门：等 `add-assistant-adapter-3x` 合并 master 后开工（目录不相交，但两边都动根锁文件，串行合并免冲突）。
+实施启动门：原门为等 `add-assistant-adapter` 阶段二分支 `add-assistant-adapter-3x` 合并 master（目录不相交，但两边都动根锁文件，串行合并免冲突）。该分支已于 2026-12-24 并入 master，add-assistant-adapter 已归档，门已满足，可直接开工。
 
 ## Capabilities
 
@@ -30,11 +30,12 @@
 
 - 代码落点全部在 `shared/contracts/`（`openapi/`、`schemas/`、`data/`、`fixtures/`、`scripts/`、`test/`）；MUST NOT 修改 `services/` 与 `web/` 下任何文件——一致性测试以纯文本读取 `services/seat-ledger/src/` 的路由、守卫与错误码注册，与 admin-api 一致性测试读 seat-router 的既有机制相同。
 - 根 `package-lock.json`：ajv 与 ajv-formats 的 devDependency 纯增量。
-- 直接消费方：`add-console-ledger-live` 的台账 client（ledger-api.yaml 作字段与操作验收物）、scheduling core（身份状态/缓存键/指标 schema 与目录数据为其输入）、未来 Go 重构（JSON Schema、目录数据与向量直接复用）。
+- 直接消费方：`add-console-ledger-live` 已合并归档的台账 client（ledger-api.yaml 作为事后对照与回归守护物）、已合并 master 的 scheduling core 组2-4 与 capacity manual（身份状态/缓存键/指标 schema 与目录数据为其输入）、未来 Go 重构（JSON Schema、目录数据与向量直接复用）。
+- 对已合并代码零影响：本 change 不改契约语义与会话键格式，代码落点全部为 `shared/contracts/` 新增子目录，已合并的 scheduling 与 capacity 代码无需任何改动。
 - 排除项（本 change 不做，留档防顺手带回）：
-  - channel1 OpenAI 接口剖面（等 `add-assistant-adapter` 任务 3.3 HTTP 入口落地）。
+  - channel1 OpenAI 接口剖面（`add-assistant-adapter` 任务 3.3 HTTP 入口已于 2026-12-24 落地，前置条件已满足，仍不纳入本 change）。
   - 368 行 JS 迁移转 SQL（与 scheduling core 1.1 同写 `services/seat-router/migrations/`，撞目录）。
-  - seat-router 准入行为向量抽取（与 adapter-3x 冲突，归未来 Go 重构阶段一）。
+  - seat-router 准入行为向量抽取（归未来 Go 重构阶段一；原与 adapter-3x 实施冲突，该分支已于 2026-12-24 合并）。
   - agy-shell/seat-agent 进程契约（等通道二实弹钉协议事实）。
   - `usageSource: intermediate` 防双计与 `usage.raw` 日志剥离（属于 agy-shell 事件映射层，不是 contracts 台账事件 schema 的规则；前者由 agy-runtime 测试负责）。
   - `*_local` 错误码后缀（目前只是 seat-agent 计划约定，contracts 与已实现代码均无此规则；归对应运行时 change 决定）。

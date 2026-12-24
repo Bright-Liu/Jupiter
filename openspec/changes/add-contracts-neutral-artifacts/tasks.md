@@ -1,6 +1,6 @@
 # Tasks: add-contracts-neutral-artifacts
 
-实施启动门：`add-assistant-adapter-3x` 合并 master 后才开工（两边都动根锁文件，串行免冲突）。代码落点全部在 `shared/contracts/` 与根锁文件，MUST NOT 修改 `services/` 与 `web/` 下任何文件。
+实施启动门：原门为等 `add-assistant-adapter` 阶段二分支 `add-assistant-adapter-3x` 合并 master（两边都动根锁文件，串行免冲突）；该分支已于 2026-12-24 并入 master，add-assistant-adapter 已归档，门已满足，可直接开工。代码落点全部在 `shared/contracts/` 与根锁文件，MUST NOT 修改 `services/` 与 `web/` 下任何文件。
 
 ## 1. 台账 API OpenAPI 与一致性测试
 
@@ -25,4 +25,4 @@
 
 - [ ] 4.1 执行 `npm install`，预期根 `package-lock.json` 只有 ajv、ajv-formats、tsx 及其必要传递依赖的增量，无既有包版本漂移。
 - [ ] 4.2 执行 `npm run typecheck --workspace @jupiter/contracts` 与 `npm test --workspace @jupiter/contracts`，预期类型检查通过、Test Files 全部成功且无 failed 测试；执行 `openspec validate add-contracts-neutral-artifacts --strict`，预期 Change is valid。
-- [ ] 4.3 在 change 验证报告或 tasks 完成注记中记录：adapter-3x 合并门确认、8 路径 9 操作字段核对位置、新增依赖清单、向量数量与分类；不修改 `services/`、`web/` 文件，以 `git status --short` 核对改动范围符合 proposal Impact。
+- [ ] 4.3 在 change 验证报告或 tasks 完成注记中记录：启动门确认（add-assistant-adapter-3x 已于 2026-12-24 并入 master）、8 路径 9 操作字段核对位置、新增依赖清单、向量数量与分类；不修改 `services/`、`web/` 文件，以 `git status --short` 核对改动范围符合 proposal Impact。
