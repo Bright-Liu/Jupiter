@@ -1,0 +1,402 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ZodError } from 'zod';
+
+import {
+  buildIdentityStateKey,
+  computeSessionDigest,
+  identityStateSchema,
+  type IdentityState,
+} from '@jupiter/contracts';
+import { Redis } from 'ioredis';
+
+import {
+  type IdentityStateEntry,
+  IdentityStateStore,
+  SCHEDULING_KEY_PREFIX,
+} from '../../src/scheduling/identity-state-store.js';
+import { integrationRedisUrl } from './support.js';
+
+/**
+ * IdentityStateStore 集成测试（tasks.md 1.2：Redis 七态/并发租约/429 计数/粘滞绑定）。
+ *
+ * - 键一律 `SCHEDULING_KEY_PREFIX + contracts buildXxxKey(...)`；用 contracts 正本函数与
+ *   identityStateSchema 构造合法取值，非法组件让 contracts 的 Zod 抛 ZodError（不自建校验）。
+ * - 多副本共享（spec：状态外置 MUST 跨服务副本生效）用两条独立 ioredis 连接建两个 store。
+ * - TTL 用短时长（200ms/300ms）+ 轮询验证，不等真实默认时长。
+ * - beforeEach SCAN 删除 `seat:sched:*`，用例之间从空键空间开始。
+ */
+
+/** 固定基准时间（毫秒），时间推演基于它，避免依赖 Date.now 造成断言不稳定。 */
+const T0 = 1_700_000_000_000;
+
+/** 等待条件成立（轮询），超时抛错。TTL 过期没有精确完成信号，用轮询断言。 */
+async function waitFor(
+  condition: () => Promise<boolean>,
+  { timeoutMs = 2_000, stepMs = 20 }: { timeoutMs?: number; stepMs?: number } = {}
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  throw new Error(`condition not met within ${timeoutMs}ms`);
+}
+
+/** 捕获桩 logger：记录全部 warn 调用供断言（脏数据路径必须 warn 而不是抛错）。 */
+function createStubLogger(): {
+  warn(obj: object, msg: string): void;
+  calls: () => { obj: Record<string, unknown>; msg: string }[];
+} {
+  const calls: { obj: Record<string, unknown>; msg: string }[] = [];
+  return {
+    warn(obj: object, msg: string): void {
+      calls.push({ obj: obj as Record<string, unknown>, msg });
+    },
+    calls: () => calls,
+  };
+}
+
+/** 构造一条完整合法的身份状态条目。 */
+function makeEntry(overrides: Partial<IdentityStateEntry> = {}): IdentityStateEntry {
+  return {
+    state: 'warm_idle',
+    pod: 'pod-a',
+    generation: 1,
+    updatedAtMs: T0,
+    ...overrides,
+  };
+}
+
+/** SCAN 遍历并删除全部调度键，让用例之间从空键空间开始。 */
+async function deleteSchedulingKeys(redis: Pick<Redis, 'scan' | 'del'>): Promise<void> {
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', 'seat:sched:*', 'COUNT', 100);
+    cursor = next;
+    if (keys.length > 0) await redis.del(...keys);
+  } while (cursor !== '0');
+}
+
+describe('IdentityStateStore（真实 Redis）', () => {
+  let redis: Redis;
+  let store: IdentityStateStore;
+
+  beforeAll(async () => {
+    redis = new Redis(integrationRedisUrl());
+    await redis.set('probe', 'ok');
+    await redis.del('probe');
+    store = new IdentityStateStore({ redis });
+  });
+
+  beforeEach(async () => {
+    await deleteSchedulingKeys(redis);
+  });
+
+  afterAll(async () => {
+    await redis.quit();
+  });
+
+  describe('键编解码与状态读写', () => {
+    it('getState/setState 往返相等；键为部署前缀整体拼接 contracts 身份状态键', async () => {
+      const entry = makeEntry({ state: 'busy', pod: 'pod-x', generation: 7, updatedAtMs: T0 + 5 });
+      await store.setState('agy-001', entry);
+
+      // contracts 键格式断言：前缀拼接后仍精确匹配 `identity:{id}:state` 段结构（长度 1 = 恰好这一个键）。
+      expect(await redis.keys('seat:sched:identity:agy-001:state')).toHaveLength(1);
+
+      await expect(store.getState('agy-001')).resolves.toEqual(entry);
+      // 部署层前缀必须由本模块导出常量承担：键 = SCHEDULING_KEY_PREFIX + contracts buildIdentityStateKey。
+      const contractsKey = SCHEDULING_KEY_PREFIX + buildIdentityStateKey('agy-001');
+      expect(contractsKey).toBe('seat:sched:identity:agy-001:state');
+      await expect(redis.get(contractsKey)).resolves.toBe(JSON.stringify(entry));
+    });
+
+    it('不存在的身份返回 null', async () => {
+      await expect(store.getState('agy-missing')).resolves.toBeNull();
+    });
+
+    it('状态值必须是七态枚举之一：非法 state 写入抛 ZodError（identityStateSchema 正本校验）', async () => {
+      const bad = makeEntry({ state: 'on_fire' as unknown as IdentityState });
+      await expect(store.setState('agy-enum', bad)).rejects.toBeInstanceOf(ZodError);
+      await expect(store.getState('agy-enum')).resolves.toBeNull();
+    });
+
+    it('坏 JSON 脏数据不炸读路径：getState 返回 null 并 warn（不让一条脏数据拖垮读）', async () => {
+      await redis.set(SCHEDULING_KEY_PREFIX + buildIdentityStateKey('agy-dirty'), '{not-json');
+      const logger = createStubLogger();
+      const logged = new IdentityStateStore({ redis, logger });
+      await expect(logged.getState('agy-dirty')).resolves.toBeNull();
+      expect(logger.calls()).toHaveLength(1);
+      expect(logger.calls()[0]!.msg).toContain('state');
+    });
+  });
+
+  describe('compareAndSetState（WATCH/MULTI 原子 CAS）', () => {
+    it('期望代次命中：返回 true 并写入新值', async () => {
+      await store.setState('agy-cas', makeEntry({ generation: 1 }));
+      const next = makeEntry({ state: 'busy', pod: 'pod-b', generation: 2, updatedAtMs: T0 + 10 });
+      await expect(store.compareAndSetState('agy-cas', 1, next)).resolves.toBe(true);
+      await expect(store.getState('agy-cas')).resolves.toEqual(next);
+    });
+
+    it('代次不符：返回 false 且值不变', async () => {
+      const current = makeEntry({ state: 'cold', pod: null, generation: 3 });
+      await store.setState('agy-cas-miss', current);
+      const next = makeEntry({ state: 'frozen', pod: null, generation: 4 });
+
+      await expect(store.compareAndSetState('agy-cas-miss', 99, next)).resolves.toBe(false);
+      await expect(store.getState('agy-cas-miss')).resolves.toEqual(current);
+    });
+
+    it('键不存在视为代次 0：expectGeneration=0 时创建成功（初始写入路径）', async () => {
+      const first = makeEntry({ state: 'reserve', pod: null, generation: 1 });
+      await expect(store.compareAndSetState('agy-cas-init', 0, first)).resolves.toBe(true);
+      await expect(store.getState('agy-cas-init')).resolves.toEqual(first);
+    });
+  });
+
+  describe('并发租约（HASH，field=服务端 randomUUID，value=过期毫秒）', () => {
+    it('acquire 返回 UUID 形态 leaseId，HLEN=1，value 为未来过期毫秒；release true 后重复 release false（幂等）', async () => {
+      const leaseId = await store.acquireInflightLease('agy-lease', 60_000, T0);
+      expect(leaseId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
+      expect(await redis.hlen('seat:sched:identity:agy-lease:inflight')).toBe(1);
+      const raw = await redis.hget('seat:sched:identity:agy-lease:inflight', leaseId);
+      expect(Number(raw)).toBe(T0 + 60_000);
+
+      await expect(store.releaseInflightLease('agy-lease', leaseId, T0 + 1)).resolves.toBe(true);
+      await expect(store.releaseInflightLease('agy-lease', leaseId, T0 + 2)).resolves.toBe(false);
+      expect(await redis.hlen('seat:sched:identity:agy-lease:inflight')).toBe(0);
+    });
+
+    it('release 不存在的 leaseId 返回 false', async () => {
+      await expect(store.releaseInflightLease('agy-lease-none', 'no-such-lease', T0)).resolves.toBe(false);
+    });
+
+    it('过期租约 release 返回 false 且绝不影响其他 field（旧 Pod 过期租约释放不了新占用）', async () => {
+      // 租约 1 短 TTL（先过期，模拟旧 Pod 崩溃残留），租约 2 长 TTL（新占用）。
+      const expiredLease = await store.acquireInflightLease('agy-mixed', 300);
+      const aliveLease = await store.acquireInflightLease('agy-mixed', 60_000);
+
+      await waitFor(async () => (await store.countInflight('agy-mixed')) === 1, { timeoutMs: 2_000 });
+
+      // 旧 Pod 过期租约：release 返回 false，且不得误删同键下新租约的 field。
+      await expect(store.releaseInflightLease('agy-mixed', expiredLease)).resolves.toBe(false);
+      expect(await redis.hlen('seat:sched:identity:agy-mixed:inflight')).toBe(2);
+      await expect(store.releaseInflightLease('agy-mixed', aliveLease)).resolves.toBe(true);
+      await expect(store.countInflight('agy-mixed')).resolves.toBe(0);
+    });
+
+    it('租约 TTL 过期后 countInflight=0 且 releaseInflightLease 返回 false（单租约过期，键被键级 PEXPIRE 回收）', async () => {
+      const leaseId = await store.acquireInflightLease('agy-ttl', 300);
+      await expect(store.countInflight('agy-ttl')).resolves.toBe(1);
+
+      await waitFor(async () => (await store.countInflight('agy-ttl')) === 0, { timeoutMs: 2_000 });
+      await expect(store.releaseInflightLease('agy-ttl', leaseId)).resolves.toBe(false);
+    });
+
+    it('countInflight 读侧过滤不做破坏性清理：键存活期间过期 field 只被跳过、不被删除', async () => {
+      // 短租约在前、长租约在后：长租约的 PEXPIRE 撑住键 TTL，短租约过期后 field 仍在 hash 里。
+      await store.acquireInflightLease('agy-filter', 300);
+      await store.acquireInflightLease('agy-filter', 60_000);
+      await expect(store.countInflight('agy-filter')).resolves.toBe(2);
+
+      await waitFor(async () => (await store.countInflight('agy-filter')) === 1, { timeoutMs: 2_000 });
+      // 读侧过滤不删 field：HLEN 仍为 2，过期 field 的毫秒值已是过去，存活 field 仍未来。
+      expect(await redis.hlen('seat:sched:identity:agy-filter:inflight')).toBe(2);
+      const values = Object.values(await redis.hgetall('seat:sched:identity:agy-filter:inflight'))
+        .map(Number)
+        .sort((a, b) => a - b);
+      expect(values).toHaveLength(2);
+      expect(values[0]).toBeLessThanOrEqual(Date.now());
+      expect(values[1]).toBeGreaterThan(Date.now());
+    });
+  });
+
+  describe('429 计数窗口与限速冷却', () => {
+    it('windowMs=200ms 内两次 record → count=2；跨窗后第三次 → count=1 且 windowStartMs 更新', async () => {
+      const first = await store.recordRate429('agy-429', 200, T0);
+      expect(first).toEqual({ count: 1, windowStartMs: T0, cooldownUntilMs: null });
+
+      const second = await store.recordRate429('agy-429', 200, T0 + 100);
+      expect(second.count).toBe(2);
+      expect(second.windowStartMs).toBe(T0);
+
+      // 跨窗（now - windowStart >= windowMs）：重置 count=1，窗口起点更新为本次 now。
+      const third = await store.recordRate429('agy-429', 200, T0 + 300);
+      expect(third.count).toBe(1);
+      expect(third.windowStartMs).toBe(T0 + 300);
+    });
+
+    it('setRate429Cooldown 后 getRate429.cooldownUntilMs 可读；窗口已过期时 count 展示为 0（不改写存储）', async () => {
+      await store.recordRate429('agy-429-cd', 200, T0);
+      await store.recordRate429('agy-429-cd', 200, T0 + 50);
+      await store.setRate429Cooldown('agy-429-cd', T0 + 60_000, T0 + 60);
+
+      const fresh = await store.getRate429('agy-429-cd', T0 + 100);
+      expect(fresh.count).toBe(2);
+      expect(fresh.cooldownUntilMs).toBe(T0 + 60_000);
+
+      // 跨窗后展示层归零：count=0，且不回写存储（底层窗口起点保持旧值）。
+      const expired = await store.getRate429('agy-429-cd', T0 + 10_000);
+      expect(expired.count).toBe(0);
+      const raw = await redis.hget('seat:sched:identity:agy-429-cd:rate429', 'window_start_ms');
+      expect(Number(raw)).toBe(T0);
+    });
+
+    it('无记录的身份 getRate429 返回空窗口（count=0、cooldownUntilMs=null）', async () => {
+      await expect(store.getRate429('agy-429-empty', T0)).resolves.toEqual({
+        count: 0,
+        windowStartMs: T0,
+        cooldownUntilMs: null,
+      });
+    });
+  });
+
+  describe('粘滞绑定（SET sticky:{callerId}:{sessionDigest}，SETEX）', () => {
+    it('setStickyBinding 后 getStickyBinding 往返相等；clear 后为 null', async () => {
+      const digest = computeSessionDigest(['session-abc']);
+      const binding = {
+        identityId: 'agy-sticky',
+        upstreamSessionId: 'acp-session-1',
+        generation: 2,
+        boundAtMs: T0,
+      };
+      await store.setStickyBinding('caller-a', digest, binding);
+      await expect(store.getStickyBinding('caller-a', digest)).resolves.toEqual(binding);
+
+      await store.clearStickyBinding('caller-a', digest);
+      await expect(store.getStickyBinding('caller-a', digest)).resolves.toBeNull();
+      // clear 幂等：再 clear 一次不报错。
+      await store.clearStickyBinding('caller-a', digest);
+    });
+
+    it('粘滞键落在 contracts 段结构上：seat:sched:sticky:{callerId}:{sessionDigest}', async () => {
+      const digest = computeSessionDigest(['session-key-shape']);
+      await store.setStickyBinding('caller-b', digest, {
+        identityId: 'agy-shape',
+        upstreamSessionId: null,
+        generation: 1,
+        boundAtMs: T0,
+      });
+      expect(await redis.keys(`seat:sched:sticky:caller-b:${digest}`)).toHaveLength(1);
+    });
+  });
+
+  describe('非法组件拒收（contracts Zod 是唯一闸门）', () => {
+    it("identityId 含分隔符 ':' 时 setState 抛 ZodError", async () => {
+      await expect(store.setState('bad:id', makeEntry())).rejects.toBeInstanceOf(ZodError);
+    });
+
+    it("identityId 含分隔符时 acquireInflightLease / recordRate429 / getRate429 同样抛 ZodError", async () => {
+      await expect(store.acquireInflightLease('bad:id', 1_000)).rejects.toBeInstanceOf(ZodError);
+      await expect(store.recordRate429('bad:id', 1_000)).rejects.toBeInstanceOf(ZodError);
+      await expect(store.getRate429('bad:id')).rejects.toBeInstanceOf(ZodError);
+    });
+
+    it('sessionDigest 非 32 hex 时粘滞读写抛 ZodError', async () => {
+      await expect(
+        store.setStickyBinding('caller-a', 'short-digest', {
+          identityId: 'agy-x',
+          upstreamSessionId: null,
+          generation: 1,
+          boundAtMs: T0,
+        })
+      ).rejects.toBeInstanceOf(ZodError);
+      await expect(store.getStickyBinding('caller-a', 'short-digest')).rejects.toBeInstanceOf(ZodError);
+    });
+  });
+
+  describe('TTL（短时长 + 轮询）', () => {
+    it('stickyTtlMs=200ms：写入后粘滞绑定在 TTL 内可读，过期后 getStickyBinding 为 null', async () => {
+      const shortStore = new IdentityStateStore({ redis, stickyTtlMs: 200 });
+      const digest = computeSessionDigest(['session-ttl']);
+      await shortStore.setStickyBinding('caller-ttl', digest, {
+        identityId: 'agy-ttl-sticky',
+        upstreamSessionId: null,
+        generation: 1,
+        boundAtMs: Date.now(),
+      });
+      await expect(shortStore.getStickyBinding('caller-ttl', digest)).resolves.not.toBeNull();
+
+      await waitFor(async () => (await shortStore.getStickyBinding('caller-ttl', digest)) === null, {
+        timeoutMs: 2_000,
+      });
+    });
+
+    it('键级 TTL 写入：粘滞键与 rate429 窗口键都有 PEXPIRE（不残留永久键）', async () => {
+      const digest = computeSessionDigest(['session-pexpire']);
+      await store.setStickyBinding('caller-pexpire', digest, {
+        identityId: 'agy-pexpire',
+        upstreamSessionId: null,
+        generation: 1,
+        boundAtMs: Date.now(),
+      });
+      const stickyTtl = await redis.pttl(`seat:sched:sticky:caller-pexpire:${digest}`);
+      expect(stickyTtl).toBeGreaterThan(0);
+      expect(stickyTtl).toBeLessThanOrEqual(1_800_000);
+
+      await store.recordRate429('agy-pexpire-429', 60_000, Date.now());
+      const rate429Ttl = await redis.pttl('seat:sched:identity:agy-pexpire-429:rate429');
+      expect(rate429Ttl).toBeGreaterThan(0);
+      expect(rate429Ttl).toBeLessThanOrEqual(60_000);
+    });
+  });
+
+  describe('多副本共享（两条独立连接建两个 store，spec：状态外置 MUST 跨副本生效）', () => {
+    let redisB: Redis;
+    let storeB: IdentityStateStore;
+
+    beforeAll(async () => {
+      redisB = new Redis(integrationRedisUrl());
+      storeB = new IdentityStateStore({ redis: redisB });
+    });
+
+    afterAll(async () => {
+      await redisB.quit();
+    });
+
+    it('A setState → B 可见；A acquire → B countInflight=1；B release → A count=0', async () => {
+      const entry = makeEntry({ state: 'warm_idle', pod: 'pod-shared', generation: 5 });
+      await store.setState('agy-share', entry);
+      await expect(storeB.getState('agy-share')).resolves.toEqual(entry);
+
+      const leaseId = await store.acquireInflightLease('agy-share', 60_000, T0);
+      await expect(storeB.countInflight('agy-share', T0 + 1)).resolves.toBe(1);
+
+      await expect(storeB.releaseInflightLease('agy-share', leaseId, T0 + 2)).resolves.toBe(true);
+      await expect(store.countInflight('agy-share', T0 + 3)).resolves.toBe(0);
+    });
+
+    it('A/B 交替 recordRate429 同一身份计数累计到 2', async () => {
+      const first = await store.recordRate429('agy-share-429', 60_000, T0);
+      expect(first.count).toBe(1);
+      const second = await storeB.recordRate429('agy-share-429', 60_000, T0 + 10);
+      expect(second.count).toBe(2);
+      await expect(store.getRate429('agy-share-429', T0 + 20)).resolves.toMatchObject({ count: 2 });
+    });
+
+    it('A 写粘滞 B 读到；B CAS 与 A 的 CAS 基于同一代次锚（一方命中另一方不符）', async () => {
+      const digest = computeSessionDigest(['session-shared']);
+      const binding = {
+        identityId: 'agy-share-sticky',
+        upstreamSessionId: 'acp-shared',
+        generation: 1,
+        boundAtMs: T0,
+      };
+      await store.setStickyBinding('caller-shared', digest, binding);
+      await expect(storeB.getStickyBinding('caller-shared', digest)).resolves.toEqual(binding);
+
+      await storeB.setState('agy-share-cas', makeEntry({ generation: 1 }));
+      const next = makeEntry({ state: 'busy', generation: 2, updatedAtMs: T0 + 1 });
+      await expect(store.compareAndSetState('agy-share-cas', 1, next)).resolves.toBe(true);
+      // 代次已被推进到 2：再次以 1 做 CAS 必须失败（两副本共享同一代次锚）。
+      await expect(storeB.compareAndSetState('agy-share-cas', 1, next)).resolves.toBe(false);
+    });
+
+    it('identityStateSchema 与 IDENTITY_STATE_VALUES 正本可用（contracts 单一来源回归）', () => {
+      expect(identityStateSchema.safeParse('warm_idle').success).toBe(true);
+      expect(identityStateSchema.safeParse('warm-idle').success).toBe(false);
+    });
+  });
+});
