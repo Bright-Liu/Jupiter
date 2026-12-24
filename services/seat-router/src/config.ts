@@ -9,6 +9,8 @@ export interface AppConfig {
   adminTokens: string[];
   opsTokens: string[];
   trustedProxyCidrs: string[];
+  /** 各 Pod 物理槽位容量（SLOT_CAPACITY_PODS 解析产物，podId → 槽位数）；未配置为空 map。 */
+  slotCapacityPods: Record<string, number>;
   port: number;
   nodeEnv?: string;
 }
@@ -29,12 +31,57 @@ function splitEnvList(value: string | undefined): string[] {
     .filter((item) => item.length > 0);
 }
 
+/**
+ * podId 格式（SLOT_CAPACITY_PODS 的 pod 名段）：与排空域 podId 约束同口径
+ * （小写字母数字与 .-，1-64 字符），管理面配置不进任何客户端可控键组件。
+ */
+const SLOT_CAPACITY_POD_PATTERN = /^[-a-z0-9.]{1,64}$/;
+
+/** 槽位数字段：正整数（无符号、无小数点），'0' 与负数都拒绝。 */
+const SLOT_CAPACITY_SLOTS_PATTERN = /^\d+$/;
+
+/**
+ * 解析 SLOT_CAPACITY_PODS：格式 'pod-a:4,pod-b:4' → podId → 槽位数。
+ * 未设置或空白为空 map；非法条目抛 ConfigError，消息只含变量名与条目序号，
+ * 绝不回显变量值（与 ConfigError 纪律一致）。重复 pod 名按非法处理
+ * （取后者获胜会掩盖配置错误）。
+ */
+function parseSlotCapacityPods(value: string | undefined): Record<string, number> {
+  const entries = (value ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const pods: Record<string, number> = {};
+  for (const [index, entry] of entries.entries()) {
+    const separator = entry.indexOf(':');
+    const name = separator === -1 ? '' : entry.slice(0, separator);
+    const slots = separator === -1 ? '' : entry.slice(separator + 1).trim();
+    const slotsNumber = Number(slots);
+    const valid =
+      SLOT_CAPACITY_POD_PATTERN.test(name) &&
+      SLOT_CAPACITY_SLOTS_PATTERN.test(slots) &&
+      Number.isInteger(slotsNumber) &&
+      slotsNumber >= 1 &&
+      !Object.hasOwn(pods, name);
+    if (!valid) {
+      throw new ConfigError(
+        'invalid environment variable: SLOT_CAPACITY_PODS ' +
+          `(entry ${index + 1}; expected format 'pod-name:slots' with a pod name of 1-64 chars in [a-z0-9.-] ` +
+          'and a positive integer slot count, each pod listed at most once)'
+      );
+    }
+    pods[name] = slotsNumber;
+  }
+  return pods;
+}
+
 const EnvSchema = z.object({
   DATABASE_URL: z.string().trim().min(1),
   REDIS_URL: z.string().trim().min(1),
   ADMIN_TOKENS: z.string().optional(),
   OPS_TOKENS: z.string().optional(),
   TRUSTED_PROXY_CIDRS: z.string().optional(),
+  SLOT_CAPACITY_PODS: z.string().optional(),
   PORT: z.coerce.number().int().positive().optional(),
   NODE_ENV: z.string().optional(),
 });
@@ -74,6 +121,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     adminTokens: splitEnvList(values.ADMIN_TOKENS),
     opsTokens: splitEnvList(values.OPS_TOKENS),
     trustedProxyCidrs: splitEnvList(values.TRUSTED_PROXY_CIDRS),
+    slotCapacityPods: parseSlotCapacityPods(values.SLOT_CAPACITY_PODS),
     port: values.PORT ?? 3000,
     nodeEnv: values.NODE_ENV,
   };

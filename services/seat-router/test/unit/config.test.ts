@@ -86,4 +86,31 @@ describe('loadConfig', () => {
     expect(config.port).toBe(8080);
     expect(config.nodeEnv).toBe('production');
   });
+
+  it('parses SLOT_CAPACITY_PODS into a pod-to-slots map and defaults to an empty map', () => {
+    const configured = loadConfig({ ...VALID_MINIMAL_ENV, SLOT_CAPACITY_PODS: ' pod-a:4 , pod-b:4 ' });
+
+    expect(configured.slotCapacityPods).toEqual({ 'pod-a': 4, 'pod-b': 4 });
+
+    const unset = loadConfig(VALID_MINIMAL_ENV);
+    expect(unset.slotCapacityPods).toEqual({});
+  });
+
+  it('rejects malformed SLOT_CAPACITY_PODS values by name without echoing them', () => {
+    for (const badValue of [
+      'pod-a',
+      'pod-a:0',
+      'pod-a:abc',
+      'pod-a:-1',
+      'POD_A:4',
+      ':4',
+      'pod-a:4,pod-a:8',
+      'pod-a:4,bad:id',
+    ]) {
+      const error = expectConfigError({ ...VALID_MINIMAL_ENV, SLOT_CAPACITY_PODS: badValue });
+
+      expect(error.message, badValue).toContain('SLOT_CAPACITY_PODS');
+      expect(error.message, badValue).not.toContain(badValue);
+    }
+  });
 });

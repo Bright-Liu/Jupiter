@@ -1,0 +1,688 @@
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { type Redis } from 'ioredis';
+import { type Pool, type PoolClient } from 'pg';
+
+import { STICKY_KEY_SEGMENT } from '@jupiter/contracts';
+
+import { resolveSourceIp } from '../admission/source-ip.js';
+import { type AdminActor, type AuditContext } from '../callers/service.js';
+import { AuditRepository } from '../audit/audit-repository.js';
+import { adminAuth } from '../auth/admin-auth.js';
+import { type SchedulingBreakerProbe } from '../scheduling/candidate-selector.js';
+import { SchedulingBreakerStore } from '../scheduling/breaker-store.js';
+import { type QueryRunner } from '../db/client.js';
+import { AppError } from '../errors.js';
+import { IdentityRepository } from '../scheduling/identity-repository.js';
+import { IdentityStateStore, SCHEDULING_KEY_PREFIX } from '../scheduling/identity-state-store.js';
+import {
+  SchedulingEventRepository,
+  type SchedulingEventRecord,
+} from '../scheduling/scheduling-event-repository.js';
+import {
+  CapacityConfigRepository,
+  type CapacityConfigPatch,
+  type CapacityConfigRecord,
+} from './capacity-config-repository.js';
+import { CapacityDrainRepository, type CapacityDrainRecord } from './capacity-drain-repository.js';
+import { CapacityEventRepository } from './capacity-event-repository.js';
+import { CAPACITY_EVENT_KINDS } from './capacity-events.js';
+import { checkActiveTarget } from './capacity-limits.js';
+import {
+  CapacitySnapshotService,
+  type CapacitySnapshot,
+  type LoginMetricsSource,
+  type QueueMetricsSource,
+  type StickyCapacitySource,
+} from './capacity-snapshot-service.js';
+import {
+  CapacityRecommendationService,
+  type CapacityRecommendationItem,
+} from './recommendation-service.js';
+import { CapacityDrainService } from './drain-service.js';
+import {
+  capacityConfigPatchBodySchema,
+  capacityDrainBodySchema,
+  capacityEventsQuerySchema,
+  podScaleEventBodySchema,
+  type CapacityConfigPatchBody,
+} from './capacity-schemas.js';
+
+/**
+ * 容量管理路由（前缀 /admin/v1/capacity，add-capacity-control tasks.md 2.1 / 3.1 / 5.1，
+ * brief Task 6）。与 admin/scheduling-routes.ts 同一模式：adminAuth(deps,'admin'|'ops')
+ * preHandler（ops 只读，写操作 403 admin_forbidden）、形状校验在本层（422
+ * invalid_request_body）、语义校验与审计/事件落库在容量控制服务或既有排空服务
+ * （400/404 由统一错误处理器映射）。DTO snake_case 对齐 scheduling-routes。
+ *
+ * 七端点：GET /capacity（快照+配置摘要+dataQuality）、GET /capacity/recommendations、
+ * PATCH /capacity/config、POST /capacity/drain、GET /capacity/drain、GET /capacity/events、
+ * POST /capacity/pod-scale-events。
+ *
+ * 装配（本模块完成，server.ts 只追加注册调用与专用连接）：
+ * - capacity 专属 IdentityStateStore 独占注入的 redis 连接（identity-state-store 装配约定：
+ *   一个 store 实例独占一条连接）；该连接与调度/准入的 redis 实例相互隔离。
+ * - 粘滞绑定扫描（StickyScanSource）复用同一连接，但只用 SCAN/GET 两类只读单命令：
+ *   实例级互斥契约要防的是 MULTI/EXEC 互扰——任何 EXEC 会剥掉同连接上全部 WATCH，
+ *   而 SCAN/GET 不产生 MULTI/EXEC（单命令自身原子，也不改键），既剥不了任何 WATCH
+ *   段，也不会与 store 的 watch 段形成丢更新通道。因此同连接只读扫描不违反
+ *   「一个 store 实例独占一条连接」约定；capacity 域的全部写路径（frozen 同步等）
+ *   仍只经本模块唯一的 store 实例。SCAN 与 GET 之间键过期/改值按读侧过滤处理
+ *   （GET null 跳过 = 只数未过期绑定，脏值跳过不计），口径与 identity-state-store 一致。
+ * - 桩源语义（Task 2 快照的源接线，brief 裁定）：queue/logins 两源为桩——排队子系统
+ *   未接线、登入管道未接线，桩恒返回 0/null，对应快照 dataQuality 注记
+ *   dispatch_rejects_no_queue_subsystem / login_pipeline_not_wired_stub（桩只填充占位
+ *   读数，不伪装真实数据，可信度由注记承载）。
+ * - 槽位源：SLOT_CAPACITY_PODS env（config.ts 解析为静态 map）→ StaticSlotCapacitySource；
+ *   进程内静态，Pod 扩缩容走 POST pod-scale-events 留痕由 SRE 执行，重启进程更新。
+ *
+ * PATCH /capacity/config 语义裁定（brief：「语义校验在路由后 service：四上限校验（Task 3）」）：
+ * - mode 仅允许 'off'|'manual'；'auto' 400 invalid_capacity_params（reason 含 E4/E7：
+ *   自动模式评估窗口与缓存基线未校准，spec 4.x BLOCKED）。
+ * - active_target 调整走 Task 3 的 checkActiveTarget：current 取现有配置（无行按库层
+ *   默认 0）、next 取 patch 目标、四上限配置取 merged（现有值被 patch 覆盖后的终态）。
+ *   下调恒放行（Task 3 边界语义）；限值收紧到当前 active_target 之下同样被拒
+ *   （等号维持原值也按上限判定，config 不记录为越限状态）。reason 含上限名
+ *   max_active_identities。
+ * - 其余三个上限（max_total_slots / max_new_logins_per_hour / max_identity_turnover）
+ *   是运行时执行点（槽位观测、身份激活路径），在 config PATCH 面没有对应的被调值，
+ *   故不在此运行；四上限的数值域校验（非负整数、百分比 0-100，镜像库层 CHECK）
+ *   仍在服务内逐字段执行。
+ * - 校验通过后同事务：CapacityConfigRepository.put + audit('capacity.config_update') +
+ *   capacity_config_updated 事件（before/after 白名单快照）；返回新配置。
+ */
+export interface CapacityAdminRouteDeps {
+  adminTokens: string[];
+  opsTokens: string[];
+  pool: Pool;
+  /** capacity 专属 Redis 连接：IdentityStateStore 独占，粘滞扫描同连接只读 SCAN/GET；本模块不建连接、不关闭连接。 */
+  redis: Redis;
+  /** 可信代理网段（TRUSTED_PROXY_CIDRS）。审计来源 IP 据此解析 X-Forwarded-For。 */
+  trustedProxyCidrs: readonly string[];
+  /** 各 Pod 物理槽位容量（SLOT_CAPACITY_PODS 解析产物）；快照的静态槽位源。 */
+  slotCapacityPods: Record<string, number>;
+}
+
+function isoOrNull(value: Date | null): string | null {
+  return value === null ? null : value.toISOString();
+}
+
+function invalidRequestBody(): AppError {
+  return new AppError('request body must be a JSON object with fields of valid JSON types', {
+    code: 'invalid_request_body',
+    statusCode: 422,
+  });
+}
+
+function invalidCapacityQuery(): AppError {
+  return new AppError('invalid capacity query parameters', { code: 'invalid_capacity_query', statusCode: 400 });
+}
+
+/** preHandler 已保证管理凭证存在；缺失属装配错误，按 500 内部错误处理。 */
+function adminPrincipal(request: FastifyRequest): AdminActor {
+  const principal = request.adminPrincipal;
+  if (!principal) {
+    throw new AppError('admin authentication missing', { code: 'internal_error', statusCode: 500 });
+  }
+  return { actor: principal.actor, actorRole: principal.role };
+}
+
+/** 审计维度上下文：关联 ID 来自 Task 1 钩子；来源 IP 经可信代理解析（admin/routes.ts 同法）。 */
+function auditContext(request: FastifyRequest, trustedProxyCidrs: readonly string[]): AuditContext {
+  return {
+    sourceIp: resolveSourceIp(request.ip, request.headers['x-forwarded-for'], trustedProxyCidrs),
+    correlationId: request.correlationId,
+  };
+}
+
+// ---- DTO（snake_case 白名单逐字段挑选） ----
+
+/** 配置记录 DTO：十五个字段全量透出（容量配置无敏感列，库层列集合封闭由迁移测试钉住）。 */
+function capacityConfigDto(record: CapacityConfigRecord): Record<string, unknown> {
+  return {
+    mode: record.mode,
+    active_target: record.activeTarget,
+    max_total_slots: record.maxTotalSlots,
+    max_active_identities: record.maxActiveIdentities,
+    max_new_logins_per_hour: record.maxNewLoginsPerHour,
+    max_identity_turnover_percent: record.maxIdentityTurnoverPercent,
+    scale_up_step_max: record.scaleUpStepMax,
+    scale_down_step_max: record.scaleDownStepMax,
+    scale_up_cooldown_ms: record.scaleUpCooldownMs,
+    scale_down_cooldown_ms: record.scaleDownCooldownMs,
+    evaluation_interval_ms: record.evaluationIntervalMs,
+    daily_pool: record.dailyPool,
+    version: record.version,
+    updated_by: record.updatedBy,
+    updated_at: record.updatedAt.toISOString(),
+  };
+}
+
+/** 快照 DTO：字段一一对应 CapacitySnapshot（数据质量注记原样透出）。 */
+function capacitySnapshotDto(snapshot: CapacitySnapshot): Record<string, unknown> {
+  return {
+    collected_at: new Date(snapshot.collectedAtMs).toISOString(),
+    slot_capacity: { total: snapshot.slotCapacity.total, per_pod: snapshot.slotCapacity.perPod },
+    active_target: snapshot.activeTarget,
+    actual_active: snapshot.actualActive,
+    state_counts: snapshot.stateCounts,
+    dispatchable_concurrency: snapshot.dispatchableConcurrency,
+    queue_depth: snapshot.queueDepth,
+    dispatch_wait_p95_ms: snapshot.dispatchWaitP95Ms,
+    slot_utilization: snapshot.slotUtilization,
+    inflight_total: snapshot.inflightTotal,
+    reserve: snapshot.reserve,
+    logins_last_hour: snapshot.loginsLastHour,
+    login_failure_rate: snapshot.loginFailureRate,
+    sticky_bindings: snapshot.stickyBindings,
+    rebinds_last_hour: snapshot.rebindsLastHour,
+    data_quality: snapshot.dataQuality,
+  };
+}
+
+/** 建议条目 DTO：action/reason 词汇原样；可选字段按分支透出（blockedBy 上限校验结果 snake 化）。 */
+function recommendationItemDto(item: CapacityRecommendationItem): Record<string, unknown> {
+  const common = { action: item.action, reason: item.reason };
+  if (item.action === 'raise_active_target') {
+    return {
+      ...common,
+      suggested_step: item.suggestedStep,
+      blocked_by: item.blockedBy.map((check) => (check.ok ? { ok: true } : { ok: false, code: check.code, reason: check.reason })),
+    };
+  }
+  if (item.action === 'hold') {
+    return { ...common, stop_conditions: item.stopConditions };
+  }
+  return common;
+}
+
+/** 排空任务 DTO：capacity_drains 行全量（审计留痕字段原样，deadline/finished 可空）。 */
+function drainDto(record: CapacityDrainRecord): Record<string, unknown> {
+  return {
+    drain_id: record.drainId,
+    scope: record.scope,
+    target_id: record.targetId,
+    reason: record.reason,
+    requested_by: record.requestedBy,
+    requested_at: record.requestedAt.toISOString(),
+    deadline_at: isoOrNull(record.deadlineAt),
+    finished_at: isoOrNull(record.finishedAt),
+    status: record.status,
+  };
+}
+
+/** 容量事件 DTO：scheduling_events 台账行原样透出（与 schedulingEventDto 同形状）。 */
+function capacityEventDto(record: SchedulingEventRecord): Record<string, unknown> {
+  return {
+    event_id: record.eventId,
+    ts: record.ts.toISOString(),
+    identity_id: record.identityId,
+    caller_id: record.callerId,
+    kind: record.kind,
+    reason: record.reason,
+    correlation_id: record.correlationId,
+    actor: record.actor,
+    source_ip: record.sourceIp,
+    before_state: record.beforeState,
+    after_state: record.afterState,
+    details: record.details,
+  };
+}
+
+// ---- 快照源实现（槽位静态源 + 粘滞只读扫描源 + 两个桩源） ----
+
+/** 静态槽位源：SLOT_CAPACITY_PODS 静态 map 的最小包装；返回副本防调用方改写配置。 */
+class StaticSlotCapacitySource {
+  constructor(private readonly slotsByPod: Record<string, number>) {}
+
+  async podSlots(): Promise<Record<string, number>> {
+    return { ...this.slotsByPod };
+  }
+}
+
+/**
+ * 粘滞绑定的 SCAN 口径读面（StickyCapacitySource）：在 capacity 专属连接上只读
+ * SCAN/GET（不违反「一个 store 实例独占一条连接」的理由见模块头注释）。只数未过期
+ * 绑定：SCAN 与 GET 之间过期的键 GET 返回 null 即跳过；值不可解析或形状不符跳过
+ * 不计（脏数据读侧过滤，与 identity-state-store 纪律一致），绝不回写。
+ */
+class StickyScanSource implements StickyCapacitySource {
+  private static readonly STICKY_PATTERN = `${SCHEDULING_KEY_PREFIX}${STICKY_KEY_SEGMENT}:*`;
+
+  constructor(private readonly redis: Redis) {}
+
+  async bindingsByIdentity(): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    let cursor = '0';
+    do {
+      const [next, keys] = await this.redis.scan(cursor, 'MATCH', StickyScanSource.STICKY_PATTERN, 'COUNT', 100);
+      cursor = next;
+      for (const key of keys) {
+        const raw = await this.redis.get(key);
+        if (raw === null) continue; // SCAN 后过期：只数未过期绑定。
+        let identityId: unknown;
+        try {
+          identityId = (JSON.parse(raw) as Record<string, unknown>).identityId;
+        } catch {
+          continue; // 脏值：跳过不计。
+        }
+        if (typeof identityId !== 'string' || identityId.length === 0) continue;
+        counts.set(identityId, (counts.get(identityId) ?? 0) + 1);
+      }
+    } while (cursor !== '0');
+    return counts;
+  }
+}
+
+/** 排队指标桩：排队子系统未接线（dataQuality.queue 注记），恒返回占位读数。 */
+const stubQueueMetrics: QueueMetricsSource = {
+  queueDepth: async () => 0,
+  dispatchWaitP95Ms: async () => null,
+};
+
+/** 登入指标桩：登入管道未接线（dataQuality.logins 注记），恒返回占位读数。 */
+const stubLoginMetrics: LoginMetricsSource = {
+  loginsLastHour: async () => 0,
+  failureRate: async () => null,
+};
+
+// ---- 容量控制服务（config PATCH 与 pod-scale 事件的语义校验 + 同事务落库） ----
+
+/** 事务内使用的仓库集合：config/audit/events 绑定同一事务客户端，三行同生共死。 */
+interface CapacityControlTxRepositories {
+  /** 事务客户端本体（仓库依赖之外的裸查询面，pod-scale 回执读回事件行用）。 */
+  runner: QueryRunner;
+  config: CapacityConfigRepository;
+  audit: AuditRepository;
+  schedulingEvents: SchedulingEventRepository;
+}
+
+/**
+ * config PATCH 的审计/事件快照白名单：十二个语义字段（camelCase，与 drain 审计
+ * afterData 键风格一致）；version/updated_by/updated_at 由事件 details.version 与
+ * config DTO 承载，不进 before/after 快照。config 未初始化（无行）时快照为 null。
+ */
+function configSnapshot(record: CapacityConfigRecord | null): Record<string, unknown> | null {
+  if (record === null) return null;
+  return {
+    mode: record.mode,
+    activeTarget: record.activeTarget,
+    maxTotalSlots: record.maxTotalSlots,
+    maxActiveIdentities: record.maxActiveIdentities,
+    maxNewLoginsPerHour: record.maxNewLoginsPerHour,
+    maxIdentityTurnoverPercent: record.maxIdentityTurnoverPercent,
+    scaleUpStepMax: record.scaleUpStepMax,
+    scaleDownStepMax: record.scaleDownStepMax,
+    scaleUpCooldownMs: record.scaleUpCooldownMs,
+    scaleDownCooldownMs: record.scaleDownCooldownMs,
+    evaluationIntervalMs: record.evaluationIntervalMs,
+    dailyPool: record.dailyPool,
+  };
+}
+
+function invalidCapacityParams(message: string): AppError {
+  return new AppError(message, { code: 'invalid_capacity_params', statusCode: 400 });
+}
+
+/** pod-scale 回执行的裸行形态（与 capacityEventDto 的行映射同字段；int8 以字符串返回）。 */
+interface ReceiptRow {
+  event_id: string;
+  ts: Date;
+  identity_id: string | null;
+  caller_id: string | null;
+  kind: string;
+  reason: string | null;
+  correlation_id: string | null;
+  actor: string | null;
+  source_ip: string | null;
+  before_state: string | null;
+  after_state: string | null;
+  details: Record<string, unknown>;
+}
+
+/** 非负整数域校验（镜像库层 CHECK >= 0）；错误 reason 带字段名，不带值。 */
+const NON_NEGATIVE_INT_FIELDS = [
+  'activeTarget',
+  'maxTotalSlots',
+  'maxActiveIdentities',
+  'maxNewLoginsPerHour',
+  'scaleUpStepMax',
+  'scaleDownStepMax',
+  'scaleUpCooldownMs',
+  'scaleDownCooldownMs',
+] as const;
+
+type NonNegativeIntField = (typeof NON_NEGATIVE_INT_FIELDS)[number];
+
+type ConfigPatchFields = Omit<CapacityConfigPatchBody, 'reason'>;
+
+function requireNonNegativeInt(patch: ConfigPatchFields, field: NonNegativeIntField): void {
+  const value: number | undefined = patch[field];
+  if (value === undefined) return;
+  if (!Number.isInteger(value) || value < 0) {
+    throw invalidCapacityParams(`${field} must be a non-negative integer`);
+  }
+}
+
+export class CapacityControlService {
+  private readonly pool: Pool;
+  private readonly config: CapacityConfigRepository;
+
+  constructor(deps: { pool: Pool; config: CapacityConfigRepository }) {
+    this.pool = deps.pool;
+    this.config = deps.config;
+  }
+
+  /** 读当前配置（池级客户端，只读路径）。 */
+  async getConfig(): Promise<CapacityConfigRecord | null> {
+    return this.config.get();
+  }
+
+  /**
+   * 容量配置调整：语义校验（mode / 数值域 / active_target 硬上限）→ 同事务 put +
+   * 审计 + capacity_config_updated 事件（before/after 白名单快照）。裁定见模块头注释。
+   */
+  async updateConfig(actor: AdminActor, body: CapacityConfigPatchBody, ctx: AuditContext): Promise<CapacityConfigRecord> {
+    const { reason, ...patch } = body;
+    if (Object.keys(patch).length === 0) {
+      throw invalidCapacityParams('capacity config update requires at least one configuration field');
+    }
+
+    // mode 取值域：auto 400（E4/E7 未校准，spec 4.x BLOCKED）；其余未知值同样 400。
+    if (patch.mode !== undefined) {
+      if (patch.mode === 'auto') {
+        throw invalidCapacityParams(
+          "mode 'auto' is not available: E4/E7 calibration pending (scale windows and cache baseline not established)"
+        );
+      }
+      if (patch.mode !== 'off' && patch.mode !== 'manual') {
+        throw invalidCapacityParams("mode must be 'off' or 'manual'");
+      }
+    }
+
+    // 数值域逐字段校验（镜像库层 CHECK）：上限/步长/冷却毫秒非负整数（冷却 0 = 无冷却），
+    // 百分比 0-100，评估间隔毫秒为正（0 会变成热循环）。
+    for (const field of NON_NEGATIVE_INT_FIELDS) {
+      requireNonNegativeInt(patch, field);
+    }
+    if (patch.maxIdentityTurnoverPercent !== undefined) {
+      const value = patch.maxIdentityTurnoverPercent;
+      if (!Number.isInteger(value) || value < 0 || value > 100) {
+        throw invalidCapacityParams('maxIdentityTurnoverPercent must be an integer between 0 and 100');
+      }
+    }
+    if (patch.evaluationIntervalMs !== undefined && (!Number.isInteger(patch.evaluationIntervalMs) || patch.evaluationIntervalMs < 1)) {
+      throw invalidCapacityParams('evaluationIntervalMs must be a positive integer (milliseconds)');
+    }
+    // 通道一日池三元组（E8 校准前为估算展示）：域与 daily-pool.ts 公式校验一致。
+    if (patch.dailyPool !== undefined && patch.dailyPool !== null) {
+      const { demand, dailyCap, targetRatio } = patch.dailyPool;
+      if (!Number.isInteger(demand) || demand < 0) {
+        throw invalidCapacityParams('dailyPool.demand must be a non-negative integer');
+      }
+      if (!Number.isInteger(dailyCap) || dailyCap < 1) {
+        throw invalidCapacityParams('dailyPool.dailyCap must be an integer >= 1');
+      }
+      if (!(targetRatio > 0) || !(targetRatio <= 1)) {
+        throw invalidCapacityParams('dailyPool.targetRatio must be within (0,1]');
+      }
+    }
+
+    // 事务内读 before → 硬上限校验 → put → 审计 → 事件：读-校验-写在同一事务里，
+    // 避免并发 PATCH 用过期 current 越过硬上限；校验失败走 ROLLBACK，零写入。
+    // active_target 硬上限（Task 3 checkActiveTarget）：patch 触及 activeTarget 或
+    // maxActiveIdentities 才运行；四上限配置取 merged 终态（现有值被 patch 覆盖）。
+    return this.inTransaction(async (tx) => {
+      const before = await tx.config.get();
+      if (patch.activeTarget !== undefined || patch.maxActiveIdentities !== undefined) {
+        const current = before?.activeTarget ?? 0;
+        const next = patch.activeTarget ?? current;
+        const limits = {
+          maxActiveIdentities: patch.maxActiveIdentities ?? before?.maxActiveIdentities ?? 0,
+          maxTotalSlots: patch.maxTotalSlots ?? before?.maxTotalSlots ?? 0,
+          maxNewLoginsPerHour: patch.maxNewLoginsPerHour ?? before?.maxNewLoginsPerHour ?? 0,
+          maxIdentityTurnoverPercent: patch.maxIdentityTurnoverPercent ?? before?.maxIdentityTurnoverPercent ?? 0,
+        };
+        const check = checkActiveTarget(current, next, limits);
+        if (!check.ok) throw invalidCapacityParams(check.reason);
+      }
+      const after = await tx.config.put(patch as CapacityConfigPatch, actor.actor);
+      await tx.audit.append({
+        actor: actor.actor,
+        actorRole: actor.actorRole,
+        action: 'capacity.config_update',
+        correlationId: ctx.correlationId,
+        sourceIp: ctx.sourceIp,
+        beforeData: configSnapshot(before),
+        afterData: configSnapshot(after),
+      });
+      await tx.schedulingEvents.append({
+        kind: 'capacity_config_updated',
+        reason,
+        actor: actor.actor,
+        correlationId: ctx.correlationId,
+        sourceIp: ctx.sourceIp,
+        beforeState: before?.mode,
+        afterState: after.mode,
+        details: { before: configSnapshot(before), after: configSnapshot(after), version: after.version },
+      });
+      return after;
+    });
+  }
+
+  /**
+   * Pod 扩容事件（SRE 领地，本服务不执行任何扩容）：pod_scale_requested 事件 +
+   * 审计同事务落库，返回事件行作回执。SchedulingEventRepository.append 返回 void
+   * （只写不回读），回执行在事务内用 currval(pg_get_serial_sequence(...)) 读回：
+   * 事件 id 是本会话 bigserial 刚分配的值，currval 是会话级（并发请求互不可见），
+   * 序列名由 pg_get_serial_sequence 解析，不硬编码迁移实现细节。
+   */
+  async submitPodScaleEvent(actor: AdminActor, reason: string, ctx: AuditContext): Promise<SchedulingEventRecord> {
+    return this.inTransaction(async (tx) => {
+      await tx.schedulingEvents.append({
+        kind: 'pod_scale_requested',
+        reason,
+        actor: actor.actor,
+        correlationId: ctx.correlationId,
+        sourceIp: ctx.sourceIp,
+        details: { note: 'advisory-only; seat-router does not scale pods (SRE handles the request)' },
+      });
+      const receipt = await tx.runner.query<ReceiptRow>(
+        `SELECT event_id, ts, identity_id, caller_id, kind, reason, correlation_id, actor,
+                source_ip, before_state, after_state, details
+         FROM scheduling_events
+         WHERE event_id = currval(pg_get_serial_sequence('scheduling_events', 'event_id'))`
+      );
+      const row = receipt.rows[0];
+      if (!row) throw new Error('pod scale event receipt row not found in transaction');
+      const event: SchedulingEventRecord = {
+        eventId: Number(row.event_id),
+        ts: row.ts,
+        identityId: row.identity_id,
+        callerId: row.caller_id,
+        kind: row.kind,
+        reason: row.reason,
+        correlationId: row.correlation_id,
+        actor: row.actor,
+        sourceIp: row.source_ip,
+        beforeState: row.before_state,
+        afterState: row.after_state,
+        details: row.details,
+      };
+      await tx.audit.append({
+        actor: actor.actor,
+        actorRole: actor.actorRole,
+        action: 'capacity.pod_scale_request',
+        correlationId: ctx.correlationId,
+        sourceIp: ctx.sourceIp,
+        afterData: { eventId: event.eventId, kind: 'pod_scale_requested', reason },
+      });
+      return event;
+    });
+  }
+
+  /** 在单个事务里执行一段编排（镜像 CapacityDrainService.inTransaction）。 */
+  private async inTransaction<T>(work: (tx: CapacityControlTxRepositories) => Promise<T>): Promise<T> {
+    const client: PoolClient = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const tx: CapacityControlTxRepositories = {
+        runner: client,
+        config: new CapacityConfigRepository(client),
+        audit: new AuditRepository(client),
+        schedulingEvents: new SchedulingEventRepository(client),
+      };
+      const result = await work(tx);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+// ---- 路由注册 ----
+
+export function registerCapacityAdminRoutes(app: FastifyInstance, deps: CapacityAdminRouteDeps): void {
+  const requireAdmin = adminAuth(deps, 'admin');
+  const requireReader = adminAuth(deps, 'ops');
+  const { trustedProxyCidrs } = deps;
+
+  // 仓库与服务装配（PG 仓库共享连接池；store 独占 capacity 连接——见模块头注释）。
+  const identities = new IdentityRepository(deps.pool);
+  const configRepository = new CapacityConfigRepository(deps.pool);
+  const drainRepository = new CapacityDrainRepository(deps.pool);
+  const capacityEvents = new CapacityEventRepository(deps.pool);
+  const schedulingEvents = new SchedulingEventRepository(deps.pool);
+  const audit = new AuditRepository(deps.pool);
+  const store = new IdentityStateStore({ redis: deps.redis });
+  const sticky = new StickyScanSource(deps.redis);
+
+  const snapshotService = new CapacitySnapshotService({
+    identities,
+    store,
+    slots: new StaticSlotCapacitySource(deps.slotCapacityPods),
+    queue: stubQueueMetrics,
+    logins: stubLoginMetrics,
+    sticky,
+    recentEvents: capacityEvents,
+    config: configRepository,
+  });
+
+  const breakers: SchedulingBreakerProbe = new SchedulingBreakerStore(deps.pool);
+  const recommendationService = new CapacityRecommendationService({ breakers });
+
+  const drainService = new CapacityDrainService({
+    pool: deps.pool,
+    drains: drainRepository,
+    identities,
+    store,
+    sticky,
+    events: capacityEvents,
+    schedulingEvents,
+    audit,
+  });
+
+  const control = new CapacityControlService({ pool: deps.pool, config: configRepository });
+
+  // ---- 读：容量总览（快照 + 配置摘要 + dataQuality） ----
+  app.get('/admin/v1/capacity', { preHandler: requireReader }, async () => {
+    const [snapshot, config] = await Promise.all([snapshotService.snapshot(), control.getConfig()]);
+    return {
+      snapshot: capacitySnapshotDto(snapshot),
+      config: config === null ? null : capacityConfigDto(config),
+      data_quality: snapshot.dataQuality,
+    };
+  });
+
+  // ---- 读：有序扩容建议（off/未初始化 items=[]；recentUnavailableLast5Min 走事件台账） ----
+  app.get('/admin/v1/capacity/recommendations', { preHandler: requireReader }, async () => {
+    const nowMs = Date.now();
+    const [snapshot, config, recentUnavailableLast5Min] = await Promise.all([
+      snapshotService.snapshot(),
+      control.getConfig(),
+      capacityEvents.countByKindsSince(['dispatch_unavailable'], new Date(nowMs - 300_000)),
+    ]);
+    const recommendation = await recommendationService.recommend(snapshot, config, undefined, recentUnavailableLast5Min);
+    return {
+      mode: recommendation.mode,
+      items: recommendation.items.map(recommendationItemDto),
+      data_quality: snapshot.dataQuality,
+    };
+  });
+
+  // ---- 写：容量配置调整（admin；auto 400 / 越上限 400 / 空 patch 400 归控制服务） ----
+  app.patch('/admin/v1/capacity/config', { preHandler: requireAdmin }, async (request) => {
+    const parsed = capacityConfigPatchBodySchema.safeParse(request.body);
+    if (!parsed.success) throw invalidRequestBody();
+    const record = await control.updateConfig(
+      adminPrincipal(request),
+      parsed.data,
+      auditContext(request, trustedProxyCidrs)
+    );
+    return { config: capacityConfigDto(record) };
+  });
+
+  // ---- 写：提交排空任务（identity/pod 二分支归排空服务；202 = 任务已受理） ----
+  app.post('/admin/v1/capacity/drain', { preHandler: requireAdmin }, async (request, reply) => {
+    const parsed = capacityDrainBodySchema.safeParse(request.body);
+    if (!parsed.success) throw invalidRequestBody();
+    const actor = adminPrincipal(request);
+    const ctx = auditContext(request, trustedProxyCidrs);
+    const record =
+      parsed.data.scope === 'identity'
+        ? await drainService.requestIdentityDrain(actor, { identityId: parsed.data.identityId, reason: parsed.data.reason }, ctx)
+        : await drainService.requestPodDrain(
+            actor,
+            { podId: parsed.data.podId, reason: parsed.data.reason, timeoutMs: parsed.data.timeoutMs },
+            ctx
+          );
+    void reply.status(202);
+    return { drain: drainDto(record) };
+  });
+
+  // ---- 读：排空任务列表 + 逐条惰性求值（身份可退出则同事务收尾，Pod 超时落 timeout） ----
+  app.get('/admin/v1/capacity/drain', { preHandler: requireReader }, async () => {
+    const drains: Array<Record<string, unknown>> = [];
+    for (const row of await drainService.listDrains()) {
+      if (row.scope === 'identity') {
+        drains.push(drainDto(await drainService.evaluateIdentityDrain(row.drainId)));
+        continue;
+      }
+      const { drain, pending } = await drainService.evaluatePodDrain(row.drainId);
+      drains.push({
+        ...drainDto(drain),
+        pending: pending.map((entry) => ({
+          identity_id: entry.identityId,
+          inflight: entry.inflight,
+          sticky_count: entry.stickyCount,
+        })),
+      });
+    }
+    return { drains };
+  });
+
+  // ---- 读：容量事件台账（CAPACITY_EVENT_KINDS 过滤；kind 缺省 = 全集） ----
+  app.get('/admin/v1/capacity/events', { preHandler: requireReader }, async (request) => {
+    const parsed = capacityEventsQuerySchema.safeParse(request.query);
+    if (!parsed.success) throw invalidCapacityQuery();
+    const kinds = parsed.data.kind === undefined ? CAPACITY_EVENT_KINDS : [parsed.data.kind];
+    const page = await capacityEvents.listByKinds(kinds, { limit: parsed.data.limit, offset: parsed.data.offset });
+    return { events: page.events.map(capacityEventDto), total: page.total };
+  });
+
+  // ---- 写：Pod 扩容事件（admin；只留痕不扩容，返回事件回执） ----
+  app.post('/admin/v1/capacity/pod-scale-events', { preHandler: requireAdmin }, async (request, reply) => {
+    const parsed = podScaleEventBodySchema.safeParse(request.body);
+    if (!parsed.success) throw invalidRequestBody();
+    const event = await control.submitPodScaleEvent(
+      adminPrincipal(request),
+      parsed.data.reason,
+      auditContext(request, trustedProxyCidrs)
+    );
+    void reply.status(201);
+    return { event: capacityEventDto(event) };
+  });
+}

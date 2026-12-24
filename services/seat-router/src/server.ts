@@ -7,6 +7,7 @@ import { registerSchedulingAdminRoutes } from './admin/scheduling-routes.js';
 import { AuditRepository } from './audit/audit-repository.js';
 import { registerInferenceRoutes, buildApp } from './app.js';
 import { createCallerAuthHook } from './auth/caller-auth.js';
+import { registerCapacityAdminRoutes } from './capacity/capacity-routes.js';
 import { CallerRepository } from './callers/caller-repository.js';
 import { ApiKeyRepository } from './callers/key-repository.js';
 import { CallerService } from './callers/service.js';
@@ -64,7 +65,21 @@ try {
     pool,
     redis,
     trustedProxyCidrs: config.trustedProxyCidrs,
-  });  // 模型接口：鉴权 preHandler 与 RPM 限制器共享同一批仓库与 Redis 连接。
+  });
+  // 容量管理面（add-capacity-control tasks.md 2.1/3.1）：快照/建议/配置/排空/事件 API。
+  // capacity 的 IdentityStateStore 独占下面这条专用连接（一 store 一连接装配约定），
+  // 与调度/准入的 redis 实例隔离；粘滞扫描在同一连接上只用只读 SCAN/GET 单命令，
+  // 不产生 MULTI/EXEC、剥不掉任何 WATCH（capacity-routes.ts 头注释），不违反独占约定。
+  const capacityRedis = createAdmissionRedis(config.redisUrl, logger);
+  registerCapacityAdminRoutes(app, {
+    adminTokens: config.adminTokens,
+    opsTokens: config.opsTokens,
+    pool,
+    redis: capacityRedis,
+    trustedProxyCidrs: config.trustedProxyCidrs,
+    slotCapacityPods: config.slotCapacityPods,
+  });
+  // 模型接口：鉴权 preHandler 与 RPM 限制器共享同一批仓库与 Redis 连接。
   const keys = new ApiKeyRepository(pool);
   const callers = new CallerRepository(pool);
   const callerAuth = createCallerAuthHook({ keys, callers, trustedProxyCidrs: config.trustedProxyCidrs });
