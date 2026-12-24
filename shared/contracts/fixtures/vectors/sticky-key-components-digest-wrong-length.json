@@ -1,0 +1,11 @@
+{
+  "id": "sticky-key-components-digest-wrong-length",
+  "kind": "schema",
+  "target": "sessionKeyComponentsSchema",
+  "input": {
+    "callerId": "newapi-jiujiang",
+    "identityId": "agy-pool-001",
+    "sessionDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "expected": "reject"
+}

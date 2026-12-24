@@ -1,0 +1,244 @@
+{
+  "$comment": "黄金测试向量清单（add-contracts-neutral-artifacts design.md D5 / tasks 3.1）。每条向量对应 vectors/<id>.json，文件字段为 id、kind、target、input、expected。kind=schema 的向量由 test/golden-vectors.test.ts（Zod 正本）与 test/schema-cross-validation.test.ts（ajv）双消费，两侧判定必须一致。kind=policy 的向量走 TS 运行时（errorCodeSchema、buildStickyKey/parseStickyKey）与 data/error-codes.json 的 draft 标记判定，不进 ajv，未来 Go 直接读本清单与目录数据复现同样判定。明确排除且不得新增夹具的主题：usageSource: intermediate 防双计、usage.raw 日志剥离、*_local 后缀字段；它们是 agy-runtime 行为，不是 contracts 规则。本向量集也不声称覆盖 agy-shell 映射规则（design.md Risks 第四条）。",
+  "vector_count": 34,
+  "vectors": [
+    {
+      "id": "channel1-ledger-event-valid",
+      "kind": "schema",
+      "target": "channel1LedgerEventSchema",
+      "file": "vectors/channel1-ledger-event-valid.json",
+      "expected": "accept"
+    },
+    {
+      "id": "channel2-forbidden-employee-amount",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-forbidden-employee-amount.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-forbidden-employee-email",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-forbidden-employee-email.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-forbidden-new-api-token",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-forbidden-new-api-token.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-forbidden-prompt-text",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-forbidden-prompt-text.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-invalid-iso-time-impossible-values",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-invalid-iso-time-impossible-values.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-invalid-iso-time-missing-timezone",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-invalid-iso-time-missing-timezone.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-ledger-event-valid",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-ledger-event-valid.json",
+      "expected": "accept"
+    },
+    {
+      "id": "channel2-missing-required-caller-id",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-missing-required-caller-id.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-missing-required-usage",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-missing-required-usage.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel2-unknown-field-rejected",
+      "kind": "schema",
+      "target": "channel2LedgerEventSchema",
+      "file": "vectors/channel2-unknown-field-rejected.json",
+      "expected": "reject"
+    },
+    {
+      "id": "error-code-available-caller-rpm-limit-exceeded",
+      "kind": "policy",
+      "target": "errorCodeAvailability",
+      "file": "vectors/error-code-available-caller-rpm-limit-exceeded.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-code-available-internal-error",
+      "kind": "policy",
+      "target": "errorCodeAvailability",
+      "file": "vectors/error-code-available-internal-error.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-code-draft-channel-frozen-by-tos",
+      "kind": "policy",
+      "target": "errorCodeAvailability",
+      "file": "vectors/error-code-draft-channel-frozen-by-tos.json",
+      "expected": "reject"
+    },
+    {
+      "id": "error-code-draft-daily-quota-exhausted",
+      "kind": "policy",
+      "target": "errorCodeAvailability",
+      "file": "vectors/error-code-draft-daily-quota-exhausted.json",
+      "expected": "reject"
+    },
+    {
+      "id": "error-code-draft-identity-unavailable",
+      "kind": "policy",
+      "target": "errorCodeAvailability",
+      "file": "vectors/error-code-draft-identity-unavailable.json",
+      "expected": "reject"
+    },
+    {
+      "id": "error-code-unregistered-channel-no-available-identity",
+      "kind": "policy",
+      "target": "errorCodeAvailability",
+      "file": "vectors/error-code-unregistered-channel-no-available-identity.json",
+      "expected": "reject"
+    },
+    {
+      "id": "identity-state-busy",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-busy.json",
+      "expected": "accept"
+    },
+    {
+      "id": "identity-state-cold",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-cold.json",
+      "expected": "accept"
+    },
+    {
+      "id": "identity-state-cooldown",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-cooldown.json",
+      "expected": "accept"
+    },
+    {
+      "id": "identity-state-frozen",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-frozen.json",
+      "expected": "accept"
+    },
+    {
+      "id": "identity-state-rate-limited",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-rate-limited.json",
+      "expected": "accept"
+    },
+    {
+      "id": "identity-state-reserve",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-reserve.json",
+      "expected": "accept"
+    },
+    {
+      "id": "identity-state-unknown-value",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-unknown-value.json",
+      "expected": "reject"
+    },
+    {
+      "id": "identity-state-warm-idle",
+      "kind": "schema",
+      "target": "identityStateEnum",
+      "file": "vectors/identity-state-warm-idle.json",
+      "expected": "accept"
+    },
+    {
+      "id": "sticky-key-components-caller-contains-separator",
+      "kind": "schema",
+      "target": "sessionKeyComponentsSchema",
+      "file": "vectors/sticky-key-components-caller-contains-separator.json",
+      "expected": "reject"
+    },
+    {
+      "id": "sticky-key-components-caller-too-long",
+      "kind": "schema",
+      "target": "sessionKeyComponentsSchema",
+      "file": "vectors/sticky-key-components-caller-too-long.json",
+      "expected": "reject"
+    },
+    {
+      "id": "sticky-key-components-digest-non-hex",
+      "kind": "schema",
+      "target": "sessionKeyComponentsSchema",
+      "file": "vectors/sticky-key-components-digest-non-hex.json",
+      "expected": "reject"
+    },
+    {
+      "id": "sticky-key-components-digest-wrong-length",
+      "kind": "schema",
+      "target": "sessionKeyComponentsSchema",
+      "file": "vectors/sticky-key-components-digest-wrong-length.json",
+      "expected": "reject"
+    },
+    {
+      "id": "sticky-key-components-valid",
+      "kind": "schema",
+      "target": "sessionKeyComponentsSchema",
+      "file": "vectors/sticky-key-components-valid.json",
+      "expected": "accept"
+    },
+    {
+      "id": "sticky-key-parse-wrong-segment-count",
+      "kind": "policy",
+      "target": "stickyKeyRoundtrip",
+      "file": "vectors/sticky-key-parse-wrong-segment-count.json",
+      "expected": "reject"
+    },
+    {
+      "id": "sticky-key-roundtrip-caller-contains-separator",
+      "kind": "policy",
+      "target": "stickyKeyRoundtrip",
+      "file": "vectors/sticky-key-roundtrip-caller-contains-separator.json",
+      "expected": "reject"
+    },
+    {
+      "id": "sticky-key-roundtrip-digest-uppercase-hex",
+      "kind": "policy",
+      "target": "stickyKeyRoundtrip",
+      "file": "vectors/sticky-key-roundtrip-digest-uppercase-hex.json",
+      "expected": "reject"
+    },
+    {
+      "id": "sticky-key-roundtrip-valid",
+      "kind": "policy",
+      "target": "stickyKeyRoundtrip",
+      "file": "vectors/sticky-key-roundtrip-valid.json",
+      "expected": "accept"
+    }
+  ]
+}

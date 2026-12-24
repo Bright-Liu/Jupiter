@@ -1,0 +1,9 @@
+{
+  "id": "error-code-available-internal-error",
+  "kind": "policy",
+  "target": "errorCodeAvailability",
+  "input": {
+    "code": "internal_error"
+  },
+  "expected": "accept"
+}

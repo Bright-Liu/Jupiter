@@ -1,0 +1,9 @@
+{
+  "id": "sticky-key-parse-wrong-segment-count",
+  "kind": "policy",
+  "target": "stickyKeyRoundtrip",
+  "input": {
+    "key": "sticky:newapi-jiujiang"
+  },
+  "expected": "reject"
+}

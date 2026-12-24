@@ -1,0 +1,7 @@
+{
+  "id": "identity-state-unknown-value",
+  "kind": "schema",
+  "target": "identityStateEnum",
+  "input": "archived",
+  "expected": "reject"
+}

@@ -1,0 +1,7 @@
+{
+  "id": "identity-state-frozen",
+  "kind": "schema",
+  "target": "identityStateEnum",
+  "input": "frozen",
+  "expected": "accept"
+}

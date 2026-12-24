@@ -1,0 +1,7 @@
+{
+  "id": "identity-state-cooldown",
+  "kind": "schema",
+  "target": "identityStateEnum",
+  "input": "cooldown",
+  "expected": "accept"
+}

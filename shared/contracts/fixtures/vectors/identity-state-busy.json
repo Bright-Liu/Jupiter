@@ -1,0 +1,7 @@
+{
+  "id": "identity-state-busy",
+  "kind": "schema",
+  "target": "identityStateEnum",
+  "input": "busy",
+  "expected": "accept"
+}

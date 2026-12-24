@@ -1,0 +1,10 @@
+{
+  "id": "sticky-key-roundtrip-caller-contains-separator",
+  "kind": "policy",
+  "target": "stickyKeyRoundtrip",
+  "input": {
+    "caller_id": "bad:caller",
+    "session_digest": "259e44c436f46ac959ceb5f8f82a7a20"
+  },
+  "expected": "reject"
+}

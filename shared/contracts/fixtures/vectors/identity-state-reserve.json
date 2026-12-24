@@ -1,0 +1,7 @@
+{
+  "id": "identity-state-reserve",
+  "kind": "schema",
+  "target": "identityStateEnum",
+  "input": "reserve",
+  "expected": "accept"
+}

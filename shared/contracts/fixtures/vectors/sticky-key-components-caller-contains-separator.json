@@ -1,0 +1,11 @@
+{
+  "id": "sticky-key-components-caller-contains-separator",
+  "kind": "schema",
+  "target": "sessionKeyComponentsSchema",
+  "input": {
+    "callerId": "newapi:jiujiang",
+    "identityId": "agy-pool-001",
+    "sessionDigest": "259e44c436f46ac959ceb5f8f82a7a20"
+  },
+  "expected": "reject"
+}

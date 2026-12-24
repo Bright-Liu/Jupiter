@@ -1,0 +1,7 @@
+{
+  "id": "identity-state-warm-idle",
+  "kind": "schema",
+  "target": "identityStateEnum",
+  "input": "warm_idle",
+  "expected": "accept"
+}

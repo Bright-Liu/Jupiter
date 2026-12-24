@@ -1,0 +1,10 @@
+{
+  "id": "sticky-key-roundtrip-digest-uppercase-hex",
+  "kind": "policy",
+  "target": "stickyKeyRoundtrip",
+  "input": {
+    "caller_id": "newapi-jiujiang",
+    "session_digest": "259E44C436F46AC959CEB5F8F82A7A20"
+  },
+  "expected": "reject"
+}

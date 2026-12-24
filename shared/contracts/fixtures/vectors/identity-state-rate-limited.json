@@ -1,0 +1,7 @@
+{
+  "id": "identity-state-rate-limited",
+  "kind": "schema",
+  "target": "identityStateEnum",
+  "input": "rate_limited",
+  "expected": "accept"
+}

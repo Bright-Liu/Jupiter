@@ -1,0 +1,9 @@
+{
+  "id": "error-code-draft-identity-unavailable",
+  "kind": "policy",
+  "target": "errorCodeAvailability",
+  "input": {
+    "code": "identity_unavailable"
+  },
+  "expected": "reject"
+}

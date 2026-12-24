@@ -1,0 +1,11 @@
+{
+  "id": "sticky-key-components-digest-non-hex",
+  "kind": "schema",
+  "target": "sessionKeyComponentsSchema",
+  "input": {
+    "callerId": "newapi-jiujiang",
+    "identityId": "agy-pool-001",
+    "sessionDigest": "0123456789abcdef0123456789abcdeg"
+  },
+  "expected": "reject"
+}

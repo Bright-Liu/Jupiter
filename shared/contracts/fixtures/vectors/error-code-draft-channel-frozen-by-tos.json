@@ -1,0 +1,9 @@
+{
+  "id": "error-code-draft-channel-frozen-by-tos",
+  "kind": "policy",
+  "target": "errorCodeAvailability",
+  "input": {
+    "code": "channel_frozen_by_tos"
+  },
+  "expected": "reject"
+}

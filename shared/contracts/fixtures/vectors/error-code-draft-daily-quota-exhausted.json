@@ -1,0 +1,9 @@
+{
+  "id": "error-code-draft-daily-quota-exhausted",
+  "kind": "policy",
+  "target": "errorCodeAvailability",
+  "input": {
+    "code": "daily_quota_exhausted"
+  },
+  "expected": "reject"
+}

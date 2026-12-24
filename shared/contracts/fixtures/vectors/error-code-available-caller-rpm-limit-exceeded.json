@@ -1,0 +1,9 @@
+{
+  "id": "error-code-available-caller-rpm-limit-exceeded",
+  "kind": "policy",
+  "target": "errorCodeAvailability",
+  "input": {
+    "code": "caller_rpm_limit_exceeded"
+  },
+  "expected": "accept"
+}

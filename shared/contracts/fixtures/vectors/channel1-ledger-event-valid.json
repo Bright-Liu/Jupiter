@@ -1,0 +1,38 @@
+{
+  "id": "channel1-ledger-event-valid",
+  "kind": "schema",
+  "target": "channel1LedgerEventSchema",
+  "input": {
+    "channel": "channel1",
+    "correlation": {
+      "caller_id": "newapi-console",
+      "correlation_id": "req_c41d7a08",
+      "model": "ge-assistant-query"
+    },
+    "seat": {
+      "identity_id": "assistant-pool-004",
+      "scope": "min-test-0716",
+      "pod": null,
+      "slot": null,
+      "internal_session_id": "ge-sess-0007"
+    },
+    "result": {
+      "status": "failed",
+      "error_class": "caller_rpm_limit_exceeded",
+      "switched_identity": true,
+      "attempt_no": 3,
+      "first_chunk_ms": null,
+      "total_ms": 1180
+    },
+    "time": {
+      "received_at": "2026-12-24T09:30:00+08:00",
+      "started_at": null,
+      "finished_at": "2026-12-24T09:30:01+08:00",
+      "window_reset_at": "2026-12-25T00:00:00+08:00"
+    },
+    "usage": {
+      "query_count": 1
+    }
+  },
+  "expected": "accept"
+}

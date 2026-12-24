@@ -1,0 +1,9 @@
+{
+  "id": "error-code-unregistered-channel-no-available-identity",
+  "kind": "policy",
+  "target": "errorCodeAvailability",
+  "input": {
+    "code": "channel_no_available_identity"
+  },
+  "expected": "reject"
+}
