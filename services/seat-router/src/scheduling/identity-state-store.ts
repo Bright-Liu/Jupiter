@@ -307,6 +307,65 @@ export class IdentityStateStore {
   }
 
   /**
+   * 条件式原子占用（tasks.md 2.2 存储侧）：存活租约数 < maxConcurrency 才占用并返回
+   * `{ ok: true, leaseId }`；已达上限返回 `{ ok: false }` 且不写任何 field。
+   * 与 acquireInflightLease（无读依赖的盲写）不同，本方法带读依赖（数存活租约决定是否
+   * 占用），读改写必须 WATCH/MULTI 乐观锁：WATCH inflight 键 → HGETALL 数 value(过期毫秒)
+   * > nowMs 的存活租约 → ≥ maxConcurrency 时 unwatch 返回 {ok:false} → 未达限才 MULTI
+   * HSET+PEXPIRE EXEC。名额判定与写入落在同一 watch 段内：并发占用者对键的任何写入都会
+   * 打断在飞段的 WATCH（EXEC null 按冲突重试，≤ CAS_MAX_RETRIES 次仍冲突抛错，不静默），
+   * 故「读到未满」与「写入占用」之间不存在可插队的 TOCTOU 窗口，两个副本争抢最后一个
+   * 名额时恰一个成功。不新增 Lua（头注释原子性纪律）。
+   * field 恒为服务端 randomUUID()，绝不接受调用方传入（头注释客户端可控输入红线）；
+   * value=过期毫秒（nowMs+ttlMs），键级 PEXPIRE=ttlMs（与 acquireInflightLease 同形态，
+   * 同一身份的租约 TTL 应保持统一，见头注释「并发租约形态」）。
+   * watch→exec 段经实例级互斥锁串行（同连接重叠调用的 WATCH 失护，见头注释）。
+   * 存活判定与 countInflight 同口径：value > nowMs；损坏 field warn 后不占名额（读侧
+   * 过滤，不做破坏性清理，留给键级 TTL 回收）。
+   */
+  async acquireInflightSlot(
+    identityId: string,
+    maxConcurrency: number,
+    ttlMs: number,
+    nowMs: number = Date.now()
+  ): Promise<{ ok: true; leaseId: string } | { ok: false }> {
+    const key = this.inflightKey(identityId);
+    return this.withWatchLock(async () => {
+      for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+        await this.redis.watch(key);
+        const entries = await this.redis.hgetall(key);
+        let aliveCount = 0;
+        for (const [field, rawExpireAt] of Object.entries(entries)) {
+          const expireAt = hashNumberOrNull(rawExpireAt);
+          if (expireAt === null) {
+            this.logger?.warn(
+              { key, field },
+              'identity inflight lease value unreadable; field not counted'
+            );
+            continue;
+          }
+          if (expireAt > nowMs) aliveCount += 1;
+        }
+        if (aliveCount >= maxConcurrency) {
+          await this.redis.unwatch();
+          return { ok: false };
+        }
+        const leaseId = randomUUID();
+        const execResult = await this.redis
+          .multi()
+          .hset(key, leaseId, String(nowMs + ttlMs))
+          .pexpire(key, ttlMs)
+          .exec();
+        if (execResult === null) continue; // WATCH 被打断：键被并发修改，重试（重读计数）。
+        const execError = execResult.find(([error]) => error !== null)?.[0];
+        if (execError) throw new Error(`inflight slot acquire write failed: ${key}`, { cause: execError });
+        return { ok: true, leaseId };
+      }
+      throw new Error(`inflight slot acquire conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+    });
+  }
+
+  /**
    * 释放并发租约：true = 确有该存活租约且被本调用释放。
    * WATCH 键 → HGET 校验 field 存在且未过期 → 才 MULTI HDEL；过期或不存在返回 false 且
    * 绝不影响其他 field（「旧 Pod 过期租约释放不了新占用」的存储层保证）。幂等：同一
