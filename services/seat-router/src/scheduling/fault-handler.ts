@@ -1,20 +1,15 @@
 import type { IdentityState } from '@jupiter/contracts';
 
+import type { IdentityFaultRecord, IdentityFaultRecordInput } from './breaker-store.js';
 import type { IdentityRepository } from './identity-repository.js';
 import type { IdentityStateEntry, IdentityStateStore } from './identity-state-store.js';
 import type { SchedulingEventRepository } from './scheduling-event-repository.js';
 import type { ClassificationRules, UpstreamErrorKind } from './upstream-error-classifier.js';
 
 /**
- * 上游故障处置器（tasks.md 3.1：429 分类处置）。
+ * 上游故障处置器（tasks.md 3.1：429 分类处置；3.2：403 四分类、双重确认与熔断）。
  *
- * 本任务只实现 `handle429`。403 四类处置（条款冻结、认证两次确认、模型白名单禁用、
- * 人机验证隔离）与熔断联动归 3.2 后续在本类追加 `handle403`；5xx 不进本类（spec：
- * Google 5xx 不换身份、不判用完，只记录上游故障）。扩展点已留好：分类器产出的 403
- * 四类与 server_5xx kind 被 Handle429Classification 的 Extract 收窄挡在类型之外，
- * 调用方把它们传给 handle429 会直接编译失败。
- *
- * 三条 429 处置语义（brief 逐字）：
+ * `handle429` 的三条语义（brief 逐字）：
  * - quota_429 配额类：一次判完。PG 权威标记 quotaExhausted=true 且
  *   cooldownUntil = resetTime ?? now + defaultQuotaCooldownMs（默认 7 天，design D6 兜底），
  *   Redis 状态强制写 cooldown（pod 清空，cooldown 不占槽位），事件 kind=quota_exhausted，
@@ -28,10 +23,37 @@ import type { ClassificationRules, UpstreamErrorKind } from './upstream-error-cl
  * - unknown 未知 429：只追加事件 kind=upstream_unknown_429，返回 'recorded'。
  *   Redis 状态与 PG 一律不动（spec「未知类别只记录不误判」）。
  *
+ * `handle403` 的四类处置语义（brief 逐字）：
+ * - tos_403 条款类：PG tosFrozen=true（持久权威）+ Redis frozen（pod 清空）+
+ *   breakers.freeze('channel:channel2') → 返回 'frozen_channel'。熔断事件
+ *   kind=channel_frozen（actor、correlationId、前后状态由熔断存储落库）。
+ * - auth_403 认证类：scheduling_identity_faults 无记录或 30s 宽限窗外（first_at 锚定）
+ *   → 重置 confirm_count=1 → 'auth_pending'（身份保持可用，等宽限复探）；30s 内第二
+ *   次确认 → confirm_count+1 且 PG enabled=false + Redis frozen → 'auth_isolated'
+ *   （无自动到期，解除走 4.1 人工 API）。
+ * - model_deny_403 模型白名单拒绝：upsert scheduling_model_blocks（until=now+24h）→
+ *   'model_blocked'；身份与通道一律不动（spec：只把该模型对该身份标记不可用）。
+ *   ctx.model 必填（封锁行的键之一），缺省属调用方接线错误，抛错不静默。
+ * - human_verification_403 人机验证：身份隔离 10 分钟——PG 故障行 until=now+10min
+ *   （持久记录）+ Redis rate429 冷却 10 分钟（运行期靠候选过滤的 rate429 规则挡单）；
+ *   24h 窗口内存在**不同身份**的 hv 故障记录（≥1）→ breakers.freeze('pool')（事件
+ *   kind=pool_breaked）→ 'pool_breaked'，否则 'hv_isolated'。
+ * - server_5xx 传进来（防御性入参）→ 'ignored'：不换号、不冻结、无状态迁移、无指标
+ *   （spec 红线：Google 5xx 不算身份问题）。
+ *
+ * 事件 kind 纪律：handle403 只经熔断存储落 channel_frozen / pool_breaked /
+ * channel_restored 三种事件（brief 事件 kind 全集，与 T9 指标白名单断言对齐）；身份级
+ * 处置（认证隔离、模型封锁、hv 隔离）不另造事件 kind，审计落在 PG 持久标记
+ * （tos_frozen/enabled/fault 行/封锁行）与熔断事件。
+ *
+ * 403 依赖注入纪律：faults / breakers / modelBlocks 三个依赖只服务 handle403，均可
+ * 缺省（T7 的 429 构造点不受影响）；对应分类到达而依赖未装配时抛错（接线错误必须
+ * 显式暴露，不做静默降级——静默会让处置失效而派发继续打进已故障身份）。
+ *
  * 指标契约：SchedulingMetrics 归 3.3/T9 交付，本类经注入的 IdentityRejectionMetrics
  * 最小接口消费，缺省（undefined）时跳过。按 brief 处置语义只有 quota 分支递增
- * identity_rejections{reason='429'}；rate_limited 与 unknown 不递增，后续 403 分支将以
- * reason='403' 复用同一接口。
+ * identity_rejections{reason='429'}；rate_limited 与 unknown 不递增。403 四类处置都
+ * 递增 reason='403'（T7 头注释预留的复用点，上游确实拒绝了该身份）；server_5xx 不递增。
  *
  * Redis 状态写入口径（与 state-reconciler 同款）：先 getState 读现值（作事件 beforeState
  * 与代次锚），再 setState 盲写 generation+1。处置写是权威接管——配额/限速处置必须赢过
@@ -104,6 +126,76 @@ export interface IdentityRejectionMetrics {
   incIdentityRejection(identityId: string, reason: '403' | '429'): void;
 }
 
+// ---- 403 处置（tasks.md 3.2）的常量与类型 ----
+
+/** 认证类双重确认的宽限窗口：30 秒，锚定故障行 first_at（brief）。 */
+export const AUTH_CONFIRM_WINDOW_MS = 30_000;
+
+/** 人机验证的单身份隔离时长：10 分钟（design D5）。 */
+export const HV_ISOLATION_MS = 600_000;
+
+/** 人机验证多身份整池熔断的回看窗口：24 小时（design D5）。 */
+export const HV_POOL_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** model_deny_403 的模型封锁兜底时长：24 小时（brief）。 */
+export const DEFAULT_MODEL_BLOCK_MS = 24 * 60 * 60 * 1000;
+
+/** scheduling_identity_faults.fault_class 取值：认证类与人机验证类（两大计数场景）。 */
+export const FAULT_CLASS_AUTH = 'auth_403';
+export const FAULT_CLASS_HUMAN_VERIFICATION = 'human_verification_403';
+
+/**
+ * handle403 接受的分类子集：403 四类 + server_5xx（防御性入参，处置为 ignored）。
+ * 429 两类与 unknown 在类型上进不来：429 归 handle429；未知 403 无处置语义，由调用方
+ * 自行记录。
+ */
+export type Handle403Classification = Extract<
+  UpstreamErrorKind,
+  'tos_403' | 'auth_403' | 'model_deny_403' | 'human_verification_403' | 'server_5xx'
+>;
+
+/** handle403 的处置结果（brief 七元）。 */
+export type Handle403Outcome =
+  | 'frozen_channel'
+  | 'auth_pending'
+  | 'auth_isolated'
+  | 'model_blocked'
+  | 'hv_isolated'
+  | 'pool_breaked'
+  | 'ignored';
+
+/** handle403 的调用上下文：链路关联 ID、审计动作人与当前毫秒（测试注入）。 */
+export interface Handle403Context {
+  correlationId?: string;
+  /** 审计动作人：熔断事件（channel_frozen/pool_breaked）的 actor 字段来源。 */
+  actor?: string;
+  /** 当前毫秒；缺省取 Date.now()，测试注入固定值保证断言稳定。 */
+  nowMs?: number;
+  /** model_deny_403 处置必需：被上游拒绝的模型名（scheduling_model_blocks 的键之一）。 */
+  model?: string;
+}
+
+/** 熔断冻结的最小接口（SchedulingBreakerStore 满足）；条款通道冻结与 hv 整池熔断经它落库并写审计事件。 */
+export interface SchedulingBreakerFreezer {
+  freeze(
+    scope: 'pool' | 'channel:channel2',
+    input: { reasonClass: string; correlationId?: string; actor?: string }
+  ): Promise<void>;
+}
+
+/** 模型封锁写入的最小接口（ModelBlockStore 满足）；model_deny_403 处置经它 upsert 封锁行。 */
+export interface ModelBlockWriter {
+  upsertBlock(identityId: string, model: string, until: Date): Promise<void>;
+}
+
+/** 身份故障计数的最小接口（IdentityFaultRepository 满足）；认证双重确认与 hv 多身份熔断的计数来源。 */
+export interface IdentityFaultStore {
+  findByIdentityAndClass(identityId: string, faultClass: string): Promise<IdentityFaultRecord | null>;
+  record(input: IdentityFaultRecordInput): Promise<void>;
+  /** 窗口内（last_at > sinceMs）有过该类故障、且排除当前身份的不同身份数。 */
+  countDistinctIdentities(faultClass: string, sinceMs: number, excludeIdentityId: string): Promise<number>;
+}
+
 /** 查表取退避阶梯：count 越界取末位；阶梯为空或命中项非法抛配置错误（不静默兜底）。 */
 function backoffLadderMs(ladder: readonly number[], count: number): number {
   const index = Math.min(Math.max(count, 0), ladder.length - 1);
@@ -130,6 +222,10 @@ export class FaultHandler {
   private readonly metrics?: IdentityRejectionMetrics;
   private readonly defaultQuotaCooldownMs: number;
   private readonly rateBackoffLadderMs: readonly number[];
+  private readonly faults?: IdentityFaultStore;
+  private readonly breakers?: SchedulingBreakerFreezer;
+  private readonly modelBlocks?: ModelBlockWriter;
+  private readonly defaultModelBlockMs: number;
 
   constructor(deps: {
     /** pool_identities 数据访问（quota 持久标记的 PG 权威）。 */
@@ -144,6 +240,14 @@ export class FaultHandler {
     defaultQuotaCooldownMs?: number;
     /** 限速退避阶梯（毫秒，按计数索引），默认 DEFAULT_RATE_BACKOFF_LADDER_MS。 */
     rateBackoffLadderMs?: readonly number[];
+    /** 身份故障计数存储，可缺省；auth_403 / human_verification_403 处置必需（缺省时到达即抛错）。 */
+    faults?: IdentityFaultStore;
+    /** 熔断冻结口，可缺省；tos_403 / human_verification_403 处置必需（缺省时到达即抛错）。 */
+    breakers?: SchedulingBreakerFreezer;
+    /** 模型封锁写入口，可缺省；model_deny_403 处置必需（缺省时到达即抛错）。 */
+    modelBlocks?: ModelBlockWriter;
+    /** 模型封锁兜底毫秒，默认 DEFAULT_MODEL_BLOCK_MS；生产可经策略配置覆盖。 */
+    defaultModelBlockMs?: number;
   }) {
     this.identities = deps.identities;
     this.store = deps.store;
@@ -151,6 +255,10 @@ export class FaultHandler {
     this.metrics = deps.metrics;
     this.defaultQuotaCooldownMs = deps.defaultQuotaCooldownMs ?? DEFAULT_QUOTA_COOLDOWN_MS;
     this.rateBackoffLadderMs = deps.rateBackoffLadderMs ?? DEFAULT_RATE_BACKOFF_LADDER_MS;
+    this.faults = deps.faults;
+    this.breakers = deps.breakers;
+    this.modelBlocks = deps.modelBlocks;
+    this.defaultModelBlockMs = deps.defaultModelBlockMs ?? DEFAULT_MODEL_BLOCK_MS;
   }
 
   /** 按 classifyUpstreamError 的 429 判定结果处置一次 429。5xx 与 403 类不进本方法。 */
@@ -254,6 +362,165 @@ export class FaultHandler {
       details: { classification: 'unknown' },
     });
     return 'recorded';
+  }
+
+  /** 按 classifyUpstreamError 的 403 判定结果处置一次 403。429 两类与 unknown 不进本方法；
+   * server_5xx 可传入（防御性），处置为 ignored。 */
+  async handle403(
+    identityId: string,
+    classification: Handle403Classification,
+    ctx: Handle403Context = {}
+  ): Promise<Handle403Outcome> {
+    const nowMs = ctx.nowMs ?? Date.now();
+    if (classification === 'server_5xx') return 'ignored';
+    if (classification === 'tos_403') return this.handleTos403(identityId, ctx, nowMs);
+    if (classification === 'auth_403') return this.handleAuth403(identityId, ctx, nowMs);
+    if (classification === 'model_deny_403') return this.handleModelDeny403(identityId, ctx, nowMs);
+    return this.handleHumanVerification403(identityId, ctx, nowMs);
+  }
+
+  /** 条款类：PG tosFrozen=true（权威）→ Redis frozen（pod 清空）→ 冻结 channel:channel2。 */
+  private async handleTos403(
+    identityId: string,
+    ctx: Handle403Context,
+    nowMs: number
+  ): Promise<Handle403Outcome> {
+    const breakers = this.requireBreakers('tos_403');
+    const updated = await this.identities.update(identityId, { tosFrozen: true });
+    if (updated !== null) {
+      const existing = await this.store.getState(identityId);
+      await this.writeTransition(identityId, existing, 'frozen', { clearPod: true, nowMs });
+    }
+    // PG 查无身份（并发删除）：跳过 Redis 写（防幽灵键），通道冻结照常——熔断是通道级
+    // 保护动作、PG 侧无幽灵键风险，且可经 restore API 恢复。
+    await breakers.freeze('channel:channel2', {
+      reasonClass: 'tos_403',
+      correlationId: ctx.correlationId,
+      actor: ctx.actor,
+    });
+    this.metrics?.incIdentityRejection(identityId, '403');
+    return 'frozen_channel';
+  }
+
+  /** 认证类：30s 宽限（first_at 锚定）内第二次确认才隔离；无记录或窗外重置计数只 pending。 */
+  private async handleAuth403(identityId: string, ctx: Handle403Context, nowMs: number): Promise<Handle403Outcome> {
+    const faults = this.requireFaults('auth_403');
+    const existing = await faults.findByIdentityAndClass(identityId, FAULT_CLASS_AUTH);
+    const inWindow = existing !== null && nowMs - existing.firstAt.getTime() <= AUTH_CONFIRM_WINDOW_MS;
+    const now = new Date(nowMs);
+
+    // 无记录或宽限窗外：重置计数为 1（first_at 锚点重启），身份保持可用，等宽限复探。
+    if (!inWindow) {
+      await faults.record({
+        identityId,
+        faultClass: FAULT_CLASS_AUTH,
+        confirmCount: 1,
+        firstAt: now,
+        lastAt: now,
+        until: null,
+      });
+      return 'auth_pending';
+    }
+
+    // 宽限窗口内第二次确认：隔离。enabled=false 是持久权威（候选过滤与 reconciler 都读它），
+    // Redis frozen 是运行期视图；until 不设（无自动到期，解除走 4.1 人工 API）。
+    await faults.record({
+      identityId,
+      faultClass: FAULT_CLASS_AUTH,
+      confirmCount: existing.confirmCount + 1,
+      firstAt: existing.firstAt,
+      lastAt: now,
+      until: null,
+    });
+    const updated = await this.identities.update(identityId, { enabled: false });
+    if (updated !== null) {
+      const state = await this.store.getState(identityId);
+      await this.writeTransition(identityId, state, 'frozen', { clearPod: true, nowMs });
+    }
+    this.metrics?.incIdentityRejection(identityId, '403');
+    return 'auth_isolated';
+  }
+
+  /** 模型白名单拒绝：只 upsert 模型封锁（until=now+24h），身份与通道一律不动。 */
+  private async handleModelDeny403(
+    identityId: string,
+    ctx: Handle403Context,
+    nowMs: number
+  ): Promise<Handle403Outcome> {
+    if (ctx.model === undefined || ctx.model.length === 0) {
+      throw new Error('handle403 model_deny_403 requires ctx.model (scheduling_model_blocks key)');
+    }
+    const modelBlocks = this.requireModelBlocks('model_deny_403');
+    await modelBlocks.upsertBlock(identityId, ctx.model, new Date(nowMs + this.defaultModelBlockMs));
+    this.metrics?.incIdentityRejection(identityId, '403');
+    return 'model_blocked';
+  }
+
+  /**
+   * 人机验证：身份隔离 10 分钟（故障行 until + Redis rate429 冷却 10 分钟，运行期由候选
+   * 过滤的 rate429 规则挡单）；24h 内已有**不同身份**触发过 hv → 整池熔断并返回
+   * pool_breaked（隔离动作本身已先行完成）。
+   */
+  private async handleHumanVerification403(
+    identityId: string,
+    ctx: Handle403Context,
+    nowMs: number
+  ): Promise<Handle403Outcome> {
+    // 依赖先全部校验（fail-fast）：隔离动作已落库后再发现熔断口未装配，会留下半截处置。
+    const faults = this.requireFaults('human_verification_403');
+    const breakers = this.requireBreakers('human_verification_403');
+    const existing = await faults.findByIdentityAndClass(identityId, FAULT_CLASS_HUMAN_VERIFICATION);
+    const now = new Date(nowMs);
+    // 故障行累计：confirm_count 递增（hv 无双重确认，计数只作审计），first_at 保留首次。
+    await faults.record({
+      identityId,
+      faultClass: FAULT_CLASS_HUMAN_VERIFICATION,
+      confirmCount: (existing?.confirmCount ?? 0) + 1,
+      firstAt: existing?.firstAt ?? now,
+      lastAt: now,
+      until: new Date(nowMs + HV_ISOLATION_MS),
+    });
+    // rate429 冷却 10 分钟 = 运行期隔离；候选过滤的 rate429 规则按 cooldownUntilMs > now 排除。
+    await this.store.setRate429Cooldown(identityId, nowMs + HV_ISOLATION_MS, nowMs);
+    this.metrics?.incIdentityRejection(identityId, '403');
+
+    // 整池熔断判定：24h 窗口内排除当前身份后仍有 hv 触发者（≥1 个不同身份）。
+    const otherCount = await faults.countDistinctIdentities(
+      FAULT_CLASS_HUMAN_VERIFICATION,
+      nowMs - HV_POOL_WINDOW_MS,
+      identityId
+    );
+    if (otherCount >= 1) {
+      await breakers.freeze('pool', {
+        reasonClass: 'human_verification_403',
+        correlationId: ctx.correlationId,
+        actor: ctx.actor,
+      });
+      return 'pool_breaked';
+    }
+    return 'hv_isolated';
+  }
+
+  /** 403 依赖缺省防御：对应分类到达而依赖未装配属接线错误，抛错显式暴露（不做静默降级）。 */
+  private requireFaults(classification: 'auth_403' | 'human_verification_403'): IdentityFaultStore {
+    if (this.faults === undefined) {
+      throw new Error(`FaultHandler missing faults dependency required for ${classification}`);
+    }
+    return this.faults;
+  }
+
+  private requireBreakers(classification: 'tos_403' | 'human_verification_403'): SchedulingBreakerFreezer {
+    if (this.breakers === undefined) {
+      throw new Error(`FaultHandler missing breakers dependency required for ${classification}`);
+    }
+    return this.breakers;
+  }
+
+  private requireModelBlocks(classification: 'model_deny_403'): ModelBlockWriter {
+    if (this.modelBlocks === undefined) {
+      throw new Error(`FaultHandler missing modelBlocks dependency required for ${classification}`);
+    }
+    return this.modelBlocks;
   }
 
   /**
