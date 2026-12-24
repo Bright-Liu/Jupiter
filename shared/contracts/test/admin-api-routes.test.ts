@@ -227,9 +227,11 @@ describe('OpenAPI 文档自身质量', () => {
     }
   });
 
-  it('openapi 目录下除本文件外无其他待维护文档', () => {
+  it('openapi 目录下的待维护文档恰为 admin-api.yaml 与 ledger-api.yaml 两个（多或少都失败）', () => {
     const dir = fileURLToPath(new URL('../openapi/', import.meta.url));
-    const files = readdirSync(dir).filter((name) => name.endsWith('.yaml') || name.endsWith('.yml'));
-    expect(files).toContain('admin-api.yaml');
+    const files = readdirSync(dir)
+      .filter((name) => name.endsWith('.yaml') || name.endsWith('.yml'))
+      .sort();
+    expect(files).toEqual(['admin-api.yaml', 'ledger-api.yaml']);
   });
 });
