@@ -60,6 +60,15 @@ function capacityConfigPatchAssignments(
       throw new Error(`capacity config put rejected: field '${key}' is not whitelisted`);
     }
     const column: string = CONFIG_PATCH_COLUMNS[key as keyof typeof CONFIG_PATCH_COLUMNS];
+    // SQL NULL ≠ jsonb null（防回归）：daily_pool 是 NOT NULL 的 jsonb，业务语义上的
+    // 「未设置」（E8 校准前）指 jsonb null 字面量，即列默认 'null'::jsonb。JS null 直接
+    // 绑定参数时 pg 发送的是 SQL NULL，插入与冲突更新两条路径都会撞 23502 not-null
+    // violation。这里把 null/undefined 转成字符串 'null'，库层按上下文推断的 jsonb
+    // 参数类型把它解析回 JSON null；非空对象值由 pg 自动 JSON.stringify，无需处理。
+    if (column === 'daily_pool' && (value === null || value === undefined)) {
+      assignments.push([column, 'null'] as const);
+      continue;
+    }
     assignments.push([column, value] as const);
   }
   if (assignments.length === 0) {
@@ -119,6 +128,8 @@ function toConfig(row: ConfigRow): CapacityConfigRecord {
  * put 用单条 INSERT ... ON CONFLICT 原子 upsert（镜像 PolicyRepository）：首次插入走
  * 库层各列默认值与 version 默认值 1，冲突时未提供 patch 的列保持原值、version 由数据库
  * 在原行上自增，不做应用层读-改-写，无并发丢失更新窗口。
+ * dailyPool 传 null（或 undefined）写入的是 jsonb null 字面量（「未设置」语义），
+ * 不是 SQL NULL：daily_pool 列 NOT NULL，直接绑定 JS null 会撞 23502（见白名单映射处注释）。
  * 不提供 delete：全局配置行始终存在（put 过之后），回退语义归应用层。
  */
 export class CapacityConfigRepository {

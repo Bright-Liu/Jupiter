@@ -242,9 +242,22 @@ describe('capacity-repositories (seat_control)', () => {
       expect((await configs.get())?.dailyPool).toEqual(dailyPool);
 
       // 显式写回 null：回到「E8 校准前未设置」形态。
+      // 本段守护「SQL NULL ≠ jsonb null」缺陷（fix round 1）：daily_pool 列 NOT NULL，
+      // 若仓库层把 JS null 直接绑定参数，pg 发送 SQL NULL，这里的 put 会撞 23502
+      // not-null violation；仓库层必须把 null 转成字符串 'null'（jsonb null 字面量）再绑定。
       const cleared = await configs.put({ dailyPool: null }, 'admin-1');
       expect(cleared.dailyPool).toBeNull();
       expect((await configs.get())?.dailyPool).toBeNull();
+
+      // 落库形态精断言：daily_pool 持有 jsonb null 字面量而非 SQL NULL。
+      // SQL NULL 会让 IS NOT NULL 为 false、与 'null'::jsonb 相等为 NULL；
+      // 只有 jsonb null 字面量能让两个断言同时为 true（JS 层 toEqual(null) 区分不了两者）。
+      const stored = await admin.query<{ v: boolean; isJsonNull: boolean }>(
+        `SELECT daily_pool IS NOT NULL AS v, daily_pool = 'null'::jsonb AS "isJsonNull"
+         FROM seat_control.capacity_config WHERE config_key = 'global'`
+      );
+      expect(stored.rows[0]?.v).toBe(true);
+      expect(stored.rows[0]?.isJsonNull).toBe(true);
     });
 
     it('rejects an empty patch and non-whitelisted fields', async () => {
