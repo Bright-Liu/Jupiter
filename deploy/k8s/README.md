@@ -198,9 +198,9 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 - seat-agent：terminationGracePeriodSeconds 360s + preStop 延迟 10s
   （服务侧 SIGTERM 排空未接线，覆盖单回合上限 300s，见 seat-agent.yaml 注释）。
 - 网络：network-policies.yaml 做 default-deny ingress + 按调用关系放行
-  （web-console→router:3000、web-console→ledger:3100、router/ledger/migrate
-  →PG:5432、router→redis:6379、router→agent:8790）；只隔离 ingress、不隔离
-  egress 的原因与 New API/adapter 待补规则见该文件头注释。
+  （web-console→router:3000、web-console→ledger:3100、web-console→adapter:3000、
+  router/ledger/migrate→PG:5432、router→redis:6379、router→agent:8790）；
+  只隔离 ingress、不隔离 egress 的原因与 New API 待补规则见该文件头注释。
 
 真机验证清单（本机无法验证，现场 apply 后逐项确认）：
 
@@ -242,9 +242,9 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 7. 安全基线本轮新增项全部未真机验证：readOnlyRootFilesystem（含 migrate Job
    的 HOME=/tmp 兜底、nginx /tmp 依赖）、PG uid 70 运行、Redis requirepass 与
    带密码探针、seat-agent 360s 宽限 + preStop，清单见「安全基线」节。
-8. NetworkPolicy 未真机验证：CNI 是否执行策略、放行关系是否与实际调用方一致、
-   New API（E6 在途）与 assistant-adapter（p0/adapter-deploy 在途）的来源
-   放行待补。
+8. NetworkPolicy 未真机验证：CNI 是否执行策略、放行关系是否与实际调用方一致；
+   New API（E6 在途）与 assistant-adapter 不同命名空间的来源放行待补
+   （adapter 同命名空间的放行规则已随模板提供）。
 
 ## 边界与遗留
 
