@@ -1,0 +1,137 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { Pool } from 'pg';
+
+import { createShutdownRunner, registerShutdownSignals } from '../../src/server.js';
+import type { ShutdownComponents } from '../../src/server.js';
+
+/**
+ * 优雅停机单测：不拉真实端口与真实存储，全部用注入桩。
+ * 覆盖关停顺序（app → 两条 Redis → pool）、单条 Redis quit 失败不阻断、
+ * 幂等（二次调用不重复执行）与 SIGTERM/SIGINT 信号挂载（触发一次、自摘监听）。
+ */
+
+interface Harness {
+  components: ShutdownComponents;
+  /** 各桩被调用的先后顺序，供顺序断言。 */
+  calls: string[];
+  /** 关停过程中的 warn 日志（Redis quit 失败路径断言用）。 */
+  warn: ReturnType<typeof vi.fn>;
+}
+
+/** 组装注入桩：默认全部成功；failAdmissionRedisQuit 让准入 Redis 的 quit 抛错（连接已坏形态）。 */
+function makeHarness(options: { failAdmissionRedisQuit?: boolean } = {}): Harness {
+  const calls: string[] = [];
+  const warn = vi.fn();
+  const components: ShutdownComponents = {
+    app: {
+      close: async () => {
+        calls.push('app.close');
+      },
+    },
+    admissionRedis: {
+      quit: async () => {
+        if (options.failAdmissionRedisQuit) throw new Error('connection broken');
+        calls.push('admission-redis.quit');
+        return 'OK';
+      },
+      disconnect: () => {
+        calls.push('admission-redis.disconnect');
+      },
+    },
+    capacityRedis: {
+      quit: async () => {
+        calls.push('capacity-redis.quit');
+        return 'OK';
+      },
+      disconnect: () => {
+        calls.push('capacity-redis.disconnect');
+      },
+    },
+    pool: {
+      end: async () => {
+        calls.push('pool.end');
+      },
+    } as unknown as Pool,
+    logger: { warn },
+  };
+  return { components, calls, warn };
+}
+
+describe('createShutdownRunner', () => {
+  it('shuts down in order: app close, admission redis, capacity redis, pool end', async () => {
+    const { components, calls } = makeHarness();
+
+    await createShutdownRunner(components)();
+
+    expect(calls).toEqual(['app.close', 'admission-redis.quit', 'capacity-redis.quit', 'pool.end']);
+  });
+
+  it('continues shutdown when a redis quit rejects: warns, disconnects, then closes the rest', async () => {
+    const { components, calls, warn } = makeHarness({ failAdmissionRedisQuit: true });
+
+    await expect(createShutdownRunner(components)()).resolves.toBeUndefined();
+
+    expect(calls).toEqual([
+      'app.close',
+      'admission-redis.disconnect',
+      'capacity-redis.quit',
+      'pool.end',
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({ err: expect.any(Error) });
+  });
+
+  it('is idempotent: a second call performs nothing', async () => {
+    const { components, calls } = makeHarness();
+    const runShutdown = createShutdownRunner(components);
+
+    await runShutdown();
+    await runShutdown();
+
+    expect(calls).toEqual(['app.close', 'admission-redis.quit', 'capacity-redis.quit', 'pool.end']);
+  });
+});
+
+describe('registerShutdownSignals', () => {
+  /** 每个用例结束后解挂本用例注册的信号监听，避免污染同进程其他用例。 */
+  const disposers: Array<() => void> = [];
+  afterEach(() => {
+    for (const dispose of disposers.splice(0)) dispose();
+  });
+
+  it('triggers the shutdown sequence exactly once on SIGTERM and unhooks itself', () => {
+    const before = process.listenerCount('SIGTERM');
+    const shutdown = vi.fn(() => Promise.resolve());
+    disposers.push(registerShutdownSignals(shutdown));
+    expect(process.listenerCount('SIGTERM')).toBe(before + 1);
+
+    process.emit('SIGTERM');
+    expect(process.listenerCount('SIGTERM')).toBe(before);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+
+    // 自摘监听：再次 SIGTERM 不再进入关停序列
+    process.emit('SIGTERM');
+    expect(shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes SIGINT to the same shutdown sequence', () => {
+    const shutdown = vi.fn(() => Promise.resolve());
+    disposers.push(registerShutdownSignals(shutdown));
+
+    process.emit('SIGINT');
+
+    expect(shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the real idempotent sequence once when SIGTERM arrives', async () => {
+    const { components, calls } = makeHarness();
+    disposers.push(registerShutdownSignals(createShutdownRunner(components)));
+
+    process.emit('SIGTERM');
+    // setImmediate 等 runShutdown 的 await 链排空
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(calls).toEqual(['app.close', 'admission-redis.quit', 'capacity-redis.quit', 'pool.end']);
+  });
+});

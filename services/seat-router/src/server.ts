@@ -1,3 +1,8 @@
+import { pathToFileURL } from 'node:url';
+
+import type { FastifyInstance } from 'fastify';
+import type { Pool } from 'pg';
+
 import { createAdmissionRedis } from './admission/redis.js';
 import { ConcurrencyLimiter } from './admission/concurrency-limiter.js';
 import { attachLeaseReleaseHooks, createAdmissionHook } from './admission/pipeline.js';
@@ -12,7 +17,7 @@ import { CallerRepository } from './callers/caller-repository.js';
 import { ApiKeyRepository } from './callers/key-repository.js';
 import { CallerService } from './callers/service.js';
 import { ConfigError, loadConfig } from './config.js';
-import { createDb } from './db/client.js';
+import { closeDb, createDb } from './db/client.js';
 import type { HealthCheckers } from './health/routes.js';
 import { ServiceMetrics } from './observability/metrics.js';
 import { createPinoLogger } from './observability/redact.js';
@@ -25,9 +30,92 @@ import { registerModelsRoutes } from './routes/models.js';
  * 可观测装配（Task 8）：pino 结构化日志（redact.ts 脱敏管道）、/health/live、/health/ready
  * （SELECT 1 与 PING 各 1 秒超时）、/metrics（注册表内三个 jupiter_ 指标 + 请求日志）。
  * /metrics 不要求接入方 APIKey，但只允许内网管理面访问，由部署侧网络策略限制（Task 10 文档复述）。
+ *
+ * 优雅停机：SIGTERM/SIGINT 挂同一关停序列，顺序 app.close()（停收新请求、等在途完成）
+ * → 两条 Redis 逐个 quit → closeDb(pool)，与 seat-ledger 的 server.ts 范式一致。
+ * 序列由 createShutdownRunner 生成并内置幂等保护，信号挂载由 registerShutdownSignals
+ * 负责（触发后自摘监听防重入）；两者独立导出，单测用注入桩覆盖（graceful-shutdown.test.ts）。
  */
-try {
-  const config = loadConfig(process.env);
+
+/** 关停所需的日志最小结构面（pino Logger 结构性满足，测试可注入桩）。 */
+export interface ShutdownLogger {
+  warn: (fields: Record<string, unknown>, message: string) => void;
+}
+
+/** 关停所需的 Redis 最小结构面（AdmissionRedis 结构性满足，测试可注入桩）。 */
+export interface ShutdownRedis {
+  quit(): Promise<unknown>;
+  disconnect(): void;
+}
+
+/** 优雅关停所需组件：HTTP 应用、准入与 capacity 两条 Redis 连接、数据库连接池。 */
+export interface ShutdownComponents {
+  app: Pick<FastifyInstance, 'close'>;
+  /** 准入 Redis（调度 store、RPM 限制器与并发限制器共用的那条连接）。 */
+  admissionRedis: ShutdownRedis;
+  /** 容量管理面专用 Redis（一 store 一连接装配约定的第二条连接）。 */
+  capacityRedis: ShutdownRedis;
+  pool: Pool;
+  logger: ShutdownLogger;
+}
+
+/**
+ * 创建幂等的关停序列（runShutdown）。
+ *
+ * 顺序：app.close() → 准入 Redis quit → capacity Redis quit → closeDb(pool)
+ * （db/client.ts 现成的池关闭函数：等在途查询结束、关闭全部空闲连接）。
+ * app.close() 停收新请求并等在途请求自然完成；这里不设在途等待上限，兜底交给
+ * 容器运行时：k8s 默认 terminationGracePeriodSeconds=30s，宽限期到点 SIGKILL 强杀。
+ * 需要更长排空窗口时在部署清单调大宽限期，不在本服务代码内实现。
+ *
+ * 单条 Redis quit 失败（连接已坏时 ioredis 会拒绝 quit）只记 warn 并立即
+ * disconnect，不阻断后续组件关停。幂等：stopped 标志保证重复调用（双信号、
+ * 信号与外部调用并发）只走一次，避免 app.close() 二次执行 reject 成 unhandled。
+ */
+export function createShutdownRunner(components: ShutdownComponents): () => Promise<void> {
+  let stopped = false;
+  const runShutdown = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
+    await components.app.close();
+    await closeRedisGracefully(components.admissionRedis, components.logger);
+    await closeRedisGracefully(components.capacityRedis, components.logger);
+    await closeDb(components.pool);
+  };
+  return runShutdown;
+}
+
+/** 单条 Redis 的尽力关闭：quit 失败记 warn 并立即断开，不向调用方抛错。 */
+async function closeRedisGracefully(redis: ShutdownRedis, logger: ShutdownLogger): Promise<void> {
+  try {
+    await redis.quit();
+  } catch (error) {
+    logger.warn({ err: error }, 'redis graceful quit failed, disconnecting');
+    redis.disconnect();
+  }
+}
+
+/**
+ * SIGTERM/SIGINT 挂同一关停序列；触发后自摘监听防重入（与 seat-ledger 一致）。
+ * 返回解挂函数，测试用例结束后清理监听，避免污染同进程的其他用例。
+ */
+export function registerShutdownSignals(runShutdown: () => Promise<void>): () => void {
+  const onSignal = (): void => {
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
+    void runShutdown();
+  };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+  return () => {
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
+  };
+}
+
+/** 启动 seat-router：装配依赖、监听端口并挂优雅停机信号。配置错误向上抛给入口 catch。 */
+export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const config = loadConfig(env);
   const logger = createPinoLogger();
   const metrics = new ServiceMetrics();
   const pool = await createDb({ databaseUrl: config.databaseUrl }, logger);
@@ -95,11 +183,26 @@ try {
     admission: createAdmissionHook({ callerAuth, rpmLimiter, concurrency, metrics }),
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
-} catch (error) {
-  if (error instanceof ConfigError) {
-    console.error(`seat-router 启动失败: ${error.message}`);
-  } else {
-    console.error('seat-router 启动失败', error);
-  }
-  process.exit(1);
+
+  const runShutdown = createShutdownRunner({
+    app,
+    admissionRedis: redis,
+    capacityRedis,
+    pool,
+    logger,
+  });
+  registerShutdownSignals(runShutdown);
+}
+
+// 入口守卫：只有 node dist/server.js 直接运行本文件时才启动服务；被单测 import 时
+// 跳过，使关停序列能用注入桩单测（vitest import 本文件不会加载配置、不监听真实端口）。
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startServer().catch((error: unknown) => {
+    if (error instanceof ConfigError) {
+      console.error(`seat-router 启动失败: ${error.message}`);
+    } else {
+      console.error('seat-router 启动失败', error);
+    }
+    process.exit(1);
+  });
 }
