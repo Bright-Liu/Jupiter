@@ -1,0 +1,14 @@
+# BuildKit 按 <Dockerfile 名>.dockerignore 自动加载本文件（仅作用于用本 Dockerfile
+# 的构建），把仓库根 context 裁剪到 COPY 实际需要的路径。
+# node_modules、dist、test、fixtures 及仓库其余内容都不在白名单，不进上下文。
+**
+!services/assistant-adapter/package.json
+!services/assistant-adapter/package-lock.json
+!services/assistant-adapter/tsconfig.json
+!services/assistant-adapter/src/**
+!shared/contracts/package.json
+!shared/contracts/tsconfig.json
+!shared/contracts/src/**
+!shared/admission/package.json
+!shared/admission/tsconfig.json
+!shared/admission/src/**
