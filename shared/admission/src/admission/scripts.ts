@@ -2,7 +2,9 @@
  * 准入 Lua 脚本常量（design.md §6「Redis 滑动窗口与并发租约」）。
  *
  * 本文件是运行时正本（自 seat-router 服务原 src/admission 下三个 .lua 脚本文件逐字内联，
- * 锚定提交 cbe6052，test/lua-scripts.test.ts 用 git show 逐字节比对防转写漂移）：
+ * test/lua-scripts.test.ts 用库内正本夹具 test/fixtures/admission-scripts/*.lua 逐字节
+ * 比对防转写漂移；夹具内容取自提交 74369f8——最初的锚定提交 cbe6052 因 rebase 已不在
+ * 历史中，夹具是其内容的固化替代，改脚本语义时先更新夹具并走 OpenSpec 变更）：
  * - RPM_SCRIPT   ← scripts/rpm.lua（RPM 滑动窗口，注册为 rpmConsume）
  * - CONCURRENCY_SCRIPT   ← scripts/concurrency.lua（并发租约准入，注册为 concurrencyAcquire）
  * - CONCURRENCY_RENEW_SCRIPT ← scripts/concurrency-renew.lua（租约续期，注册为 concurrencyRenew）
