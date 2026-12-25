@@ -12,6 +12,7 @@ linux/amd64。镜像在 arm64 构建机上交叉构建，全部走占位符，�
 | `seat-agent.yaml` | 坐席执行面：Secret + Deployment(1 副本起步，initContainer 灌 agy-shell 运行树) |
 | `web-console.yaml` | 管理控制台：nginx ConfigMap + Deployment(2 副本) + Service |
 | `postgres-redis-incluster.yaml` | ⚠️ 仅试点：in-cluster PG/Redis（StatefulSet + PVC） |
+| `network-policies.yaml` | 网络策略：default-deny ingress + 按调用关系放行（见「安全基线」节） |
 
 主路径是现场提供 PG 16 与 Redis 7；`postgres-redis-incluster.yaml` 只在现场
 没有现成实例时用于试点（单副本、无备份，见该文件头横幅）。
@@ -52,6 +53,13 @@ deploy/scripts/buildx-push.sh web-console
 3. 替换各 Secret 占位值后 `kubectl apply -f seat-router.yaml seat-ledger.yaml
    seat-agent.yaml web-console.yaml`（或先只 apply 到 Secret/ConfigMap 层，
    Deployment 后置——见下一步）。
+4. Redis 密码一致性：in-cluster 试点时，`postgres-redis-incluster.yaml` 里
+   `redis-incluster-secret` 的 `REDIS_PASSWORD` 与 seat-router Secret
+   `REDIS_URL` 的密码段（`redis://:<REDIS_PASSWORD>@...`）必须是同一个值；
+   Redis 用该密码开 requirepass，对不上则 seat-router 连不上 Redis
+   （/health/ready 一直 503）。
+5. `kubectl apply -f network-policies.yaml`（可与其他文件一起 apply；
+   放行关系与 New API/adapter 的待补规则见文件头注释）。
 
 `--validate=false` 说明：本目录模板未经 schema 校验器（APIServer dry-run）
 验证过的字段以源码事实核对过；现场 apply 前建议先
@@ -63,11 +71,15 @@ deploy/scripts/buildx-push.sh web-console
 
 ```bash
 kubectl run pg-check -n <NAMESPACE> --rm -it --restart=Never \
+  --labels=app.kubernetes.io/name=seat-router \
   --image=postgres:16-alpine -- \
   psql "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>" -c 'select 1'
 ```
 
 期望输出一行包含 `1`；超时或拒绝即现场网络/账号问题，先解决再继续。
+`--labels` 不能省：network-policies.yaml 对 PG 做了 default-deny ingress，
+只放行带 seat-router 等标签的来源 Pod，无标签临时 Pod 会被拦（表现正好是
+连接超时，别误判成网络故障）。
 
 ### 第 3 步：迁移（seat-router）
 
@@ -77,10 +89,11 @@ kubectl run pg-check -n <NAMESPACE> --rm -it --restart=Never \
 2. `kubectl -n <NAMESPACE> wait --for=condition=complete job/seat-router-migrate
    --timeout=300s`，期望 `condition met`；失败用
    `kubectl -n <NAMESPACE> logs job/seat-router-migrate` 看原因。
-3. Job 成功后再让 seat-router Deployment 生效（如上一步只 apply 了配置层，
-   此时再 apply 一次完整文件；或保持文件内 Deployment 一起 apply 并依赖
-   readiness 探针挡流量——`/health/ready` 在表未迁移时会失败，但 2 副本
-   滚动期仍建议 Job 先行）。
+3. 迁移 Job 成功后再 apply Deployment（如上一步只 apply 了配置层，此时再
+   apply 一次完整文件）。注意：`/health/ready` 只做 PG `SELECT 1` 与 Redis
+   `PING`，不含迁移状态检查（shared/admission/src/health/routes.ts），探针
+   挡不住「库通了但表还没建」的实例——所以顺序必须是「迁移 Job 成功 → 再
+   apply Deployment」，不能反过来。
 
 seat-ledger 不需要 Job：`startLedgerServer` 启动时自动跑迁移。代价是
 Deployment 必须维持 1 副本（多副本并发迁移未验证，模板注释已标注）。
@@ -139,6 +152,7 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 | `<GIT_SHA>` | 五个 workload 文件 | 第 0 步构建输出的 HEAD 短 sha |
 | `<DB_USER>` / `<DB_PASSWORD>` / `<PG_HOST>` / `<PG_PORT>` / `<DB_NAME>` | seat-router.yaml、seat-ledger.yaml | 现场 PG 账号与地址；in-cluster 试点见 `postgres-redis-incluster.yaml` 尾注 |
 | `<REDIS_HOST>` / `<REDIS_PORT>` | seat-router.yaml | 现场 Redis 地址 |
+| `<REDIS_PASSWORD>` | postgres-redis-incluster.yaml、seat-router.yaml | Redis 口令；in-cluster 试点时两处必须同值（redis-incluster-secret 与 REDIS_URL 密码段），见第 1 步第 4 项 |
 | `<ADMIN_TOKENS_COMMA_SEPARATED>` / `<OPS_TOKENS_COMMA_SEPARATED>` | seat-router.yaml、seat-ledger.yaml | 管理/运维令牌，逗号分隔，至少一组；生成方式现场定（如 `openssl rand -hex 24`） |
 | `<PROXY_CIDRS_E_G_10_42_0_0_16>` | seat-router.yaml | 信任的代理网段（nginx/ingress 侧）；无代理链路时留空字符串 |
 | `<AGENT_SERVICE_TOKEN>` | seat-agent.yaml | router → agent 服务间令牌；不设则 agent 强制 127.0.0.1 监听、探针全挂 |
@@ -154,8 +168,54 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 - 共库不同 schema：seat-router 用 `seat_control`，seat-ledger 用 `seat_ledger`。
 - 连接串用 `?schema=<schema>` 传给 node-pg-migrate 与服务（pg 客户端
   search_path）。
+- Redis 连接串必须带密码段（`redis://:<REDIS_PASSWORD>@host:port/0`）：
+  in-cluster Redis 以 requirepass 启动，并以 noeviction 运行（承载限流计数与
+  并发租约，禁止淘汰；内存写满时写入报错、服务侧 fail closed，属预期语义）。
 - in-cluster 试点时 postgres 首启自建 `jupiter` 库与用户；两个 schema 由各自
   迁移创建。
+
+## 安全基线
+
+本目录全部 workload 已按 P0 加固基线配置：
+
+- Pod 级：六个 workload（router/ledger/agent/console Deployment、PG/Redis
+  StatefulSet、migrate Job）都不挂 ServiceAccount token
+  （automountServiceAccountToken: false，均不访问 k8s API）；seccompProfile
+  统一 RuntimeDefault（容器运行时默认 profile）。
+- 容器级（seat-router、seat-ledger、seat-agent 含 initContainer、migrate Job、
+  web-console）：allowPrivilegeEscalation: false、capabilities 全部 drop、
+  readOnlyRootFilesystem: true。临时文件走 emptyDir 挂载的 /tmp；web-console
+  依赖 nginx-unprivileged 官方镜像「pid 与 *_temp_path 均在 /tmp」的默认配置。
+- PG/Redis 官方镜像保守处理：只加 token 关闭、seccomp、禁止提权三项；不加
+  readOnlyRootFilesystem 与 drop ALL（官方 entrypoint 与数据目录初始化依赖
+  完整文件操作），注释已标注「待真机验证后再收紧」。PG 以 uid/gid 70（alpine
+  镜像 postgres 用户）运行，fsGroup 保持数据卷可用。
+- Redis：requirepass（redis-incluster-secret 的 REDIS_PASSWORD）、
+  maxmemory 200mb（低于 256Mi limit）、noeviction（限流/租约键禁止淘汰，
+  语义见 postgres-redis-incluster.yaml 注释）。
+- seat-agent：terminationGracePeriodSeconds 360s + preStop 延迟 10s
+  （服务侧 SIGTERM 排空未接线，覆盖单回合上限 300s，见 seat-agent.yaml 注释）。
+- 网络：network-policies.yaml 做 default-deny ingress + 按调用关系放行
+  （web-console→router:3000、web-console→ledger:3100、router/ledger/migrate
+  →PG:5432、router→redis:6379、router→agent:8790）；只隔离 ingress、不隔离
+  egress 的原因与 New API/adapter 待补规则见该文件头注释。
+
+真机验证清单（本机无法验证，现场 apply 后逐项确认）：
+
+1. readOnlyRootFilesystem：四个 Node 服务正常启动；迁移 Job 正常完成
+   （npm 日志/缓存已用 HOME=/tmp 兜底，仍失败先查 npm 写路径）。
+2. web-console 只读根文件系统下正常响应（官方镜像默认 pid/temp 在 /tmp；
+   若日志报 `mkdir() "/var/cache/nginx/..." failed (30: Read-only file
+   system)`，按 nginx-unprivileged 官方 README 把 nginx.conf 的临时路径迁 /tmp）。
+3. Redis 带密码就绪探针通过（NOAUTH 会直接 NotReady）；seat-router
+   /health/ready 返回 200。
+4. PG 以 uid 70 运行：首启 initdb、迁移、读写正常（本模板从首版即设定；
+   若现场已有以 root 写入的历史数据卷，先 chown 再启动）。
+5. NetworkPolicy 生效性：确认集群 CNI 执行 NetworkPolicy（flannel 裸装不执行，
+   apply 不报错但一切照旧）；冒烟核对两件事——web-console 反代 /admin/v1 应通，
+   无标签临时 Pod 打 seat-router:3000 应不通。
+6. seat-agent 滚动更新：旧 Pod 在 preStop 睡满 10s 后才收 SIGTERM，在跑回合
+   不被 360s 宽限之外的路径打断。
 
 ## 验证状态（如实标注，未实测不得冒充已验证）
 
@@ -177,10 +237,23 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 4. seat-ledger 多副本并发迁移未验证，副本固定 1。
 5. web-console 镜像未本机构建（依赖根锁文件合并对齐后再构建，见风险注记）。
 6. 资源 requests/limits 全部是保守初值，待真机压测校准。
+7. 安全基线本轮新增项全部未真机验证：readOnlyRootFilesystem（含 migrate Job
+   的 HOME=/tmp 兜底、nginx /tmp 依赖）、PG uid 70 运行、Redis requirepass 与
+   带密码探针、seat-agent 360s 宽限 + preStop，清单见「安全基线」节。
+8. NetworkPolicy 未真机验证：CNI 是否执行策略、放行关系是否与实际调用方一致、
+   New API（E6 在途）与 assistant-adapter（p0/adapter-deploy 在途）的来源
+   放行待补。
 
 ## 边界与遗留
 
-- assistant-adapter 不在本 change（独立通道，另加部署件）。
+- assistant-adapter 不在本 change（独立通道，另加部署件）。web-console 已预留
+  `/adapter/` 反代 location；该分支部署前该路径会 502/503（属预期），且
+  network-policies.yaml 里 adapter 的放行模板是注释态，合入后按其实际 Pod
+  标签启用，同时确认 adapter→seat-router 是否需要放行。
+- 网络策略只做 ingress 隔离；egress 隔离需成套设计（DNS + 各自依赖 + agy
+  对外出口），模板与原因见 network-policies.yaml 文件尾注释。
+- 服务侧 SIGTERM 排空未接线（seat-agent 遗留项）：当前靠 360s 终止宽限 +
+  preStop 延迟 10s 兜底，排空接线后可回调宽限。
 - 不含 HPA、Ingress、TLS、监控栈；New API 不部署不运维（只注册渠道，约束 C8）。
 - agy 授权四个键（GEMINI_API_KEY、GOOGLE_API_KEY、AGY_ADC_AUTH、
   DSH_AGY_LOCAL_KEY）的镜像内消费点核对归 E8。
