@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+
 import type { AdminAuditRecord, CallersPageData, CallerKeyRecord } from '../../api/index.js';
 import { CALLER_KEY_STATUS_LABELS, formatAdminTime } from '../../api/index.js';
 import { PaginatedTable, type Column } from '../../pagination/index.js';
@@ -20,14 +22,23 @@ const KEY_STATUS_TONE: Record<CallerKeyRecord['status'], string> = {
   revoked: 'b-cold',
 };
 
+/** 吊销待确认态无后续操作时的自动退回时长。 */
+const REVOKE_CONFIRM_RESET_MS = 5000;
+
 function expiryText(expiresAt: string | null): string {
   return expiresAt === null ? '永不过期' : formatAdminTime(expiresAt);
+}
+
+/** 密钥行的唯一标识，与表格 getRowKey 同形。 */
+function rowKeyOf(row: KeyRow): string {
+  return `${row.callerId}/${row.key.keyId}`;
 }
 
 const keyColumns = (
   canWrite: boolean,
   busy: boolean,
-  onRevoke: (callerId: string, keyId: string) => void,
+  pendingRevoke: string | null,
+  onRevokeClick: (row: KeyRow) => void,
 ): Column<KeyRow>[] => {
   const columns: Column<KeyRow>[] = [
     { key: 'callerId', header: 'caller_id', cellClass: 'mono' },
@@ -46,12 +57,22 @@ const keyColumns = (
     columns.push({
       key: 'actions',
       header: '动作',
-      render: (r) =>
-        r.key.status === 'revoked' ? null : (
-          <button type="button" className="btn sm" disabled={busy} onClick={() => onRevoke(r.callerId, r.key.keyId)}>
-            吊销
+      render: (r) => {
+        if (r.key.status === 'revoked') return null;
+        // 两段式确认：第一次点击只进入待确认态，第二次点击才发起吊销
+        const confirming = pendingRevoke === rowKeyOf(r);
+        return (
+          <button
+            type="button"
+            className="btn sm"
+            disabled={busy}
+            aria-label={confirming ? `确认吊销 key ${r.key.keyId}` : `吊销 key ${r.key.keyId}`}
+            onClick={() => onRevokeClick(r)}
+          >
+            {confirming ? '确认吊销' : '吊销'}
           </button>
-        ),
+        );
+      },
     });
   }
   return columns;
@@ -79,16 +100,46 @@ export function KeyAuditTables({
   busy: boolean;
   onRevoke: (callerId: string, keyId: string) => void;
 }) {
+  // 吊销两段式确认：当前待确认目标的行键，null 为无；同一时刻最多一把 key 待确认
+  const [pendingRevoke, setPendingRevoke] = useState<string | null>(null);
+
   const keyRows: KeyRow[] = data.callers.flatMap((caller) =>
     caller.keys.map((key) => ({ callerId: caller.callerId, key })),
   );
+
+  // 待确认 5 秒无操作自动退回普通态；目标切换时旧计时器随 cleanup 作废，新目标重新计时
+  useEffect(() => {
+    if (pendingRevoke === null) return;
+    const timer = window.setTimeout(() => setPendingRevoke(null), REVOKE_CONFIRM_RESET_MS);
+    return () => window.clearTimeout(timer);
+  }, [pendingRevoke]);
+
+  // 待确认的 key 不在列表里时（重取后已吊销或被移除）清除待确认态
+  useEffect(() => {
+    if (pendingRevoke !== null && !keyRows.some((row) => rowKeyOf(row) === pendingRevoke)) {
+      setPendingRevoke(null);
+    }
+  }, [keyRows, pendingRevoke]);
+
+  /** 第一次点击进入待确认态；对待确认目标再点一次才发起吊销。 */
+  const handleRevokeClick = (row: KeyRow) => {
+    const rowKey = rowKeyOf(row);
+    if (pendingRevoke !== rowKey) {
+      setPendingRevoke(rowKey);
+      return;
+    }
+    // 发起前先退回普通态，busy 与重取带来的状态变化不携带旧待确认
+    setPendingRevoke(null);
+    onRevoke(row.callerId, row.key.keyId);
+  };
+
   return (
     <div className="card" style={{ marginTop: 14 }}>
       <h3>密钥与审计记录</h3>
       <PaginatedTable
-        columns={keyColumns(canWrite, busy, onRevoke)}
+        columns={keyColumns(canWrite, busy, pendingRevoke, handleRevokeClick)}
         rows={keyRows}
-        getRowKey={(r) => `${r.callerId}/${r.key.keyId}`}
+        getRowKey={(r) => rowKeyOf(r)}
         ariaLabel="密钥审计分页"
         emptyText="还没有 key"
       />
