@@ -63,6 +63,20 @@ spec:
         app.kubernetes.io/name: postgres-incluster
         app.kubernetes.io/part-of: jupiter
     spec:
+      # PG 官方镜像保守加固（README 安全基线节）：不加 readOnlyRootFilesystem 与
+      # drop ALL——官方 entrypoint 的建库初始化链（写数据目录、socket 目录等）
+      # 依赖完整文件操作能力，待真机验证后再收紧。
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        # alpine 版镜像的 postgres 用户 uid/gid=70；以该 uid 直跑可跳过 entrypoint
+        # 的 root 分支（initdb 本就拒绝 root）。fsGroup 让 PVC 数据卷归 gid 70，
+        # 保持数据卷可用性（kubelet 挂载时代为 chown，首挂 10Gi 有一次性开销）。
+        # ⚠️ 首次部署即设定 uid；若现场已有以 root 写入的历史数据卷，需先 chown。
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
       containers:
         - name: postgres
           image: postgres:16-alpine
@@ -85,6 +99,8 @@ spec:
                 secretKeyRef:
                   name: postgres-incluster-secret
                   key: POSTGRES_PASSWORD
+          securityContext:
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
@@ -117,6 +133,19 @@ spec:
         # 现场存储类未知；集群默认 StorageClass 可用则留空即可，
         # 否则填 <STORAGE_CLASS_NAME>。
         # storageClassName: <STORAGE_CLASS_NAME>
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: redis-incluster-secret
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: redis-incluster
+    app.kubernetes.io/part-of: jupiter
+type: Opaque
+stringData:
+  # 与 seat-router Secret 里 REDIS_URL 的密码段必须是同一个值（同一把密码）。
+  REDIS_PASSWORD: "<REDIS_PASSWORD>"
 ---
 apiVersion: v1
 kind: Service
@@ -155,13 +184,36 @@ spec:
         app.kubernetes.io/name: redis-incluster
         app.kubernetes.io/part-of: jupiter
     spec:
+      # Redis 官方镜像保守加固（README 安全基线节）：不加 readOnlyRootFilesystem
+      # 与 drop ALL——运行时写 /data 与临时目录，待真机验证后再收紧。
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: redis
           image: redis:7-alpine
-          command: ["redis-server", "--appendonly", "yes"]
+          # 加固启动参数（P0）：
+          # - requirepass：密码来自 redis-incluster-secret；seat-router 的
+          #   REDIS_URL 必须带同一密码（redis://:<REDIS_PASSWORD>@...）。
+          # - maxmemory 200mb：低于容器 limit 256Mi，给 redis-server 进程
+          #   本身与 fork 写时复制留头部余量。
+          # - maxmemory-policy noeviction：⚠️ 本 Redis 承载 seat-router 的 RPM
+          #   限流计数、并发租约与粘滞会话，键被淘汰等于租约/计数凭空消失
+          #   （多副本间状态不一致），禁止淘汰；内存写满时新写入直接报错，
+          #   由调用方 fail closed 处理。
+          command: ["redis-server", "--appendonly", "yes", "--requirepass", "$(REDIS_PASSWORD)", "--maxmemory", "200mb", "--maxmemory-policy", "noeviction"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-incluster-secret
+                  key: REDIS_PASSWORD
           ports:
             - name: redis
               containerPort: 6379
+          securityContext:
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: data
               mountPath: /data
@@ -172,7 +224,10 @@ spec:
             periodSeconds: 10
           readinessProbe:
             exec:
-              command: ["redis-cli", "ping"]
+              # requirepass 后 PING 也要认证；exec 探针不做 $(VAR) 展开，
+              # 借 sh 取环境变量。--no-auth-warning 压掉「密码进命令行」的
+              # redis-cli 告警，避免探针日志刷屏。
+              command: ["sh", "-c", "redis-cli --no-auth-warning -a \"$REDIS_PASSWORD\" ping"]
             initialDelaySeconds: 5
             periodSeconds: 10
           resources:
@@ -196,7 +251,8 @@ spec:
 #   DATABASE_URL: postgres://jupiter:<POSTGRES_PASSWORD>@<PG_HOST>:5432/jupiter
 #     ?schema=seat_control
 # 其中 <PG_HOST> = postgres.<NAMESPACE>.svc.cluster.local
-#   REDIS_URL: redis://redis.<NAMESPACE>.svc.cluster.local:6379/0
+#   REDIS_URL: redis://:<REDIS_PASSWORD>@redis.<NAMESPACE>.svc.cluster.local:6379/0
+# 密码段与本文件 redis-incluster-secret 的 REDIS_PASSWORD 同值（requirepass 开启）。
 # seat-ledger 的 DATABASE_URL 同地址、schema=seat_ledger。
 # 注意：jupiter 用户由 postgres 镜像在首启建库时创建；seat_control/seat_ledger
 # 两个 schema 由各自的迁移创建（node-pg-migrate 无 schema 时 migrate 前需确认，

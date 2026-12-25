@@ -64,6 +64,12 @@ spec:
         app.kubernetes.io/name: seat-agent
         app.kubernetes.io/part-of: jupiter
     spec:
+      # 终止宽限：服务侧 SIGTERM 排空未接线（遗留项）。360s 覆盖单回合上限
+      # 300s（HUNG_TIMEOUT_MS 同量级），让在跑回合自然结束或超时退出；
+      # preStop 延迟 10s 是给 endpoint 摘流量留窗口，之后才发 SIGTERM。
+      terminationGracePeriodSeconds: 360
+      # 安全基线（README 安全基线节）：不访问 k8s API，不挂 ServiceAccount token。
+      automountServiceAccountToken: false
       # 替换为池节点标签，如 kubernetes.io/hostname: jiujiang-pool-01
       nodeSelector:
         <POOL_NODE_LABEL_KEY>: <POOL_NODE_LABEL_VALUE>
@@ -72,6 +78,9 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+        # seccomp 用容器运行时默认 profile（agy 子进程同 Pod 内继承）。
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         # 灌 agy-shell 运行树：cp 镜像内 /srv/services/agy-shell 全量到 emptyDir。
         # 成功判据 dist/main.js 存在；失败即 Pod 卡 init，属预期 fail-fast。
@@ -88,6 +97,14 @@ spec:
           volumeMounts:
             - name: agy-shell-runtime
               mountPath: /seed
+            - name: tmp
+              mountPath: /tmp
+          # 安全基线与主容器同基线：cp 只读镜像、写 emptyDir，无需任何 capability。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
           resources:
             requests:
               cpu: 100m
@@ -150,6 +167,15 @@ spec:
                   name: seat-agent-secret
                   key: dsh-agy-local-key
                   optional: true
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # agy 运行树（emptyDir）、身份目录（hostPath）本就可写；临时文件走
+          # emptyDir 挂载的 /tmp。⚠️ agy CLI 若在运行树与 /tmp 之外写盘（如
+          # $HOME/.config），会被只读根文件系统挡住，属 E1/E8 真机验证项。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
           volumeMounts:
             - name: agy-shell-runtime
               mountPath: /srv/services/agy-shell
@@ -161,6 +187,14 @@ spec:
             - name: ge-credentials
               mountPath: /etc/jupiter/ge
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          # preStop 与 terminationGracePeriodSeconds 配套（见 pod spec 注释）：
+          # 先睡 10s 等 endpoint 摘流量，再收 SIGTERM。
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
           livenessProbe:
             httpGet:
               path: /healthz
@@ -186,6 +220,8 @@ spec:
           # limits 是 agent + 全部活跃 agy 子进程的合计上限，待压测校准。
       volumes:
         - name: agy-shell-runtime
+          emptyDir: {}
+        - name: tmp
           emptyDir: {}
         - name: identities
           hostPath:

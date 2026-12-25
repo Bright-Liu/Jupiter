@@ -1,0 +1,237 @@
+# 网络策略（P0 部署加固，与各 workload 模板同目录使用）。
+#
+# 语义：default-deny ingress 为底，再按调用关系逐条放行。全部策略只做 ingress
+# 隔离，不做 egress 隔离（原因见文末「为什么没有 egress 规则」）。来源一律限定
+# 同命名空间（namespaceSelector 匹配本 namespace 名）+ 各自 podSelector。
+#
+# ⚠️ 生效前提：集群 CNI 必须支持并启用 NetworkPolicy 执行（Calico/Cilium 等）。
+# flannel 裸装不执行策略：apply 不报错但一切照旧，README 真机验证清单有核对项。
+# kubelet 探针与 kubectl port-forward 走节点侧链路，不受 ingress 策略影响。
+#
+# 放行关系一览（端口都是目标 Pod 端口）：
+#   web-console → seat-router:3000（控制台 /admin/v1 反代）
+#   web-console → seat-ledger:3100（控制台 /ledger/v1 反代）
+#   seat-router → postgres:5432、seat-router → redis:6379、seat-router → seat-agent:8790
+#   seat-ledger → postgres:5432
+#   seat-router-migrate Job → postgres:5432（迁移）
+#
+# ⚠️⚠️ New API 调用 seat-router（E6 验收在途）：若 New API 与本命名空间不同，
+# 必须为 seat-router:3000 补一条来源规则（把下面 allow-web-console-to-seat-router
+# 的 from 复制一份，namespaceSelector 换成 New API 所在命名空间），否则调用全部
+# 被 default-deny 拦截。同命名空间内新上线任何调用方（含 assistant-adapter，
+# p0/adapter-deploy 分支）同理：先补放行规则再联调。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  # 空 podSelector = 命名空间内全部 Pod（含 PG/Redis/seat-agent）ingress 全拒。
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  # ingress 节缺省即全拒；允许项由下方逐条策略叠加。
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-console-to-seat-router
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-router
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # namespaceSelector + podSelector 同条目内是 AND 关系：本命名空间
+        # 且带 web-console 标签的 Pod。
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+      ports:
+        - port: 3000
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-console-to-seat-ledger
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-ledger
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+      ports:
+        - port: 3100
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-apps-to-postgres
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-incluster
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-router
+        # seat-ledger 与 router 共库不同 schema，同库直连。
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-ledger
+        # 迁移 Job 的 Pod 标签是 seat-router-migrate（不带 seat-router），单独放行；
+        # 否则迁移 Job 连不上 PG，部署顺序第 3 步会卡死。
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-router-migrate
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-seat-router-to-redis
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis-incluster
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-router
+      ports:
+        - port: 6379
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-seat-router-to-seat-agent
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-agent
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-router
+      ports:
+        - port: 8790
+          protocol: TCP
+---
+# 以下两块为注释态模板，启用时机见各自说明。
+#
+# ① assistant-adapter 放行（p0/adapter-deploy 分支新增该服务后启用）：
+#    web-console 反代 /adapter/ 到 adapter:3000，default-deny 会拦截，需按
+#    adapter 实际 Pod 标签（以该分支 manifest 为准，下方写的是预期标签）启用。
+#    adapter 若还调用 seat-router:3000，同样要为 seat-router 补一条来源放行。
+#
+# apiVersion: networking.k8s.io/v1
+# kind: NetworkPolicy
+# metadata:
+#   name: allow-web-console-to-assistant-adapter
+#   namespace: <NAMESPACE>
+#   labels:
+#     app.kubernetes.io/part-of: jupiter
+# spec:
+#   podSelector:
+#     matchLabels:
+#       app.kubernetes.io/name: assistant-adapter
+#   policyTypes: ["Ingress"]
+#   ingress:
+#     - from:
+#         - namespaceSelector:
+#             matchLabels:
+#               kubernetes.io/metadata.name: <NAMESPACE>
+#           podSelector:
+#             matchLabels:
+#               app.kubernetes.io/name: web-console
+#       ports:
+#         - port: 3000
+#           protocol: TCP
+#
+# ② 为什么没有 egress 规则（包括 DNS 放行）：NetworkPolicy 的语义是「任何一条
+#    带 egress 规则的策略选中某 Pod，该 Pod 的出站流量立即转为白名单制」。只给
+#    DNS 加一条 egress 放行而不同时放行 PG/Redis/adapter/外网出口，会把
+#    seat-router 等服务的全部出站流量掐断（表现：迁移连不上库、/health/ready
+#    全 503）。所以 egress 隔离必须成套做：DNS（见下方模板）+ 各自依赖 + agy
+#    对外出口（seat-agent 不可隔离，agy CLI 需要访问 GE 端点）。做之前还要确认
+#    集群 DNS 架构：若部署了 NodeLocal DNSCache，Pod 解析走节点 169.254.x.x，
+#    只放行 kube-system 的 53 会打不通 DNS。
+#
+#    参考模板（启用前先补全各服务的依赖放行，勿单独 apply）：
+#
+# apiVersion: networking.k8s.io/v1
+# kind: NetworkPolicy
+# metadata:
+#   name: allow-egress-dns
+#   namespace: <NAMESPACE>
+#   labels:
+#     app.kubernetes.io/part-of: jupiter
+# spec:
+#   podSelector: {}
+#   policyTypes: ["Egress"]
+#   egress:
+#     - to:
+#         - namespaceSelector:
+#             matchLabels:
+#               kubernetes.io/metadata.name: kube-system
+#           podSelector:
+#             matchLabels:
+#               k8s-app: kube-dns
+#       ports:
+#         - port: 53
+#           protocol: UDP
+#         - port: 53
+#           protocol: TCP

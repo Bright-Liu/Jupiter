@@ -37,8 +37,10 @@ stringData:
   # PostgreSQL 连接串（含口令）。schema 用 seat_control（与 ledger 共库不同 schema，
   # 见 deploy/k8s/README.md 数据库约定节）。禁止提交真实值。
   DATABASE_URL: "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>?schema=seat_control"
-  # Redis 连接串。
-  REDIS_URL: "redis://<REDIS_HOST>:<REDIS_PORT>/0"
+  # Redis 连接串。in-cluster Redis 开启 requirepass（postgres-redis-incluster.yaml
+  # 的 redis-incluster-secret），密码段必填且与其 REDIS_PASSWORD 同值；
+  # 现场自有 Redis 同理带上密码段。ioredis 按 URL 标准解析密码。
+  REDIS_URL: "redis://:<REDIS_PASSWORD>@<REDIS_HOST>:<REDIS_PORT>/0"
   # 管理面/运维面令牌，逗号分隔至少一组；调用方凭令牌走 /admin/v1。
   ADMIN_TOKENS: "<ADMIN_TOKENS_COMMA_SEPARATED>"
   OPS_TOKENS: "<OPS_TOKENS_COMMA_SEPARATED>"
@@ -67,6 +69,13 @@ spec:
         app.kubernetes.io/name: seat-router
         app.kubernetes.io/part-of: jupiter
     spec:
+      # 安全基线（README 安全基线节）：六个 workload 都不访问 k8s API，
+      # 不挂 ServiceAccount token。
+      automountServiceAccountToken: false
+      # seccomp 用容器运行时默认 profile。
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: seat-router
           image: <REGISTRY>/<PROJECT>/seat-router:<GIT_SHA>
@@ -104,6 +113,16 @@ spec:
                 configMapKeyRef:
                   name: seat-router-config
                   key: TRUSTED_PROXY_CIDRS
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # Node 进程的临时文件写 emptyDir 挂载的 /tmp（emptyDir 目录对非 root uid 可写）。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           livenessProbe:
             httpGet:
               path: /health/live
@@ -125,6 +144,9 @@ spec:
               cpu: 500m
               memory: 512Mi
           # 资源初值为保守估计，待真机压测后校准（README 遗留项）。
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -162,6 +184,11 @@ spec:
         app.kubernetes.io/part-of: jupiter
     spec:
       restartPolicy: Never
+      # 安全基线与 Deployment 同基线（README 安全基线节）。
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: migrate
           image: <REGISTRY>/<PROJECT>/seat-router:<GIT_SHA>
@@ -172,6 +199,19 @@ spec:
                 secretKeyRef:
                   name: seat-router-secret
                   key: DATABASE_URL
+            # readOnlyRootFilesystem 下 $HOME(/home/node) 不可写；npm 的日志/缓存
+            # 目录落不到 ~/.npm。HOME 指向已挂载的 /tmp 兜底，避免 npm 因写日志
+            # 失败干扰迁移退出码。
+            - name: HOME
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             requests:
               cpu: 100m
@@ -179,3 +219,6 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}

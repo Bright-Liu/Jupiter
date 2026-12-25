@@ -62,6 +62,12 @@ spec:
         app.kubernetes.io/name: seat-ledger
         app.kubernetes.io/part-of: jupiter
     spec:
+      # 安全基线（README 安全基线节）：不访问 k8s API，不挂 ServiceAccount token。
+      automountServiceAccountToken: false
+      # seccomp 用容器运行时默认 profile。
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: seat-ledger
           image: <REGISTRY>/<PROJECT>/seat-ledger:<GIT_SHA>
@@ -104,6 +110,16 @@ spec:
                 configMapKeyRef:
                   name: seat-ledger-config
                   key: RECONCILIATION_DIFF_THRESHOLD_PCT
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # Node 进程的临时文件写 emptyDir 挂载的 /tmp（emptyDir 目录对非 root uid 可写）。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           livenessProbe:
             httpGet:
               path: /health/live
@@ -126,6 +142,9 @@ spec:
               cpu: 500m
               memory: 512Mi
           # 资源初值为保守估计，待真机压测后校准（README 遗留项）。
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
