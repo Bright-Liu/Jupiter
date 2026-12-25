@@ -19,8 +19,10 @@
 #   runtime-deps    — 生产依赖树。npm ci/install 对 file: 依赖只建 symlink、不安装
 #                     被链接包自己的依赖（seat-agent 实测确认），所以 contracts 的
 #                     zod、admission 的 fastify/ioredis/ipaddr.js 都要在各自目录内
-#                     --omit=dev 显式装齐。三个目录都只放 package.json 全新装起，
-#                     构建层 node_modules 里的 devDependencies 不进生产树。
+#                     --omit=dev 显式装齐。shared 两包从构建阶段整树拷入（含 dist），
+#                     随后 --omit=dev 剪掉构建层 devDependencies——与 seat-ledger
+#                     同款做法；只拷 package.json 的话 dist 不在本层，运行层
+#                     @jupiter/*/dist 断链（2026-12-26 首次构建实测失败点）。
 #   runtime         — 非 root 运行层。镜像内布局与仓库同构（/srv 根），
 #                     node_modules/@jupiter/* 的相对 symlink 才能成立。
 #                     只拷包根（package.json + dist + 生产 node_modules），
@@ -69,10 +71,10 @@ RUN npm run build
 # ---- 阶段 4：生产依赖树（不含 devDependencies）----
 FROM node:22-slim AS runtime-deps
 WORKDIR /build
-# 三个包都只放 package.json 全新装生产依赖：不复用构建层 node_modules，
-# typescript/vitest 等开发依赖不进本层。
-COPY shared/contracts/package.json ./shared/contracts/
-COPY shared/admission/package.json ./shared/admission/
+# shared 两包从各自构建阶段整树拷入（含 dist），随后 --omit=dev 剪掉 devDependencies；
+# 只拷 package.json 的话 dist 不在本层，运行层 @jupiter/*/dist 断链（首次构建实测失败点）。
+COPY --from=contracts-build /build/shared/contracts /build/shared/contracts
+COPY --from=admission-build /build/shared/admission /build/shared/admission
 COPY services/assistant-adapter/package.json services/assistant-adapter/package-lock.json ./services/assistant-adapter/
 RUN cd /build/shared/contracts && npm install --omit=dev --no-audit --no-fund \
     && cd /build/shared/admission && npm install --omit=dev --no-audit --no-fund \
