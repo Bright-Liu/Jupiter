@@ -429,16 +429,23 @@ describe('编辑、启停、轮换与吊销', () => {
     expect(screen.queryByTestId('one-time-key')).not.toBeInTheDocument();
   });
 
-  it('吊销 key：POST revoke，密钥表状态变为已吊销', async () => {
+  it('吊销 key：两段式确认后才 POST revoke，密钥表状态变为已吊销', async () => {
     await user.click(screen.getByRole('button', { name: '创建与轮换 APIKey' }));
     await screen.findByText('sk-seat-Alpha001');
-    await user.click(within(rowOf('sk-seat-Alpha001')).getByRole('button', { name: '吊销' }));
+    // 两段式确认：第一次点击只进入待确认态，不发请求
+    await user.click(within(rowOf('sk-seat-Alpha001')).getByRole('button', { name: /^吊销/ }));
+    expect(
+      requestsTo(api, 'POST', '/admin/v1/callers/caller-alpha/keys/11111111-1111-4111-8111-111111111111/revoke'),
+    ).toHaveLength(0);
+    expect(within(rowOf('sk-seat-Alpha001')).getByRole('button', { name: /^确认吊销/ })).toBeInTheDocument();
+    // 第二次点击才发起吊销
+    await user.click(within(rowOf('sk-seat-Alpha001')).getByRole('button', { name: /^确认吊销/ }));
     await waitFor(() => expect(within(rowOf('sk-seat-Alpha001')).getByText('已吊销')).toBeInTheDocument());
     expect(
       requestsTo(api, 'POST', '/admin/v1/callers/caller-alpha/keys/11111111-1111-4111-8111-111111111111/revoke'),
     ).toHaveLength(1);
-    // 已吊销的行不再提供吊销入口
-    expect(within(rowOf('sk-seat-Alpha001')).queryByRole('button', { name: '吊销' })).not.toBeInTheDocument();
+    // 已吊销的行不再提供吊销入口（可访问名含 key 标识，统一按 /吊销/ 断言）
+    expect(within(rowOf('sk-seat-Alpha001')).queryByRole('button', { name: /吊销/ })).not.toBeInTheDocument();
     // 密钥表已反映重取后的数据，切到列表后已吊销的 key 不再出现在 APIKey 列
     await user.click(screen.getByRole('button', { name: '接入方列表' }));
     expect(screen.getByText('sk-seat-Alpha002')).toBeInTheDocument();

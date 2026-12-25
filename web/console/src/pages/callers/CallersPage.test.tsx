@@ -166,7 +166,8 @@ describe('接入方与 APIKey 页（mock）', () => {
     await user.click(screen.getByRole('button', { name: '创建与轮换 APIKey' }));
     const keyRow = rowOf('sk-seat-…9f2a');
     expect(within(keyRow).getByText('已吊销')).toBeInTheDocument();
-    expect(within(keyRow).queryByRole('button', { name: '吊销' })).not.toBeInTheDocument();
+    // 吊销按钮的可访问名含 key 标识（吊销 key …/确认吊销 key …），统一按 /吊销/ 断言不存在
+    expect(within(keyRow).queryByRole('button', { name: /吊销/ })).not.toBeInTheDocument();
   });
 
   it('ops 角色隐藏创建、轮换、停用、编辑等写操作', async () => {
