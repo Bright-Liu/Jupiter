@@ -157,12 +157,17 @@ describe('接入方与 APIKey 页（mock）', () => {
     expect(screen.getByText('300 / 40').closest('tr')).toBe(rowOf('caller-jiujiang'));
   });
 
-  it('吊销旧 key 后密钥表状态变化', async () => {
+  it('吊销旧 key 走两段式确认，确认后密钥表状态变化', async () => {
     window.location.hash = '#tab=callers';
     render(<App />);
     await screen.findByText('caller-jiujiang');
-    // 轮换窗口内的旧 key 标为待吊销，列表动作里给出「吊销旧 key」
-    await user.click(within(rowOf('caller-jiujiang')).getByRole('button', { name: '吊销旧 key' }));
+    // 轮换窗口内的旧 key 标为待吊销，列表动作里给出「吊销旧 key」；可访问名含 key 标识
+    const listRow = rowOf('caller-jiujiang');
+    await user.click(within(listRow).getByRole('button', { name: /吊销旧 key / }));
+    // 第一击只进入待确认态，不发起吊销
+    expect(within(listRow).getByRole('button', { name: /确认吊销旧 key / })).toBeInTheDocument();
+    // 第二击才发起吊销
+    await user.click(within(listRow).getByRole('button', { name: /确认吊销旧 key / }));
     await user.click(screen.getByRole('button', { name: '创建与轮换 APIKey' }));
     const keyRow = rowOf('sk-seat-…9f2a');
     expect(within(keyRow).getByText('已吊销')).toBeInTheDocument();

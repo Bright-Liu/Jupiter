@@ -19,7 +19,7 @@ import { SubviewNav, type PageProps } from '../../router/SubviewNav.js';
 
 import { CallerForm, type CallerFormMode } from './CallerForm.js';
 import { mockCallersActions } from './data.js';
-import { KeyAuditTables } from './KeyTables.js';
+import { KeyAuditTables, REVOKE_CONFIRM_RESET_MS } from './KeyTables.js';
 import { OnboardDoc } from './OnboardDoc.js';
 import {
   EMPTY_FORM,
@@ -56,6 +56,8 @@ function StatCard({ num, sub }: { num: string; sub: string }) {
 const callerColumns = (
   canWrite: boolean,
   busy: boolean,
+  pendingRevokeKeyId: string | null,
+  onArmRevoke: (keyId: string) => void,
   onEdit: (c: CallerRecord) => void,
   onRotate: (c: CallerRecord) => void,
   onToggle: (c: CallerRecord) => void,
@@ -127,11 +129,29 @@ const callerColumns = (
       return (
         <>
           <button type="button" className="btn sm" disabled={busy} onClick={() => onEdit(c)}>编辑</button>{' '}
-          {pendingKey && (
-            <button type="button" className="btn sm" disabled={busy} onClick={() => onRevokeKey(c, pendingKey.keyId)}>
-              吊销旧 key
-            </button>
-          )}{' '}
+          {pendingKey &&
+            (pendingRevokeKeyId === pendingKey.keyId ? (
+              // 两段式第二击：与密钥表同口径，待确认态才真正发起不可恢复的吊销。
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busy}
+                aria-label={`确认吊销旧 key ${pendingKey.keyId}`}
+                onClick={() => onRevokeKey(c, pendingKey.keyId)}
+              >
+                确认吊销旧 key
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busy}
+                aria-label={`吊销旧 key ${pendingKey.keyId}`}
+                onClick={() => onArmRevoke(pendingKey.keyId)}
+              >
+                吊销旧 key
+              </button>
+            ))}{' '}
           <button type="button" className="btn sm" disabled={busy} onClick={() => onRotate(c)}>轮换</button>{' '}
           <button type="button" className="btn sm" disabled={busy} onClick={() => onToggle(c)}>
             {c.enabled ? '停用' : '启用'}
@@ -167,6 +187,15 @@ export function CallersPage({ view, navigate }: PageProps) {
   const [issuedKey, setIssuedKey] = useState<IssuedKey | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  // 列表「吊销旧 key」的两段式待确认目标（key_id 全局唯一，直接以它为键）。
+  const [pendingRevokeKeyId, setPendingRevokeKeyId] = useState<string | null>(null);
+
+  // 待确认态 5 秒无后续操作自动退回，与密钥表同口径。
+  useEffect(() => {
+    if (pendingRevokeKeyId === null) return undefined;
+    const timer = setTimeout(() => setPendingRevokeKeyId(null), REVOKE_CONFIRM_RESET_MS);
+    return () => clearTimeout(timer);
+  }, [pendingRevokeKeyId]);
 
   const clearIssuedKey = () => setIssuedKey(null);
   useClearIssuedKeyOnLeave(current, clearIssuedKey);
@@ -394,10 +423,15 @@ export function CallersPage({ view, navigate }: PageProps) {
               columns={callerColumns(
                 canWrite,
                 busy,
+                pendingRevokeKeyId,
+                setPendingRevokeKeyId,
                 startEdit,
                 startRotate,
                 (c) => runListAction(() => actions.setCallerEnabled(c.callerId, !c.enabled)),
-                (c, keyId) => runListAction(() => actions.revokeKey(c.callerId, keyId)),
+                (c, keyId) => {
+                  setPendingRevokeKeyId(null);
+                  runListAction(() => actions.revokeKey(c.callerId, keyId));
+                },
               )}
               rows={callers}
               getRowKey={(c) => c.callerId}

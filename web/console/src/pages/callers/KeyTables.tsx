@@ -22,8 +22,8 @@ const KEY_STATUS_TONE: Record<CallerKeyRecord['status'], string> = {
   revoked: 'b-cold',
 };
 
-/** 吊销待确认态无后续操作时的自动退回时长。 */
-const REVOKE_CONFIRM_RESET_MS = 5000;
+/** 吊销待确认态无后续操作时的自动退回时长（列表页与密钥表共用）。 */
+export const REVOKE_CONFIRM_RESET_MS = 5000;
 
 function expiryText(expiresAt: string | null): string {
   return expiresAt === null ? '永不过期' : formatAdminTime(expiresAt);
