@@ -1,0 +1,38 @@
+# Jupiter CI：在 ubuntu-latest + Node 22 上执行 scripts/verify-all.sh 全仓验证
+# （根与 services 依赖安装、shared 包构建、逐包 typecheck+test、lockfile 漏洞审计）。
+#
+# 成本与网络注意（维护前必读）：
+# - 私有仓库会消耗 GitHub Actions 分钟数：每次 push 到 master 与每个 PR 都会触发一次完整验证。
+# - verify-all.sh 的 audit 步骤依赖公网访问 registry.npmjs.org（npm 默认源 npmmirror
+#   不实现 audit 接口）；self-hosted 或受限网络 runner 会在 audit 步骤失败。
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request: {}
+
+# 同一分支的新提交会取消仍在跑的旧任务，避免烧掉多余的 Actions 分钟数。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify-all
+    runs-on: ubuntu-latest
+    # 六个目录的依赖安装 + 九个包 typecheck/test + audit 的兜底上限，防止失控任务吞分钟数。
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Run verify-all
+        run: bash scripts/verify-all.sh
