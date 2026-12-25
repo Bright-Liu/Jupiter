@@ -18,8 +18,9 @@
 # ⚠️⚠️ New API 调用 seat-router（E6 验收在途）：若 New API 与本命名空间不同，
 # 必须为 seat-router:3000 补一条来源规则（把下面 allow-web-console-to-seat-router
 # 的 from 复制一份，namespaceSelector 换成 New API 所在命名空间），否则调用全部
-# 被 default-deny 拦截。同命名空间内新上线任何调用方（含 assistant-adapter，
-# p0/adapter-deploy 分支）同理：先补放行规则再联调。
+# 被 default-deny 拦截。assistant-adapter 的放行规则已在本文件内
+# （allow-web-console-to-assistant-adapter）；再上线其他调用方时同理：
+# 先补放行规则再联调。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -32,6 +33,33 @@ spec:
   podSelector: {}
   policyTypes: ["Ingress"]
   # ingress 节缺省即全拒；允许项由下方逐条策略叠加。
+---
+# assistant-adapter 放行：web-console 反代 /adapter/ 到 adapter:3000。
+# adapter 的清单在 assistant-adapter.yaml（Pod 标签 app.kubernetes.io/name:
+# assistant-adapter），未部署时本策略选中不到 Pod，apply 无副作用。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-console-to-assistant-adapter
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: assistant-adapter
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+      ports:
+        - port: 3000
+          protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -170,36 +198,7 @@ spec:
         - port: 8790
           protocol: TCP
 ---
-# 以下两块为注释态模板，启用时机见各自说明。
-#
-# ① assistant-adapter 放行（p0/adapter-deploy 分支新增该服务后启用）：
-#    web-console 反代 /adapter/ 到 adapter:3000，default-deny 会拦截，需按
-#    adapter 实际 Pod 标签（以该分支 manifest 为准，下方写的是预期标签）启用。
-#    adapter 若还调用 seat-router:3000，同样要为 seat-router 补一条来源放行。
-#
-# apiVersion: networking.k8s.io/v1
-# kind: NetworkPolicy
-# metadata:
-#   name: allow-web-console-to-assistant-adapter
-#   namespace: <NAMESPACE>
-#   labels:
-#     app.kubernetes.io/part-of: jupiter
-# spec:
-#   podSelector:
-#     matchLabels:
-#       app.kubernetes.io/name: assistant-adapter
-#   policyTypes: ["Ingress"]
-#   ingress:
-#     - from:
-#         - namespaceSelector:
-#             matchLabels:
-#               kubernetes.io/metadata.name: <NAMESPACE>
-#           podSelector:
-#             matchLabels:
-#               app.kubernetes.io/name: web-console
-#       ports:
-#         - port: 3000
-#           protocol: TCP
+# 以下为注释态模板，启用时机见各自说明。
 #
 # ② 为什么没有 egress 规则（包括 DNS 放行）：NetworkPolicy 的语义是「任何一条
 #    带 egress 规则的策略选中某 Pod，该 Pod 的出站流量立即转为白名单制」。只给

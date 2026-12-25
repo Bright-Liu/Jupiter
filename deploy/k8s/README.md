@@ -11,6 +11,7 @@ linux/amd64。镜像在 arm64 构建机上交叉构建，全部走占位符，�
 | `seat-ledger.yaml` | 台账服务：ConfigMap + Secret + Deployment(1 副本) + Service |
 | `seat-agent.yaml` | 坐席执行面：Secret + Deployment(1 副本起步，initContainer 灌 agy-shell 运行树) |
 | `web-console.yaml` | 管理控制台：nginx ConfigMap + Deployment(2 副本) + Service |
+| `assistant-adapter.yaml` | 通道一适配器：ConfigMap + Secret + Deployment(2 副本) + Service（GE 实弹接线时才部署） |
 | `postgres-redis-incluster.yaml` | ⚠️ 仅试点：in-cluster PG/Redis（StatefulSet + PVC） |
 | `network-policies.yaml` | 网络策略：default-deny ingress + 按调用关系放行（见「安全基线」节） |
 
@@ -40,9 +41,10 @@ deploy/scripts/buildx-push.sh seat-ledger
 deploy/scripts/buildx-push.sh seat-agent
 deploy/scripts/buildx-push.sh agy-shell
 deploy/scripts/buildx-push.sh web-console
+deploy/scripts/buildx-push.sh assistant-adapter
 ```
 
-五个 tag 都取 HEAD 短 sha（`<REGISTRY>/<PROJECT>/<service>:<GIT_SHA>`）。
+六个 tag 都取 HEAD 短 sha（`<REGISTRY>/<PROJECT>/<service>:<GIT_SHA>`）。
 期望末行输出 `OK <tag>`；缺环境变量、未知服务名都非零退出。
 模板里的 `<GIT_SHA>` 填这次输出的短 sha（用 `git rev-parse --short HEAD` 对齐）。
 
