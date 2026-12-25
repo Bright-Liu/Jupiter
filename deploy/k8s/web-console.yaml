@@ -38,6 +38,28 @@ data:
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
       }
+
+      # 台账面 API 同源反代（台账页调用）；写法对齐 /admin/v1/：不带路径后缀，
+      # 保持 /ledger/v1 前缀原样转发（seat-ledger 的 ledger 路由挂在 /ledger/v1 下）。
+      location /ledger/v1/ {
+        proxy_pass http://seat-ledger.<NAMESPACE>.svc.cluster.local:3100;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+      }
+
+      # 通道面 API 同源反代（通道页调用 assistant-adapter）。proxy_pass 带尾斜杠：
+      # /adapter/foo 转发为 adapter 的 /foo（去掉 /adapter 前缀）。
+      # ⚠️ adapter 服务由 p0/adapter-deploy 分支新增；该分支部署之前，此 location
+      # 的请求会 502/503（upstream 不存在），属预期，不影响其余页面。
+      location /adapter/ {
+        proxy_pass http://assistant-adapter.<NAMESPACE>.svc.cluster.local:3000/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+      }
     }
 ---
 apiVersion: apps/v1
@@ -59,16 +81,34 @@ spec:
         app.kubernetes.io/name: web-console
         app.kubernetes.io/part-of: jupiter
     spec:
+      # 安全基线（README 安全基线节）：不访问 k8s API，不挂 ServiceAccount token。
+      automountServiceAccountToken: false
+      # seccomp 用容器运行时默认 profile。
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: web-console
           image: <REGISTRY>/<PROJECT>/web-console:<GIT_SHA>
           ports:
             - name: http
               containerPort: 8080
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # nginx-unprivileged（uid 101）官方镜像默认把 pid 与全部 *_temp_path
+          # 放在 /tmp（README 明示），只读根文件系统下挂一个 /tmp emptyDir 即够；
+          # 若镜像版本行为不一致报 13: Permission denied，按官方 README 迁
+          # nginx.conf 临时路径（真机验证项）。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
           volumeMounts:
             - name: nginx-conf
               mountPath: /etc/nginx/conf.d
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
           livenessProbe:
             httpGet:
               path: /
@@ -93,6 +133,8 @@ spec:
         - name: nginx-conf
           configMap:
             name: web-console-nginx-conf
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
