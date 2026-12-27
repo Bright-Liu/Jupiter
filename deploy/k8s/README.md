@@ -241,9 +241,10 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 
 九江真机实测（2026-12-27，assistant-adapter 试点）：
 
-- 部署：`assistant-adapter.yaml` 渲染后 apply 到 `jupiter` 命名空间，镜像
-  `assistant-adapter:b0aeb35`，2 副本 Running。`/health/live` 与
-  `/health/ready` 均 200。
+- 部署：`assistant-adapter.yaml` 渲染后 apply 到 `jupiter` 命名空间，2 副本
+  Running。`/health/live` 与 `/health/ready` 均 200。首版镜像 `b0aeb35`，
+  同日滚动到 `3ec5633`。新版让连接池在代码里固定 search_path，日志可以按
+  request_id 追溯。
 - 安全基线：Pod 在只读根文件系统、drop ALL、不挂 ServiceAccount token 的
   配置下启动并完成下列请求。这相当于安全基线清单第 1 项在 adapter 上的
   实证。
@@ -262,6 +263,15 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
   空间直连 Service 这条路径可用。首次测试因令牌过期失败，续期后重测
   成功：New API 测试按钮显示成功，adapter 日志同一时刻有 status 为
   success 的尝试记录，Squid 日志有对应的 CONNECT 记录。
+- 连接池固定 search_path 的实证：用 `3ec5633` 起一次性 Pod，连接串去掉
+  `options` 参数后，带 key 调 `/v1/models` 返回 200，日志里没有 42P01。
+- 日志追溯的实证：带自定义 `X-Request-Id` 发请求后，同一个 ID 在日志里
+  命中 `attempt finished` 行与 `request completed` 行。无凭证请求只有
+  `request completed` 行，带 `errorCode`。
+- 排障口径：调用方错误体里的 `request_id` 等于日志里的 `correlationId`。
+  拿它检索 adapter 日志，`request completed` 行给出状态码、耗时、caller_id、
+  来源 IP 和被拒时的错误码，`attempt finished` 行给出每次上游尝试的结果。
+  健康探针不记访问日志。
 
 试点形态的已知限制（转长跑前逐项处理）：
 
@@ -280,8 +290,6 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
    数据自行完成。派发接线归 seat-router 后恢复统一入口。
 4. 响应不带 `usage`。GE streamAssist 不返回 token 用量，台账按次记
    `query_count: 1`。按 token 计费的网关需要把这个模型配成按次计费。
-5. adapter 的结构化日志不含返回给调用方的 `request_id`。排障只能按时间
-   和 attemptId 对照；按 `request_id` 检索日志的能力待补。
 
 未实测（现场或后续轮补）：
 
