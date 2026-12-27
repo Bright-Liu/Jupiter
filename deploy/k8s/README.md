@@ -257,8 +257,9 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
   的 CONNECT，状态 `TCP_TUNNEL/200`。
 - New API 接入：用户在九江 New API 建渠道并点「测试」，请求从
   `moldex-maas-new` 命名空间到达 adapter 并转发到 Google。这说明跨命名
-  空间直连 Service 这条路径可用。这次测试因令牌过期而失败，续期后集群内
-  复测对话返回 200。
+  空间直连 Service 这条路径可用。首次测试因令牌过期失败，续期后重测
+  成功：New API 测试按钮显示成功，adapter 日志同一时刻有 status 为
+  success 的尝试记录，Squid 日志有对应的 CONNECT 记录。
 
 试点形态的已知限制（转长跑前逐项处理）：
 
