@@ -243,8 +243,9 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 
 - 部署：`assistant-adapter.yaml` 渲染后 apply 到 `jupiter` 命名空间，2 副本
   Running。`/health/live` 与 `/health/ready` 均 200。首版镜像 `b0aeb35`，
-  同日滚动到 `3ec5633`。新版让连接池在代码里固定 search_path，日志可以按
-  request_id 追溯。
+  同日先后滚动到 `3ec5633` 与 `ea59a52`。`3ec5633` 让连接池在代码里固定
+  search_path，日志可以按 request_id 追溯。`ea59a52` 新增丢弃不支持参数的
+  开关，供 agent 类客户端使用。
 - 安全基线：Pod 在只读根文件系统、drop ALL、不挂 ServiceAccount token 的
   配置下启动并完成下列请求。这相当于安全基线清单第 1 项在 adapter 上的
   实证。
@@ -268,6 +269,10 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 - 日志追溯的实证：带自定义 `X-Request-Id` 发请求后，同一个 ID 在日志里
   命中 `attempt finished` 行与 `request completed` 行。无凭证请求只有
   `request completed` 行，带 `errorCode`。
+- agent 客户端请求形态的实证：请求带 `tools`、`tool_choice`、
+  `max_completion_tokens`、`stream_options`，非流式与流式都返回 200。
+  响应头 `x-jupiter-dropped-params` 的值是 `tools,tool_choice`，访问日志的
+  `droppedParams` 字段同值。
 - 排障口径：调用方错误体里的 `request_id` 等于日志里的 `correlationId`。
   拿它检索 adapter 日志，`request completed` 行给出状态码、耗时、caller_id、
   来源 IP 和被拒时的错误码，`attempt finished` 行给出每次上游尝试的结果。
@@ -290,6 +295,10 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
    数据自行完成。派发接线归 seat-router 后恢复统一入口。
 4. 响应不带 `usage`。GE streamAssist 不返回 token 用量，台账按次记
    `query_count: 1`。按 token 计费的网关需要把这个模型配成按次计费。
+5. agent 类客户端在这个模型上只能对话。dsh 这类客户端每次请求都带
+   `tools`，试点部署打开了 `ADAPTER_DROP_UNSUPPORTED_PARAMS`，adapter 丢弃
+   这些参数后照常处理。GE streamAssist 没有函数调用能力，所以工具调用不
+   生效。要支持工具调用，需要在 adapter 里做函数调用模拟，尚未立项。
 
 未实测（现场或后续轮补）：
 
