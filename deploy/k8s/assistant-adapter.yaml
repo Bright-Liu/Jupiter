@@ -31,8 +31,13 @@ data:
   GE_LOCATION: "global"
   GE_ASSISTANT_ID: "default_assistant"
   # 反向代理链路上，nginx/ingress 会追加 X-Forwarded-For；把代理网段填进来
-  # adapter 才信任该头。现场未过代理时可留空（环境变量缺省即不启用）。
-  ADAPTER_TRUSTED_PROXY_CIDRS: "<PROXY_CIDRS_E_G_10_42_0_0_16>"
+  # adapter 才信任该头。New API 与本服务同集群直连（不经过反代）时留空。
+  ADAPTER_TRUSTED_PROXY_CIDRS: ""
+  # 出海：九江集群到 googleapis.com 不通，上游请求经公司海外代理（Squid HTTP 代理）
+  # 转发。Node 22.21+ 的全局 fetch 读取 NODE_USE_ENV_PROXY；带凭证的代理地址
+  # HTTPS_PROXY 放 Secret（同一 Deployment 引用）。集群内地址必须进 NO_PROXY。
+  NODE_USE_ENV_PROXY: "1"
+  NO_PROXY: "localhost,127.0.0.1,::1,.svc,.cluster.local"
   # 需要改模型映射时再加（JSON 对象，取值全为字符串；缺省 {"ge-streamassist": ""}）：
   # GE_MODEL_MAP: '{"ge-streamassist": "<MODEL_NAME>"}'
 ---
@@ -47,13 +52,18 @@ metadata:
 type: Opaque
 stringData:
   # 以下占位符的值在接线 GE 实弹时填，禁止提交真实值。
-  # 准入存储连接串：与 seat-router 管理面同一套 control-plane PostgreSQL
-  # （schema 约定见 deploy/k8s/README.md 数据库约定节）。
-  ADAPTER_DATABASE_URL: "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>?schema=seat_control"
+  # 准入存储连接串：与 seat-router 管理面同一套 control-plane PostgreSQL。
+  # 末尾的 options 参数不能省：adapter 的连接池不在代码里固定 search_path，
+  # 必须由连接串把 search_path 设到 seat_control（2026-12-27 集群实测：不带时
+  # 查 callers 报 42P01；`?schema=` 写法 PostgreSQL 不识别，同样 42P01）。
+  ADAPTER_DATABASE_URL: "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>?options=-c%20search_path%3Dseat_control"
   # 准入限流 Redis 连接串（与 seat-router 共享同一 Redis）。
   ADAPTER_REDIS_URL: "redis://<REDIS_HOST>:<REDIS_PORT>/0"
   # GE 上游 Bearer 令牌（StaticTokenCredentialProvider 每次上游请求携带）。
   GE_BEARER_TOKEN: "<GE_BEARER_TOKEN>"
+  # 出海代理地址（HTTP 代理，Basic 认证凭证内嵌在 URL）。凭证在公网段以明文
+  # 传输，只用于试点；长跑前改走集群内 SSH 隧道（见 README 安全基线节）。
+  HTTPS_PROXY: "http://<PROXY_USER>:<PROXY_PASSWORD>@<PROXY_HOST>:<PROXY_PORT>"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -125,6 +135,16 @@ spec:
                 configMapKeyRef:
                   name: assistant-adapter-config
                   key: ADAPTER_TRUSTED_PROXY_CIDRS
+            - name: NODE_USE_ENV_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: NODE_USE_ENV_PROXY
+            - name: NO_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: NO_PROXY
             - name: ADAPTER_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -140,6 +160,11 @@ spec:
                 secretKeyRef:
                   name: assistant-adapter-secret
                   key: GE_BEARER_TOKEN
+            - name: HTTPS_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: assistant-adapter-secret
+                  key: HTTPS_PROXY
           livenessProbe:
             httpGet:
               path: /health/live
