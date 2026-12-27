@@ -31,6 +31,45 @@ const REJECTION_REASONS: ReadonlySet<string> = new Set(['401', '403', '429', '50
 /** 未鉴权请求在拒绝指标 caller_id 标签里的占位（语义同 seat-router ANONYMOUS_CALLER_ID）。 */
 export const ANONYMOUS_CALLER_ID = '__anonymous__';
 
+/** 逐请求访问日志端口：一行结构化日志。obj 只含下面列出的安全字段，不含凭证与提示词。 */
+export interface RequestLog {
+  info: (obj: object, msg: string) => void;
+}
+
+/**
+ * 注册逐请求访问日志（实例级 onResponse 钩子）。
+ *
+ * 字段口径对齐 seat-router 的 attachRequestObservability：路由、状态码、耗时、
+ * caller_id、关联 ID、来源 IP，被准入链拒绝时附稳定错误码（rejectionCode）。
+ *
+ * 为什么需要这一行：台账行只覆盖走到上游的尝试；鉴权、限流被拒的请求没有台账行，
+ * 调用方拿着错误体里的 request_id 时，只能靠这一行在日志里找到对应请求。
+ *
+ * - 路由记模板（routeOptions.url），未匹配路由固定记 unmatched，防止 404 路径
+ *   的随机 URL 打爆日志；
+ * - /health/ 探针不记：kubelet 每 10 秒一次，记下来全是噪声；
+ * - 鉴权前被拒的请求没有身份，caller_id 记匿名占位（与拒绝指标同口径）。
+ */
+export function registerRequestLog(app: FastifyInstance, log: RequestLog): void {
+  app.addHook('onResponse', async (request: FastifyRequest, reply: FastifyReply) => {
+    const route = request.routeOptions?.url ?? 'unmatched';
+    if (route.startsWith('/health/')) return;
+    const callerId = request.caller?.callerId;
+    log.info(
+      {
+        route,
+        statusCode: reply.statusCode,
+        durationMs: Math.round(reply.elapsedTime * 100) / 100,
+        callerId: callerId ?? ANONYMOUS_CALLER_ID,
+        correlationId: request.correlationId,
+        sourceIp: request.ip,
+        ...(request.rejectionCode !== undefined ? { errorCode: request.rejectionCode } : {}),
+      },
+      'request completed'
+    );
+  });
+}
+
 /**
  * 在注册表上创建拒绝计数器。名称未登记时启动即失败（与 src/server/metrics.ts
  * 的 registeredHelp 同纪律，防止私造名悄悄上线）。

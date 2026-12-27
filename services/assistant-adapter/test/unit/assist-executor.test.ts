@@ -24,6 +24,7 @@ import { StaticTokenCredentialProvider } from '../../src/upstream/credentials.js
 import {
   executeAssist,
   type AttemptLedgerDraft,
+  type AttemptLedgerEvent,
   type AttemptMetrics,
   type ExecuteDeps,
   type ExecuteInput,
@@ -86,8 +87,8 @@ function fakeMetrics(): { metrics: AttemptMetrics; observed: Array<AttemptLedger
 }
 
 /** ledger 收集桩。 */
-function fakeOnLedger(): { onLedger: (e: AttemptLedgerDraft) => void; ledgers: AttemptLedgerDraft[] } {
-  const ledgers: AttemptLedgerDraft[] = [];
+function fakeOnLedger(): { onLedger: (e: AttemptLedgerEvent) => void; ledgers: AttemptLedgerEvent[] } {
+  const ledgers: AttemptLedgerEvent[] = [];
   return { onLedger: (e) => ledgers.push(e), ledgers };
 }
 
@@ -96,7 +97,7 @@ function makeDeps(options: {
   fetchImpl: ExecuteDeps['fetchImpl'];
   selector?: FakeSelector;
   config?: AdapterConfig;
-  onLedger?: (e: AttemptLedgerDraft) => void;
+  onLedger?: (e: AttemptLedgerEvent) => void;
 }): ExecuteDeps {
   const { metrics } = fakeMetrics();
   return {
@@ -231,6 +232,12 @@ describe('executeAssist 成功场景（流式）', () => {
     });
     expect(ledgers[0]!.firstChunkMs).not.toBeNull();
     expect(ledgers[0]!.totalMs).toBeGreaterThanOrEqual(0);
+    // 关联字段随端口入参下发：correlationId 与对外 request_id 同值，callerId/model 同 metrics。
+    expect(ledgers[0]).toMatchObject({
+      correlationId: 'corr-1',
+      callerId: 'caller-1',
+      model: 'ge-streamassist',
+    });
 
     // metrics 与 ledger 同步：一次尝试各一条，callerId/model 附带。
     expect(observed).toHaveLength(1);

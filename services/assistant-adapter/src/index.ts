@@ -3,8 +3,8 @@
  *
  * 本文件只做四件事，装配细节分别留在各模块（入口保持薄）：
  * 1. 读配置：loadConfig 校验环境变量，缺配置直接拒绝启动（错误消息只含变量名）；
- * 2. 拼装：PG 连接池 + 准入 Redis + 单身份 selector + 尝试指标注册表 →
- *    buildAdapterApp（路由、准入链、健康与指标端点都在那里装配）；
+ * 2. 拼装：准入存储连接池 + 准入 Redis + 单身份 selector + 尝试指标注册表 + 日志出口 →
+ *    buildAdapterApp（路由、准入链、健康与指标端点、访问日志都在那里装配）；
  * 3. 启动：app.listen 后输出一行启动日志（只含 host/port，绝不含连接串或令牌）；
  * 4. 关闭编排：SIGTERM/SIGINT 触发 shutdownAdapter 固定序列
  *    （server.close → app.close → redis.close → pool.end，单步失败不阻断后续），
@@ -13,9 +13,10 @@
  * 拼装裁决（brief 未明说处的口径）：
  * - 单身份 identityId 取 config.assistantId：本部署的唯一身份就是配置的 GE 助手，
  *   该值只作台账/指标归因（IdentityLease.identityId），scope 带 channel1 前缀；
- * - onLedger 现阶段落地台账草稿的单行 JSON（草稿字段全部结构化、无提示词与凭证）；
- *   channel1 完整事件组装需要的请求级 correlationId 尚不在 onLedger 端口入参里，
- *   待请求日志接入时随端口扩展补全（执行器与 attempt-event.ts 注释同口径）；
+ * - onLedger 落地一行 JSON：台账草稿加请求级关联字段（callerId、model、correlationId）。
+ *   correlationId 与对外错误体的 request_id、响应头 x-request-id 同值，排障时拿
+ *   request_id 可以直接在日志里检索到对应的尝试；字段全部结构化，无提示词与凭证。
+ *   channel1 完整事件组装（buildChannel1Event）等台账 sink 接入时在同一出口补时间字段；
  * - 连接池由 admission/pool.ts 创建：search_path 在连接建立时固定到 seat_control，
  *   空闲连接错误降级为 warn，连接串不依赖 options 参数；
  * - 启动不等待 Redis/PG 就绪：准入依赖故障时请求按 spec fail closed（503），
@@ -30,6 +31,7 @@ import { ConfigError, loadConfig } from './config.js';
 import { createSingleIdentitySelector } from './identity/single-identity.js';
 import { buildAdapterApp } from './server/app.js';
 import { createAttemptMetrics } from './server/metrics.js';
+import type { RequestLog } from './server/observability.js';
 import { shutdownAdapter } from './server/shutdown.js';
 import { StaticTokenCredentialProvider } from './upstream/credentials.js';
 import { redactText } from './redact.js';
@@ -62,11 +64,19 @@ async function main(): Promise<void> {
     },
   });
 
+  // 日志出口：一行一个 JSON 对象，msg 在前；台账行与逐请求访问日志共用。
+  const log: RequestLog = {
+    info: (obj, msg) => {
+      console.log(JSON.stringify({ msg, ...obj }));
+    },
+  };
+
   const registry = new Registry();
   const app = buildAdapterApp({
     pool,
     redis,
     config,
+    log,
     identitySelector: createSingleIdentitySelector({
       identityId: config.assistantId,
       scope: `channel1:${config.assistantId}`,
@@ -77,8 +87,8 @@ async function main(): Promise<void> {
     executor: {
       fetchImpl: fetch,
       provider: new StaticTokenCredentialProvider(config.bearerToken),
-      onLedger: (draft) => {
-        console.log(JSON.stringify(draft));
+      onLedger: (event) => {
+        log.info(event, 'attempt finished');
       },
       metrics: createAttemptMetrics(registry),
     },

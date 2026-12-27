@@ -63,6 +63,17 @@ export interface AttemptLedgerDraft {
   lease: { identityId: string; scope: string; internalSessionId: string };
 }
 
+/**
+ * onLedger 端口入参：尝试草稿加请求级关联字段。
+ * 台账事件组装（buildChannel1Event 的 callerId/correlationId/model）与关联日志共用这份入参，
+ * correlationId 与对外错误体的 request_id、响应头 x-request-id 同值。
+ */
+export type AttemptLedgerEvent = AttemptLedgerDraft & {
+  callerId: string;
+  model: string;
+  correlationId: string;
+};
+
 /** 尝试指标端口：每次尝试结束（无论成败取消）调用一次。 */
 export interface AttemptMetrics {
   observeAttempt(d: AttemptLedgerDraft & { callerId: string; model: string }): void;
@@ -74,7 +85,7 @@ export interface ExecuteDeps {
   provider: CredentialProvider;
   selector: IdentitySelector;
   config: AdapterConfig;
-  onLedger: (event: AttemptLedgerDraft) => void;
+  onLedger: (event: AttemptLedgerEvent) => void;
   metrics: AttemptMetrics;
 }
 
@@ -223,16 +234,22 @@ export async function* executeAssist(
         totalMs,
         lease: leaseView,
       };
+      const event: AttemptLedgerEvent = {
+        ...draft,
+        callerId: input.callerId,
+        model: input.model,
+        correlationId: input.correlationId,
+      };
       // 台账与指标是依赖端口：回调内抛错不得逃逸进生成器，否则失败路径会
       // 吞掉 error/end、成功路径会丢 end，把可观测性故障放大成断裂流。
       // 两个回调各自独立保护，互不牵连；catch 保持静默。
       try {
-        deps.onLedger(draft);
+        deps.onLedger(event);
       } catch {
         // 3.x 日志层接入后此处应记录依赖故障指标。
       }
       try {
-        deps.metrics.observeAttempt({ ...draft, callerId: input.callerId, model: input.model });
+        deps.metrics.observeAttempt(event);
       } catch {
         // 3.x 日志层接入后此处应记录依赖故障指标。
       }

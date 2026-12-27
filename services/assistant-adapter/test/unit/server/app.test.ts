@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import type { Pool } from 'pg';
 
 import type { AdapterConfig } from '../../../src/config.js';
-import type { AttemptLedgerDraft } from '../../../src/executor/assist-executor.js';
+import type { AttemptLedgerEvent } from '../../../src/executor/assist-executor.js';
 import { createFakeSelector, type FakeSelector } from '../../../src/identity/fake.js';
 import { buildAdapterApp } from '../../../src/server/app.js';
 import type { FetchLike } from '../../../src/upstream/client.js';
@@ -22,6 +22,7 @@ import { StaticTokenCredentialProvider } from '../../../src/upstream/credentials
  * 覆盖九类场景：401 缺凭证、401 防枚举同码、403 未授权模型（上游零调用反证）、
  * 429 RPM 带 Retry-After、429 并发、503 准入存储故障、非流式 200 双关联头、
  * 流式 SSE 分片与结束标记、客户端断开的生成器收尾（加固项 b）。
+ * 另有一组关联日志用例：台账行与逐请求访问日志都能按 request_id 追溯。
  * 租约在真实 Redis 上的释放生命周期由 Task 9 集成套兜底；本文件断言到
  * 「生成器 finally 走到 + selector.release 被调」的层级。
  */
@@ -215,9 +216,11 @@ interface Harness {
   app: ReturnType<typeof buildAdapterApp>;
   selector: FakeSelector;
   redisState: FakeRedisState;
-  ledgers: AttemptLedgerDraft[];
+  ledgers: AttemptLedgerEvent[];
   /** 上游调用登记（URL + init），用于「上游未被调用」的反证与取消断言。 */
   upstreamCalls: Array<{ url: string; init?: RequestInit }>;
+  /** 逐请求访问日志的收集（registerRequestLog 的 info 调用，msg 在前）。 */
+  logEntries: Array<{ msg: string } & Record<string, unknown>>;
 }
 
 /** 组装一套内存依赖的 adapter 应用。 */
@@ -253,12 +256,18 @@ function createHarness(options: HarnessOptions = {}): Harness {
     return baseUpstream(url, init);
   };
 
-  const ledgers: AttemptLedgerDraft[] = [];
+  const ledgers: AttemptLedgerEvent[] = [];
+  const logEntries: Array<{ msg: string } & Record<string, unknown>> = [];
   const app = buildAdapterApp({
     pool,
     redis,
     config: testConfig(),
     identitySelector: selector,
+    log: {
+      info: (obj, msg) => {
+        logEntries.push({ msg, ...(obj as Record<string, unknown>) });
+      },
+    },
     executor: {
       fetchImpl: upstream,
       provider: new StaticTokenCredentialProvider('fake-bearer-token'),
@@ -268,18 +277,26 @@ function createHarness(options: HarnessOptions = {}): Harness {
       metrics: { observeAttempt: () => {} },
     },
   });
-  return { app, selector, redisState: state, ledgers, upstreamCalls };
+  return { app, selector, redisState: state, ledgers, upstreamCalls, logEntries };
 }
 
 /** 发起 /v1/chat/completions 注入请求；token 为 null 时不带 Authorization 头。 */
 function injectChat(
   app: Harness['app'],
-  options: { model?: string; stream?: boolean; token?: string | null; signal?: AbortSignal } = {}
+  options: {
+    model?: string;
+    stream?: boolean;
+    token?: string | null;
+    signal?: AbortSignal;
+    /** 追加的请求头（如调用方自带的 x-request-id）。 */
+    headers?: Record<string, string>;
+  } = {}
 ) {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (options.token !== null) {
     headers.authorization = `Bearer ${options.token ?? VALID_SECRET}`;
   }
+  Object.assign(headers, options.headers);
   return app.inject({
     method: 'POST',
     url: '/v1/chat/completions',
@@ -507,4 +524,80 @@ describe('对话路由上游段（parseChatRequest → 断开接线 → 完整�
     await harness.app.close();
     hanging.closeAll();
   }, 10_000);
+});
+
+describe('关联日志：按 request_id 追溯请求与尝试', () => {
+  /** 过滤出逐请求访问日志行。 */
+  function completedLogs(harness: Harness): Array<{ msg: string } & Record<string, unknown>> {
+    return harness.logEntries.filter((entry) => entry.msg === 'request completed');
+  }
+
+  it('台账行带 correlationId，与响应头 x-request-id 同值', async () => {
+    const harness = createHarness();
+
+    const res = await injectChat(harness.app);
+
+    expect(res.statusCode).toBe(200);
+    expect(harness.ledgers).toHaveLength(1);
+    expect(harness.ledgers[0]).toMatchObject({
+      correlationId: res.headers['x-request-id'],
+      callerId: 'caller-1',
+      model: 'ge-streamassist',
+    });
+  });
+
+  it('调用方传入合法 X-Request-Id 时全程沿用：响应头、台账行、访问日志三处同值', async () => {
+    const harness = createHarness();
+
+    const res = await injectChat(harness.app, { headers: { 'x-request-id': 'req-log-trace-0001' } });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['x-request-id']).toBe('req-log-trace-0001');
+    expect(harness.ledgers[0]?.correlationId).toBe('req-log-trace-0001');
+
+    const completed = completedLogs(harness);
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({
+      route: '/v1/chat/completions',
+      statusCode: 200,
+      callerId: 'caller-1',
+      correlationId: 'req-log-trace-0001',
+    });
+    expect(typeof completed[0]?.durationMs).toBe('number');
+    expect(typeof completed[0]?.sourceIp).toBe('string');
+    // 成功请求没有被拒，访问日志不带 errorCode。
+    expect(completed[0]).not.toHaveProperty('errorCode');
+  });
+
+  it('鉴权被拒的请求没有台账行，访问日志记下状态码与稳定错误码', async () => {
+    const harness = createHarness();
+
+    const res = await injectChat(harness.app, {
+      token: null,
+      headers: { 'x-request-id': 'req-log-anon-0001' },
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(res.json().error.request_id).toBe('req-log-anon-0001');
+    expect(harness.ledgers).toHaveLength(0);
+
+    const completed = completedLogs(harness);
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({
+      route: '/v1/chat/completions',
+      statusCode: 401,
+      callerId: '__anonymous__',
+      correlationId: 'req-log-anon-0001',
+      errorCode: 'caller_api_key_required',
+    });
+  });
+
+  it('健康探针不记访问日志', async () => {
+    const harness = createHarness();
+
+    const res = await harness.app.inject({ method: 'GET', url: '/health/live' });
+
+    expect(res.statusCode).toBe(200);
+    expect(completedLogs(harness)).toHaveLength(0);
+  });
 });

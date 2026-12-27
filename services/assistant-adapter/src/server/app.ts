@@ -27,7 +27,10 @@
  *   注册位置在 correlationHook/errorHandler 之后，响应头含关联 ID；
  * - /metrics：deps.metricsRegistry（生产与 executor 尝试指标共用同一注册表）的
  *   prom-client exposition，另加 onResponse 钩子按准入拒绝累加
- *   jupiter_request_rejections_total（登记口径见 observability.ts）。
+ *   jupiter_request_rejections_total（登记口径见 observability.ts）；
+ * - 逐请求访问日志：deps.log 存在时挂 onResponse 钩子，每请求一行（关联 ID、
+ *   caller_id、状态码、被拒时的稳定错误码），让没有台账行的被拒请求也能按
+ *   request_id 追溯（字段与取舍见 observability.ts 的 registerRequestLog）。
  *
  * 对外错误码纪律：准入链的 401/403/429/503 错误码由共享包产生（均在 contracts
  * AVAILABLE_ERROR_CODES 内）；上游处理错误（AdapterError）的对外码恒 internal_error，
@@ -36,7 +39,8 @@
  * 依赖注入（AdapterAppDeps）：pool/redis/config/identitySelector 由调用方提供；
  * executor 字段透传 executeAssist 依赖中不属于装配职责的部分
  * （fetchImpl/provider/onLedger/metrics），不改变 executeAssist 既有签名；
- * metricsRegistry 缺省时内部新建注册表（/metrics 仍可用，便于测试隔离）。
+ * metricsRegistry 缺省时内部新建注册表（/metrics 仍可用，便于测试隔离）；
+ * log 缺省时不记访问日志。
  */
 
 import type { OutgoingHttpHeaders } from 'node:http';
@@ -82,7 +86,7 @@ import {
   assembleNonStreamResponse,
   type OpenAiChunk,
 } from '../protocol/openai-response.js';
-import { registerMetricsEndpoint } from './observability.js';
+import { registerMetricsEndpoint, registerRequestLog, type RequestLog } from './observability.js';
 
 /** buildAdapterApp 的依赖注入集合。 */
 export interface AdapterAppDeps {
@@ -105,6 +109,11 @@ export interface AdapterAppDeps {
    * 尝试指标与拒绝计数；缺省时内部新建（测试隔离用）。
    */
   metricsRegistry?: Registry;
+  /**
+   * 逐请求访问日志出口（registerRequestLog）。缺省不记（测试隔离用）；
+   * 生产装配注入一行一个 JSON 对象的出口，字段见 observability.ts。
+   */
+  log?: RequestLog;
 }
 
 /** 流式响应头：写首帧时与 correlationHook 已写入的关联 ID 头合并下发。 */
@@ -407,6 +416,9 @@ export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
 
   // ── 第 8 段（只读端点）：/metrics（匿名）+ 准入拒绝计数 onResponse 钩子 ──
   registerMetricsEndpoint(app, deps.metricsRegistry ?? new Registry());
+
+  // ── 第 9 段：逐请求访问日志（onResponse 钩子，带 caller_id 与关联 ID；健康探针不记）──
+  if (deps.log !== undefined) registerRequestLog(app, deps.log);
 
   return app;
 }
