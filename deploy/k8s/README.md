@@ -255,12 +255,17 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
   3.7 秒，以 `[DONE]` 结束。
 - 审计：Squid 访问日志里代理账号的记录全部是到 `*.googleapis.com:443`
   的 CONNECT，状态 `TCP_TUNNEL/200`。
+- New API 接入：用户在九江 New API 建渠道并点「测试」，请求从
+  `moldex-maas-new` 命名空间到达 adapter 并转发到 Google。这说明跨命名
+  空间直连 Service 这条路径可用。这次测试因令牌过期而失败，续期后集群内
+  复测对话返回 200。
 
 试点形态的已知限制（转长跑前逐项处理）：
 
 1. GE 令牌是静态值，写在 Secret 的 `GE_BEARER_TOKEN`，约 1 小时过期。
    过期后对话请求对外返回 502 `internal_error`，台账 error_class 为
-   `upstream_status_401`。自动续期尚未实现，手工续期分两步：
+   `upstream_status_401`。New API 侧看到的是 502 加内层 Google 401 的
+   文案（2026-12-27 实测出现）。自动续期尚未实现，手工续期分两步：
    `kubectl -n jupiter apply -f assistant-adapter.yaml`，再执行
    `kubectl -n jupiter rollout restart deploy/assistant-adapter`（期望
    输出 `deployment.apps/assistant-adapter restarted`）。只 apply 不
@@ -272,6 +277,8 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
    数据自行完成。派发接线归 seat-router 后恢复统一入口。
 4. 响应不带 `usage`。GE streamAssist 不返回 token 用量，台账按次记
    `query_count: 1`。按 token 计费的网关需要把这个模型配成按次计费。
+5. adapter 的结构化日志不含返回给调用方的 `request_id`。排障只能按时间
+   和 attemptId 对照；按 `request_id` 检索日志的能力待补。
 
 未实测（现场或后续轮补）：
 
