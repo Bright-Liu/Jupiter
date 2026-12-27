@@ -11,7 +11,7 @@ linux/amd64。镜像在 arm64 构建机上交叉构建，全部走占位符，�
 | `seat-ledger.yaml` | 台账服务：ConfigMap + Secret + Deployment(1 副本) + Service |
 | `seat-agent.yaml` | 坐席执行面：Secret + Deployment(1 副本起步，initContainer 灌 agy-shell 运行树) |
 | `web-console.yaml` | 管理控制台：nginx ConfigMap + Deployment(2 副本) + Service |
-| `assistant-adapter.yaml` | 通道一适配器：ConfigMap + Secret + Deployment(2 副本) + Service（GE 实弹接线时才部署） |
+| `assistant-adapter.yaml` | 通道一适配器：ConfigMap + Secret + Deployment(2 副本) + Service（2026-12-27 已在九江集群试点部署，记录与限制见「验证状态」节） |
 | `postgres-redis-incluster.yaml` | ⚠️ 仅试点：in-cluster PG/Redis（StatefulSet + PVC） |
 | `network-policies.yaml` | 网络策略：default-deny ingress + 按调用关系放行（见「安全基线」节） |
 
@@ -149,11 +149,11 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 
 | 占位符 | 出现文件 | 取什么值、来源 |
 | :--- | :--- | :--- |
-| `<NAMESPACE>` | 全部六个文件 | k8s 命名空间名，九江现场定（如 `jupiter`） |
+| `<NAMESPACE>` | 全部文件 | k8s 命名空间名，九江现场定（如 `jupiter`） |
 | `<REGISTRY>` / `<PROJECT>` | 五个 workload 文件 | 镜像仓库地址与项目名，与第 0 步 `JUPITER_REGISTRY`/`JUPITER_PROJECT` 一致 |
 | `<GIT_SHA>` | 五个 workload 文件 | 第 0 步构建输出的 HEAD 短 sha |
-| `<DB_USER>` / `<DB_PASSWORD>` / `<PG_HOST>` / `<PG_PORT>` / `<DB_NAME>` | seat-router.yaml、seat-ledger.yaml | 现场 PG 账号与地址；in-cluster 试点见 `postgres-redis-incluster.yaml` 尾注 |
-| `<REDIS_HOST>` / `<REDIS_PORT>` | seat-router.yaml | 现场 Redis 地址 |
+| `<DB_USER>` / `<DB_PASSWORD>` / `<PG_HOST>` / `<PG_PORT>` / `<DB_NAME>` | seat-router.yaml、seat-ledger.yaml、assistant-adapter.yaml | 现场 PG 账号与地址；in-cluster 试点见 `postgres-redis-incluster.yaml` 尾注。adapter 的连接串还必须带 `options` 参数，见「数据库约定」 |
+| `<REDIS_HOST>` / `<REDIS_PORT>` | seat-router.yaml、assistant-adapter.yaml | 现场 Redis 地址 |
 | `<REDIS_PASSWORD>` | postgres-redis-incluster.yaml、seat-router.yaml | Redis 口令；in-cluster 试点时两处必须同值（redis-incluster-secret 与 REDIS_URL 密码段），见第 1 步第 4 项 |
 | `<ADMIN_TOKENS_COMMA_SEPARATED>` / `<OPS_TOKENS_COMMA_SEPARATED>` | seat-router.yaml、seat-ledger.yaml | 管理/运维令牌，逗号分隔，至少一组；生成方式现场定（如 `openssl rand -hex 24`） |
 | `<PROXY_CIDRS_E_G_10_42_0_0_16>` | seat-router.yaml | 信任的代理网段（nginx/ingress 侧）；无代理链路时留空字符串 |
@@ -164,12 +164,20 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 | `<RECEIPT_FILE_NAME>` | seat-agent.yaml | `/opt/agy` 下安装收据文件名；`AGY_AGENT_RECEIPT_PATH` 与期望 sha 至少配其一才能启动身份 |
 | `<POSTGRES_PASSWORD>` | postgres-redis-incluster.yaml | 仅试点：in-cluster PG 口令 |
 | `<STORAGE_CLASS_NAME>` | postgres-redis-incluster.yaml（注释内） | 仅试点：集群存储类；用默认 StorageClass 则不填 |
+| `<GE_PROJECT_ID>` / `<GE_APP_ID>` | assistant-adapter.yaml | GE 项目与引擎 ID，属标识不是凭据；取值来源见 Virgo 号池设计的 GE 准备流程 |
+| `<GE_BEARER_TOKEN>` | assistant-adapter.yaml | GE 上游 Bearer 令牌，约 1 小时过期；续期步骤见「验证状态」节的试点限制；禁止入库 |
+| `<PROXY_USER>` / `<PROXY_PASSWORD>` / `<PROXY_HOST>` / `<PROXY_PORT>` | assistant-adapter.yaml | 出海 HTTP 代理的账号与地址；九江现场复用公司海外 Squid，凭证禁止入库 |
 
 ## 数据库约定
 
 - 共库不同 schema：seat-router 用 `seat_control`，seat-ledger 用 `seat_ledger`。
-- 连接串用 `?schema=<schema>` 传给 node-pg-migrate 与服务（pg 客户端
-  search_path）。
+- 连接串用 `?schema=<schema>` 传给 node-pg-migrate。pg 客户端不识别这个
+  参数（2026-12-27 九江实测：adapter 用该写法查准入表报 42P01）。
+- 服务的 search_path 由谁固定，分两种情况：
+  - seat-router 在每个连接建立时执行 `SET search_path TO seat_control`，
+    连接串不需要额外参数。
+  - assistant-adapter 的连接池不在代码里设 search_path，连接串必须带
+    `?options=-c%20search_path%3Dseat_control`。
 - Redis 连接串必须带密码段（`redis://:<REDIS_PASSWORD>@host:port/0`）：
   in-cluster Redis 以 requirepass 启动，并以 noeviction 运行（承载限流计数与
   并发租约，禁止淘汰；内存写满时写入报错、服务侧 fail closed，属预期语义）。
@@ -229,19 +237,59 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 - 模板过 `yamllint`（零告警）与结构核对（apiVersion/kind/name/namespace、
   image/resources/liveness 全量在位）。
 
+九江真机实测（2026-12-27，assistant-adapter 试点）：
+
+- 部署：`assistant-adapter.yaml` 渲染后 apply 到 `jupiter` 命名空间，镜像
+  `assistant-adapter:b0aeb35`，2 副本 Running。`/health/live` 与
+  `/health/ready` 均 200。
+- 安全基线：Pod 在只读根文件系统、drop ALL、不挂 ServiceAccount token 的
+  配置下启动并完成下列请求。这相当于安全基线清单第 1 项在 adapter 上的
+  实证。
+- 出海：集群节点与 jupiter 命名空间内 Pod 经公司海外 Squid 访问
+  `https://discoveryengine.googleapis.com/` 返回 404。404 是根路径的正常
+  响应，说明出口链路与 TLS 都通。Pod 内 Node 22.24 的全局 fetch 靠
+  `NODE_USE_ENV_PROXY=1` 加 `HTTPS_PROXY` 走代理，不需要改代码。
+- 真实响应：集群内用测试 caller 的 key 调 adapter。`GET /v1/models`
+  返回 200 与 `ge-streamassist`。非流式对话返回 200，耗时 7.2 秒，回复
+  `OK`。流式对话返回 200，Content-Type 为 `text/event-stream`，首片
+  3.7 秒，以 `[DONE]` 结束。
+- 审计：Squid 访问日志里代理账号的记录全部是到 `*.googleapis.com:443`
+  的 CONNECT，状态 `TCP_TUNNEL/200`。
+
+试点形态的已知限制（转长跑前逐项处理）：
+
+1. GE 令牌是静态值，写在 Secret 的 `GE_BEARER_TOKEN`，约 1 小时过期。
+   过期后对话请求对外返回 502 `internal_error`，台账 error_class 为
+   `upstream_status_401`。自动续期尚未实现，手工续期分两步：
+   `kubectl -n jupiter apply -f assistant-adapter.yaml`，再执行
+   `kubectl -n jupiter rollout restart deploy/assistant-adapter`（期望
+   输出 `deployment.apps/assistant-adapter restarted`）。只 apply 不
+   restart 时 Pod 仍在用旧令牌，因为 Deployment 不随 Secret 变更滚动。
+2. 代理凭证以 Basic 认证内嵌在 `HTTPS_PROXY`，公网段是明文传输。
+   转长跑前改成集群内 SSH 隧道。
+3. 本轮接法是 New API 直连 adapter，不经 seat-router。seat-router 的
+   限额与审计不覆盖这部分流量，准入由 adapter 用同一套 control-plane
+   数据自行完成。派发接线归 seat-router 后恢复统一入口。
+4. 响应不带 `usage`。GE streamAssist 不返回 token 用量，台账按次记
+   `query_count: 1`。按 token 计费的网关需要把这个模型配成按次计费。
+
 未实测（现场或后续轮补）：
 
-1. 全部 k8s 模板未在真实集群 apply 过；本机 kubectl 无集群，client dry-run
-   需要连 API discovery，无法离线执行。
+1. seat-router、postgres-redis-incluster、assistant-adapter 三个模板已在
+   九江真机 apply（seat-router 见
+   `openspec/changes/add-platform-foundation/e6-verification.md`）。其余
+   模板未在真实集群 apply 过；本机 kubectl 无集群，client dry-run 需要连
+   API discovery，无法离线执行。
 2. seat-agent 的 initContainer + emptyDir 灌 agy-shell 运行树：方案未经端到端
    实测（E1 真机联调项）。失败的回退方案是把运行树打进 seat-agent 镜像。
 3. seat-agent 镜像内不含 agy 运行树的完整身份启动链路（E1 五项）。
 4. seat-ledger 多副本并发迁移未验证，副本固定 1。
 5. web-console 镜像未本机构建（依赖根锁文件合并对齐后再构建，见风险注记）。
 6. 资源 requests/limits 全部是保守初值，待真机压测校准。
-7. 安全基线本轮新增项全部未真机验证：readOnlyRootFilesystem（含 migrate Job
-   的 HOME=/tmp 兜底、nginx /tmp 依赖）、PG uid 70 运行、Redis requirepass 与
-   带密码探针、seat-agent 360s 宽限 + preStop，清单见「安全基线」节。
+7. 安全基线本轮新增项除 adapter 的只读根文件系统外都未真机验证：
+   readOnlyRootFilesystem（含 migrate Job 的 HOME=/tmp 兜底、nginx /tmp
+   依赖）、PG uid 70 运行、Redis requirepass 与带密码探针、seat-agent
+   360s 宽限 + preStop，清单见「安全基线」节。
 8. NetworkPolicy 未真机验证：CNI 是否执行策略、放行关系是否与实际调用方一致；
    New API（E6 在途）与 assistant-adapter 不同命名空间的来源放行待补
    （adapter 同命名空间的放行规则已随模板提供）。
