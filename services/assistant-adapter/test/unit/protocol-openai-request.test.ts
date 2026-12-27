@@ -344,6 +344,13 @@ describe('parseChatRequest 拒绝清单', () => {
     }
   });
 
+  it('丢弃模式关闭时（夹具未设 dropUnsupportedParams）同样拒绝：缺省行为是严格', () => {
+    parseInvalid(
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: 'q' }], tools: [] },
+      testConfig(),
+    );
+  });
+
   it('messages 内 image_url part 必须拒绝（多模态不支持）', () => {
     const err = parseInvalid(
       {
@@ -540,5 +547,70 @@ describe('model_not_allowed 回显截断（阶段一加固 e 项）', () => {
     );
 
     expect(err.message).toBe(`model_not_allowed: ${'n'.repeat(64)}`);
+  });
+});
+
+describe('parseChatRequest 丢弃模式（dropUnsupportedParams）', () => {
+  /** 打开丢弃模式的配置：其余字段与基础夹具一致。 */
+  function lenientConfig(): AdapterConfig {
+    return { ...testConfig(), dropUnsupportedParams: true };
+  }
+
+  /** agent 客户端（如 dsh）的典型请求：带工具定义，也带 adapter 不读取的输出上限等字段。 */
+  const agentRequest = {
+    model: 'ge-streamassist',
+    messages: [{ role: 'user', content: '你好' }],
+    tools: [
+      { type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: {} } } },
+    ],
+    tool_choice: 'auto',
+    response_format: { type: 'json_object' },
+    max_completion_tokens: 1024,
+    stream_options: { include_usage: true },
+  };
+
+  it('不支持的参数出现时不抛，droppedParams 按清单顺序列出，queryText 不受影响', () => {
+    const req = parseOk(agentRequest, lenientConfig());
+
+    expect(req.queryText).toBe('你好');
+    expect(req.droppedParams).toEqual(['tools', 'tool_choice', 'response_format']);
+  });
+
+  it('没有不支持参数时 droppedParams 为空数组', () => {
+    const req = parseOk(
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: '你好' }] },
+      lenientConfig(),
+    );
+
+    expect(req.droppedParams).toEqual([]);
+  });
+
+  it('缺省（开关关闭）仍是严格拒绝：同一请求点名 tools', () => {
+    const err = parseInvalid(agentRequest, testConfig());
+
+    expect(err.message).toBe('unsupported parameter: tools');
+  });
+
+  it('丢弃模式不放宽其他校验：多模态分片、非法 user、非法 model 照旧拒绝', () => {
+    const imageErr = parseInvalid(
+      {
+        model: 'ge-streamassist',
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://x/y.png' } }] }],
+      },
+      lenientConfig(),
+    );
+    expect(imageErr.message).toContain('image_url');
+
+    const userErr = parseInvalid(
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: 'q' }], user: 'a:b' },
+      lenientConfig(),
+    );
+    expect(userErr.message).toContain('user');
+
+    const modelErr = parseInvalid(
+      { model: 'gpt-4o', messages: [{ role: 'user', content: 'q' }], tools: [] },
+      lenientConfig(),
+    );
+    expect(modelErr.message).toContain('model_not_allowed');
   });
 });

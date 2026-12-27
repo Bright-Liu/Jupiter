@@ -12,7 +12,10 @@
  * - systemPrompt 单独记录首条 system 文本供会话键摘要（Task 6 消费），
  *   空 system（空串/纯空白）视为 null；
  * - 不支持参数 tools/tool_choice/functions/response_format 出现即点名拒绝；
- *   image_url 等多模态分片拒绝；unknown 顶层字段宽容放行。
+ *   image_url 等多模态分片拒绝；unknown 顶层字段宽容放行；
+ * - 丢弃模式（config.dropUnsupportedParams）：上述四个参数不再拒绝，记入
+ *   droppedParams 后放行。后续解析本就不读取它们，等价于丢弃。供 agent 类客户端
+ *   （每次请求都带 tools）使用，本服务仍不具备函数调用能力。
  */
 
 import { KEY_COMPONENT_PATTERN } from '@jupiter/contracts';
@@ -35,6 +38,8 @@ export interface ChatRequest {
   explicitSessionId: string | null;
   /** stream 缺省 false。 */
   stream: boolean;
+  /** 丢弃模式下被丢弃的不支持参数名，按下方清单顺序；无丢弃或未开丢弃模式时为空数组。 */
+  droppedParams: string[];
 }
 
 /** streamAssist v1 请求体形态：只含 query 与按需 generationSpec。 */
@@ -153,10 +158,11 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
   }
   const messages = messagesResult.data;
 
-  // 不支持参数：出现即点名拒绝（undefined 视为未出现，null 也算出现）。
-  const unsupported = UNSUPPORTED_TOP_LEVEL_PARAMS.find((name) => fields[name] !== undefined);
-  if (unsupported !== undefined) {
-    throw invalidRequest(`unsupported parameter: ${unsupported}`);
+  // 不支持参数（undefined 视为未出现，null 也算出现）：缺省点名拒绝；
+  // 丢弃模式只记录，后续解析不读取它们，等价于丢弃。
+  const unsupported = UNSUPPORTED_TOP_LEVEL_PARAMS.filter((name) => fields[name] !== undefined);
+  if (unsupported.length > 0 && !config.dropUnsupportedParams) {
+    throw invalidRequest(`unsupported parameter: ${unsupported[0]}`);
   }
 
   // user：显式会话标识，必须满足键组件模式（禁止 `:` 等分隔符）；null 视为未提供。
@@ -216,6 +222,7 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
     firstUserMessage,
     explicitSessionId,
     stream: streamField === true,
+    droppedParams: unsupported,
   };
 }
 

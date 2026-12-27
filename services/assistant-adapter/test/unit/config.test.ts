@@ -67,6 +67,8 @@ describe('loadConfig', () => {
     expect(config.redisUrl).toBe('redis://cache:6379');
     // 未配置可信代理时为空数组：直连地址即来源。
     expect(config.trustedProxyCidrs).toEqual([]);
+    // 缺省严格模式：不支持的请求参数出现即拒绝。
+    expect(config.dropUnsupportedParams).toBe(false);
   });
 
   it('applies every optional override individually', () => {
@@ -144,6 +146,22 @@ describe('loadConfig admission variables', () => {
     });
 
     expect(config.trustedProxyCidrs).toEqual([]);
+  });
+});
+
+describe('loadConfig ADAPTER_DROP_UNSUPPORTED_PARAMS', () => {
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+    ADAPTER_REDIS_URL: 'redis://cache/0',
+  };
+
+  it('只接受 true 与 false，其他取值按非法变量名报错', () => {
+    expect(loadConfig({ ...env, ADAPTER_DROP_UNSUPPORTED_PARAMS: 'true' }).dropUnsupportedParams).toBe(true);
+    expect(loadConfig({ ...env, ADAPTER_DROP_UNSUPPORTED_PARAMS: 'false' }).dropUnsupportedParams).toBe(false);
+
+    const error = expectConfigError({ ...env, ADAPTER_DROP_UNSUPPORTED_PARAMS: 'yes' });
+    expect(error.message).toContain('ADAPTER_DROP_UNSUPPORTED_PARAMS');
   });
 });
 

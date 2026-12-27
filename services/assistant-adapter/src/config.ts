@@ -22,6 +22,12 @@ export interface AdapterConfig {
   redisUrl: string;
   /** 可信代理网段（ADAPTER_TRUSTED_PROXY_CIDRS 逗号分隔）。空数组=无信任代理，直连地址即来源。 */
   trustedProxyCidrs: string[];
+  /**
+   * 是否丢弃不支持的请求参数而不是拒绝（ADAPTER_DROP_UNSUPPORTED_PARAMS，缺省 false）。
+   * agent 类客户端每次请求都带 tools；本服务没有函数调用能力，缺省按 invalid_request 拒绝。
+   * 打开后丢弃这些参数并照常处理，被丢弃的参数名列在响应头与访问日志里。
+   */
+  dropUnsupportedParams: boolean;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -48,6 +54,7 @@ const EnvSchema = z.object({
   ADAPTER_DATABASE_URL: z.string().trim().min(1),
   ADAPTER_REDIS_URL: z.string().trim().min(1),
   ADAPTER_TRUSTED_PROXY_CIDRS: z.string().optional(),
+  ADAPTER_DROP_UNSUPPORTED_PARAMS: z.enum(['true', 'false']).optional(),
 });
 
 /**
@@ -165,5 +172,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
       values.ADAPTER_TRUSTED_PROXY_CIDRS !== undefined
         ? parseTrustedProxyCidrs(values.ADAPTER_TRUSTED_PROXY_CIDRS)
         : [],
+    // 只认字面量 true，其余合法取值只有 false：拼错的取值在 schema 阶段就按非法变量名报错。
+    dropUnsupportedParams: values.ADAPTER_DROP_UNSUPPORTED_PARAMS === 'true',
   };
 }

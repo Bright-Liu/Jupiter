@@ -31,6 +31,12 @@ const REJECTION_REASONS: ReadonlySet<string> = new Set(['401', '403', '429', '50
 /** 未鉴权请求在拒绝指标 caller_id 标签里的占位（语义同 seat-router ANONYMOUS_CALLER_ID）。 */
 export const ANONYMOUS_CALLER_ID = '__anonymous__';
 
+/**
+ * 丢弃模式下被丢弃的不支持参数所写入的响应头（逗号分隔）。
+ * 调用方据此知道请求被改写过；访问日志从同一个头读取，不另存请求级状态。
+ */
+export const DROPPED_PARAMS_HEADER = 'x-jupiter-dropped-params';
+
 /** 逐请求访问日志端口：一行结构化日志。obj 只含下面列出的安全字段，不含凭证与提示词。 */
 export interface RequestLog {
   info: (obj: object, msg: string) => void;
@@ -48,13 +54,15 @@ export interface RequestLog {
  * - 路由记模板（routeOptions.url），未匹配路由固定记 unmatched，防止 404 路径
  *   的随机 URL 打爆日志；
  * - /health/ 探针不记：kubelet 每 10 秒一次，记下来全是噪声；
- * - 鉴权前被拒的请求没有身份，caller_id 记匿名占位（与拒绝指标同口径）。
+ * - 鉴权前被拒的请求没有身份，caller_id 记匿名占位（与拒绝指标同口径）；
+ * - 丢弃模式下附 droppedParams（读自 DROPPED_PARAMS_HEADER）。
  */
 export function registerRequestLog(app: FastifyInstance, log: RequestLog): void {
   app.addHook('onResponse', async (request: FastifyRequest, reply: FastifyReply) => {
     const route = request.routeOptions?.url ?? 'unmatched';
     if (route.startsWith('/health/')) return;
     const callerId = request.caller?.callerId;
+    const droppedParams = reply.getHeader(DROPPED_PARAMS_HEADER);
     log.info(
       {
         route,
@@ -64,6 +72,8 @@ export function registerRequestLog(app: FastifyInstance, log: RequestLog): void 
         correlationId: request.correlationId,
         sourceIp: request.ip,
         ...(request.rejectionCode !== undefined ? { errorCode: request.rejectionCode } : {}),
+        // 丢弃模式下才有：本次请求被丢弃的不支持参数。
+        ...(typeof droppedParams === 'string' ? { droppedParams } : {}),
       },
       'request completed'
     );

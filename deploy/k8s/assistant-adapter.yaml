@@ -38,6 +38,11 @@ data:
   # HTTPS_PROXY 放 Secret（同一 Deployment 引用）。集群内地址必须进 NO_PROXY。
   NODE_USE_ENV_PROXY: "1"
   NO_PROXY: "localhost,127.0.0.1,::1,.svc,.cluster.local"
+  # agent 类客户端（如 dsh）每次请求都带 tools。本服务没有函数调用能力，缺省对
+  # tools / tool_choice / functions / response_format 出现即拒绝（400）。打开后改为
+  # 丢弃并照常处理，被丢弃的参数名列在响应头 x-jupiter-dropped-params 与访问日志里。
+  # 代价：这类客户端在该模型上用不了工具调用。取值只有 true / false，缺省 false。
+  ADAPTER_DROP_UNSUPPORTED_PARAMS: "true"
   # 需要改模型映射时再加（JSON 对象，取值全为字符串；缺省 {"ge-streamassist": ""}）：
   # GE_MODEL_MAP: '{"ge-streamassist": "<MODEL_NAME>"}'
 ---
@@ -146,6 +151,11 @@ spec:
                 configMapKeyRef:
                   name: assistant-adapter-config
                   key: NO_PROXY
+            - name: ADAPTER_DROP_UNSUPPORTED_PARAMS
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: ADAPTER_DROP_UNSUPPORTED_PARAMS
             - name: ADAPTER_DATABASE_URL
               valueFrom:
                 secretKeyRef:

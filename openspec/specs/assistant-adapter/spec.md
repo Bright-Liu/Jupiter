@@ -20,6 +20,16 @@ assistant-adapter SHALL 提供 `/v1/chat/completions`，支持流式与非流式
 - **WHEN** caller 请求未授权模型
 - **THEN** 服务在调用上游前返回 403 `model_not_allowed`，且不产生 Google 查询
 
+#### Scenario: 不支持的请求参数
+
+- **WHEN** 请求携带 `tools`、`tool_choice`、`functions` 或 `response_format`
+- **THEN** 服务在调用上游前返回 400，错误消息点名该参数，且不产生 Google 查询
+
+#### Scenario: 丢弃模式
+
+- **WHEN** 部署方设置 `ADAPTER_DROP_UNSUPPORTED_PARAMS=true`，且请求携带上述任一参数
+- **THEN** 服务丢弃这些参数并照常处理，响应头 `x-jupiter-dropped-params` 与访问日志列出被丢弃的参数名；服务不因此获得函数调用能力
+
 ### Requirement: streamAssist v1 协议
 
 上游请求 MUST 使用 v1 `streamAssist` 与 `query.text`，不得依赖 v1alpha 专属跳过字段。每个上游请求 MUST 携带有效 Bearer 令牌与 `X-Goog-User-Project`。

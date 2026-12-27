@@ -23,6 +23,7 @@ Jupiter 坐席池化平台的 GE 通道服务：把 GE（Google Cloud Discovery 
 - GE 侧配额耗尽（上游 429）：分类为 `upstream_status_429`，执行编排不自动重试（429 不在输出开始前的重试范围，见 `src/executor/assist-executor.ts`）；对外 HTTP 502——上游原始状态只进指标与台账、不透传给调用方——`code` 同样恒为 `internal_error`。是否换身份重试由调度策略决定，本服务不做。
 - caller 侧限额与准入依赖故障：RPM/并发超限 429（`caller_rpm_limit_exceeded` / `caller_concurrency_limit_exceeded`，带秒级 `Retry-After`）、准入依赖故障 503 fail closed（`admission_store_unavailable`），均由共享准入包产生。
 - 日配额未实现：日池、`daily_cap` 与 `daily_quota_exhausted`（draft 码）不在本服务，本服务不会产生该错误。
+- 不支持的请求参数：`tools`、`tool_choice`、`functions`、`response_format` 出现即按 `invalid_request` 拒绝（HTTP 400，消息点名参数，见 `src/protocol/openai-request.ts`）。agent 类客户端每次请求都带 `tools`，要让它们对话需设 `ADAPTER_DROP_UNSUPPORTED_PARAMS=true`：改为丢弃并照常处理，被丢弃的参数名列在响应头 `x-jupiter-dropped-params` 与访问日志。本服务不提供函数调用能力，这类客户端在该模型上用不了工具。
 
 多身份调度属于调度域（scheduling change）职责，不在本服务实现。
 

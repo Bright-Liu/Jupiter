@@ -86,7 +86,12 @@ import {
   assembleNonStreamResponse,
   type OpenAiChunk,
 } from '../protocol/openai-response.js';
-import { registerMetricsEndpoint, registerRequestLog, type RequestLog } from './observability.js';
+import {
+  DROPPED_PARAMS_HEADER,
+  registerMetricsEndpoint,
+  registerRequestLog,
+  type RequestLog,
+} from './observability.js';
 
 /** buildAdapterApp 的依赖注入集合。 */
 export interface AdapterAppDeps {
@@ -278,6 +283,11 @@ async function handleChatCompletions(
       : new AdapterError({ kind: 'invalid_request', detail: String(err), cause: err });
     respondAdapterError(reply, correlationId, error);
     return;
+  }
+  // 丢弃模式：被丢弃的不支持参数写进响应头。流式路径写首帧时会把已设的响应头一并下发，
+  // 访问日志也从同一个头读取。调用方据此知道请求被改写过，不静默。
+  if (req.droppedParams.length > 0) {
+    reply.header(DROPPED_PARAMS_HEADER, req.droppedParams.join(','));
   }
 
   // 客户端断开 → 取消上游与生成器。三条互补信号收敛到同一个 AbortController：

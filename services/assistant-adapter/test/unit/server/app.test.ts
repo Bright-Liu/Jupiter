@@ -210,6 +210,8 @@ interface HarnessOptions {
   findByHashError?: Error;
   /** 上游 fetch 实现；缺省为一次性完整 SSE 成功流。 */
   fetchImpl?: FetchLike;
+  /** 打开「丢弃不支持参数」开关（ADAPTER_DROP_UNSUPPORTED_PARAMS）；缺省关闭即严格拒绝。 */
+  dropUnsupportedParams?: boolean;
 }
 
 interface Harness {
@@ -261,7 +263,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
   const app = buildAdapterApp({
     pool,
     redis,
-    config: testConfig(),
+    config: { ...testConfig(), dropUnsupportedParams: options.dropUnsupportedParams },
     identitySelector: selector,
     log: {
       info: (obj, msg) => {
@@ -290,6 +292,8 @@ function injectChat(
     signal?: AbortSignal;
     /** 追加的请求头（如调用方自带的 x-request-id）。 */
     headers?: Record<string, string>;
+    /** 追加进请求体的字段（如 agent 客户端的 tools）。 */
+    extraBody?: Record<string, unknown>;
   } = {}
 ) {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -305,6 +309,7 @@ function injectChat(
       model: options.model ?? 'ge-streamassist',
       stream: options.stream ?? false,
       messages: [{ role: 'user', content: 'hi' }],
+      ...options.extraBody,
     },
     signal: options.signal,
   });
@@ -599,5 +604,59 @@ describe('关联日志：按 request_id 追溯请求与尝试', () => {
 
     expect(res.statusCode).toBe(200);
     expect(completedLogs(harness)).toHaveLength(0);
+  });
+});
+
+describe('不支持的请求参数：缺省严格拒绝，开关打开后丢弃并明示', () => {
+  /** agent 客户端（如 dsh）的典型附加字段：工具定义与工具选择。 */
+  const agentFields = {
+    tools: [
+      { type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: {} } } },
+    ],
+    tool_choice: 'auto',
+  };
+
+  it('缺省严格拒绝：400 且消息点名 tools，上游零调用，无丢弃响应头', async () => {
+    const harness = createHarness();
+
+    const res = await injectChat(harness.app, { extraBody: agentFields });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.message).toBe('unsupported parameter: tools');
+    expect(harness.upstreamCalls).toHaveLength(0);
+    expect(res.headers['x-jupiter-dropped-params']).toBeUndefined();
+  });
+
+  it('开关打开：照常对话返回 200，响应头与访问日志列出被丢弃的参数', async () => {
+    const harness = createHarness({ dropUnsupportedParams: true });
+
+    const res = await injectChat(harness.app, { extraBody: agentFields });
+
+    expect(res.statusCode).toBe(200);
+    expect(harness.upstreamCalls).toHaveLength(1);
+    expect(res.headers['x-jupiter-dropped-params']).toBe('tools,tool_choice');
+    const completed = harness.logEntries.filter((entry) => entry.msg === 'request completed');
+    expect(completed[0]).toMatchObject({ statusCode: 200, droppedParams: 'tools,tool_choice' });
+  });
+
+  it('开关打开：流式响应同样带丢弃响应头', async () => {
+    const harness = createHarness({ dropUnsupportedParams: true });
+
+    const res = await injectChat(harness.app, { stream: true, extraBody: agentFields });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(res.headers['x-jupiter-dropped-params']).toBe('tools,tool_choice');
+  });
+
+  it('没有丢弃任何参数时不出现该响应头', async () => {
+    const harness = createHarness({ dropUnsupportedParams: true });
+
+    const res = await injectChat(harness.app);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['x-jupiter-dropped-params']).toBeUndefined();
+    const completed = harness.logEntries.filter((entry) => entry.msg === 'request completed');
+    expect(completed[0]).not.toHaveProperty('droppedParams');
   });
 });
