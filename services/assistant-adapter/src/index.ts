@@ -16,14 +16,16 @@
  * - onLedger 现阶段落地台账草稿的单行 JSON（草稿字段全部结构化、无提示词与凭证）；
  *   channel1 完整事件组装需要的请求级 correlationId 尚不在 onLedger 端口入参里，
  *   待请求日志接入时随端口扩展补全（执行器与 attempt-event.ts 注释同口径）；
+ * - 连接池由 admission/pool.ts 创建：search_path 在连接建立时固定到 seat_control，
+ *   空闲连接错误降级为 warn，连接串不依赖 options 参数；
  * - 启动不等待 Redis/PG 就绪：准入依赖故障时请求按 spec fail closed（503），
  *   依赖恢复后同一进程自愈（Redis 自动重连、探针每请求实时执行）。
  */
 
 import { createAdmissionRedis } from '@jupiter/admission';
 import { Registry } from 'prom-client';
-import { Pool } from 'pg';
 
+import { createAdmissionPool } from './admission/pool.js';
 import { ConfigError, loadConfig } from './config.js';
 import { createSingleIdentitySelector } from './identity/single-identity.js';
 import { buildAdapterApp } from './server/app.js';
@@ -45,10 +47,15 @@ main().catch((error: unknown) => {
 async function main(): Promise<void> {
   const config = loadConfig(process.env);
 
-  const pool = new Pool({ connectionString: config.databaseUrl });
+  // 连接池：search_path 固定到 seat_control，空闲连接错误降级为脱敏后的 warn（admission/pool.ts）。
+  const pool = createAdmissionPool(config.databaseUrl, {
+    warn: (obj, msg) => {
+      console.warn(JSON.stringify({ msg, ...obj }));
+    },
+  });
   // 连接层 error 事件经共享包兜底监听；这里接入脱敏后的结构化 warn（共享包 Task 8 交接项）。
   const redis = createAdmissionRedis(config.redisUrl, {
-    warn: (obj: object, msg: string) => {
+    warn: (obj, msg) => {
       const err = (obj as { err?: unknown }).err;
       const detail = err instanceof Error ? redactText(err.message) : undefined;
       console.warn(JSON.stringify({ msg, ...(detail !== undefined ? { error: detail } : {}) }));

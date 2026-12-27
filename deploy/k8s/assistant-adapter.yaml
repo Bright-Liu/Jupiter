@@ -53,9 +53,10 @@ type: Opaque
 stringData:
   # 以下占位符的值在接线 GE 实弹时填，禁止提交真实值。
   # 准入存储连接串：与 seat-router 管理面同一套 control-plane PostgreSQL。
-  # 末尾的 options 参数不能省：adapter 的连接池不在代码里固定 search_path，
-  # 必须由连接串把 search_path 设到 seat_control（2026-12-27 集群实测：不带时
-  # 查 callers 报 42P01；`?schema=` 写法 PostgreSQL 不识别，同样 42P01）。
+  # 末尾的 options 参数保留作双保险：2026-12-27 之后的镜像已在连接建立时自行执行
+  # SET search_path TO seat_control（services/assistant-adapter/src/admission/pool.ts），
+  # 旧镜像仍依赖这个参数。`?schema=` 写法 PostgreSQL 不识别，不要用
+  # （集群实测：连接池不设 search_path 且不带 options 时查 callers 报 42P01）。
   ADAPTER_DATABASE_URL: "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>?options=-c%20search_path%3Dseat_control"
   # 准入限流 Redis 连接串（与 seat-router 共享同一 Redis）。
   ADAPTER_REDIS_URL: "redis://<REDIS_HOST>:<REDIS_PORT>/0"

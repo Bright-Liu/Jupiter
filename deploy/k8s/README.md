@@ -172,12 +172,14 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 
 - 共库不同 schema：seat-router 用 `seat_control`，seat-ledger 用 `seat_ledger`。
 - 连接串用 `?schema=<schema>` 传给 node-pg-migrate。pg 客户端不识别这个
-  参数（2026-12-27 九江实测：adapter 用该写法查准入表报 42P01）。
+  参数（2026-12-27 九江实测：连接池不设 search_path 的旧版 adapter 用该写法
+  查准入表报 42P01）。
 - 服务的 search_path 由谁固定，分两种情况：
   - seat-router 在每个连接建立时执行 `SET search_path TO seat_control`，
     连接串不需要额外参数。
-  - assistant-adapter 的连接池不在代码里设 search_path，连接串必须带
-    `?options=-c%20search_path%3Dseat_control`。
+  - assistant-adapter 2026-12-27 起同样在连接建立时固定 search_path
+    （`src/admission/pool.ts`）。连接串的 `options` 参数保留作双保险，
+    旧镜像仍需要它。
 - Redis 连接串必须带密码段（`redis://:<REDIS_PASSWORD>@host:port/0`）：
   in-cluster Redis 以 requirepass 启动，并以 noeviction 运行（承载限流计数与
   并发租约，禁止淘汰；内存写满时写入报错、服务侧 fail closed，属预期语义）。
