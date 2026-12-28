@@ -125,6 +125,6 @@
   - 实施注记（2026-12-28）：complete-capacity-runtime 与 add-capacity-control 两条 --strict 均输出 valid。
   - 预期：本目录四工件齐全（proposal/design/tasks/specs/capacity-runtime/spec.md），每个 Requirement 正文 ≤500 字符且至少一个 `#### Scenario:`（恰好四级标题）含 WHEN/THEN。
   - 验证：两条 validate 命令退出码 0 且输出 valid。
-- [ ] 5.6 合并纪律与收尾：add-seat-dispatch 合入 master 后在 worktree rebase 最新 master，重点解 `server.ts`（assembleDispatchStack 与 capacity 注册段）、`dispatch-service.ts`（selector 端口）、`observability/metrics.ts`（注释）冲突；解完重跑 5.1 与 5.5；合并回 master、推送、按全局 AGENTS.md 规定先切回主检出并 `pwd` 确认后再 `git worktree remove`、删除任务分支。
+- [x] 5.6 合并纪律与收尾：add-seat-dispatch 合入 master 后在 worktree rebase 最新 master，重点解 `server.ts`（assembleDispatchStack 与 capacity 注册段）、`dispatch-service.ts`（selector 端口）、`observability/metrics.ts`（注释）冲突；解完重跑 5.1 与 5.5；合并回 master、推送、按全局 AGENTS.md 规定先切回主检出并 `pwd` 确认后再 `git worktree remove`、删除任务分支。（2026-12-29 巡检门执行：rebase master 双文件并集解（config.ts/server.ts），strict valid + verify-all 全绿后 FF 合入；push 环节按硬约束留给用户，worktree 清理待用户 push 后统一执行）
   - 预期：串行合并无并行同段改动；worktree 清理后 `git worktree list` 无本任务条目。
   - 验证：合并后 master 上 `npx vitest run`、tsc、openspec validate 全绿；清理步骤逐条符合全局纪律，不在可能失败的复合命令里删除当前 worktree。
