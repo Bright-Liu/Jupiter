@@ -1,6 +1,6 @@
 # E6 真实 New API 外部验收记录（实施计划 Task 11）
 
-- 状态：**进行中：8.1 渠道测试已通过（2026-12-27）；8.2/8.4 判据已在真实部署 router 上复现（Agent 直连，2026-12-28）；待 8.1 模型清单半项与 8.3 的 New API 侧核对**。
+- 状态：**进行中：8.1 渠道测试通过（2026-12-27），8.1 半项已取得等价证据（2026-12-28，待确认口径后勾选）；8.2/8.4 判据已在真实部署 router 上复现（Agent 直连，2026-12-28）；待 8.3 的 New API 侧核对**。
 - 场地已就绪：九江集群 jupiter 命名空间（原「缺少测试 New API」阻塞因 New API 测试实例在集群内而实质解除）。
 
 ## 8.2/8.4 准入行为与第二 caller 隔离（2026-12-28，Agent 直连已部署 router）
@@ -17,11 +17,29 @@
 - 环境附带实证：本轮此前 apply 了 NetworkPolicy（default-deny + 放行清单），上述全部请求在策略生效下完成；无标签临时 Pod 打 router:3000 超时被拦（Calico 执行策略实证）。
 - 测试数据留存：两个 e6-wave2 caller 保留供 8.3 与后续复验；e6-wave2-01 轮换产生的中间 key 已清理，仅留最新一枚活跃 key。
 
+## 8.1 半项处置：按钮行为定性与等价证据（2026-12-28）
+
+用户点「获取模型列表」报 501。router 日志（correlation_id `req_1f1beaf9-a88f-43fc-a506-731a46dfad21`）定性：
+`route=/v1/chat/completions`、`model="agy-gemini-*"`（取渠道模型字段第一个值发 chat 探针）、
+`caller_id=newapi-test-01`、`source_ip=192.168.172.72`。
+
+- 定性：本 New API 实例的「获取模型列表」按钮发的是 chat 请求而非 `GET /v1/models`，
+  撞上推理路由 501 占位属设计预期，与「测试」按钮同类。seat-router 实现模型分发
+  （依赖通道二派发接线）之前，该按钮不可能返回模型清单，不改渠道配置。
+- 附带实证：该请求即 New API→router 跨命名空间真实流量，在 2026-12-28 NetworkPolicy
+  生效后正常到达并完成准入（放行规则 `allow-moldex-maas-new-to-seat-router` 生效）。
+- 等价证据（tasks 8.1 判据「模型清单只包含该 caller 被授权的模型」）：
+  1. 用渠道同一 caller（newapi-test-01）临时建 key，`GET /v1/models` 返回 200 与
+     `{"models":["agy-gemini-4-carbon"]}`，与期望逐字一致；按 caller 授权过滤语义成立。
+  2. 同 key 请求 `gpt-4o` 返回 403 `model_not_allowed`（未授权模型对照）。
+  3. 临时 key 验完即吊销（吊销后即时 401）；渠道现用 key 全程未动。
+- 运维侧补齐：New API「璇坐席」渠道的模型字段手工填 `agy-gemini-4-carbon`
+  （模型字段是路由配置，不依赖该按钮）。
+
 New API 侧待办（需管理台操作或日志权限）：
 
-1. 8.1 半项：渠道页「获取模型列表」，期望返回 `agy-gemini-4-carbon`。
-2. 8.3：New API 日志中 `upstream_request_id` 与 router `correlation_id` 的核对（router 侧响应头 `X-Request-Id` 与日志关联已在 8.1 与本节逐单印证）。
-3. 可选：用渠道 key 在 New API 路径上复跑本节用例（结果预期一致）。
+1. 8.3：New API 日志中 `upstream_request_id` 与 router `correlation_id` 的核对（router 侧响应头 `X-Request-Id` 与日志关联已在 8.1 与 8.2 轮次逐单印证）。
+2. 可选：用渠道 key 在 New API 路径上复跑 8.2 用例（结果预期一致）。
 
 ## 8.1 渠道连通（2026-12-27，用户在 New API 管理台操作）
 

@@ -338,8 +338,10 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 6. 安全基线仅剩 seat-agent 相关项未真机验证（服务未部署）；readOnlyRootFilesystem
    （router/adapter/ledger/console 四个已部署服务）、Redis requirepass 与带密码
    探针、PG uid 70 运行、NetworkPolicy ingress 隔离均已实证。
-7. New API（moldex-maas-new）→adapter/router 的跨命名空间放行已按真实 Pod 标签
-   成规则，但 netpol 生效后尚无 New API 真实流量复验；E6 后续渠道操作会覆盖。
+7. New API（moldex-maas-new）→seat-router 的跨命名空间放行已由真实流量实证
+   （2026-12-28 渠道操作请求完成准入，见 e6-verification.md 8.1 半项节）；
+   →adapter 方向的规则已按真实 Pod 标签配置，netpol 生效后待下一次通道一
+   真实请求覆盖。
 
 ## 边界与遗留
 
