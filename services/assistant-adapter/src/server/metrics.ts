@@ -87,6 +87,16 @@ export function createAttemptMetrics(registry?: Registry): AttemptMetrics {
     registers: [reg],
   });
 
+  // 多模态输入逐张计数（add-multimodal-image-input tasks 3.5/design D7）：labels 全部
+  // 有界枚举；通道一探针批准前无 accepted 序列，被拒图片由图像拒绝路径计入
+  // （result=rejected，format/size_bucket 取请求侧可得的保守值，reason=channel1_unsupported）。
+  const multimodalImages = new Counter({
+    name: 'jupiter_multimodal_images_total',
+    help: registeredHelp('jupiter_multimodal_images_total'),
+    labelNames: ['channel', 'format', 'size_bucket', 'result', 'reason'],
+    registers: [reg],
+  });
+
   return {
     observeAttempt(draft: AttemptLedgerDraft & { callerId: string; model: string }): void {
       const labels = { caller_id: draft.callerId, channel: CHANNEL1 };
@@ -96,6 +106,9 @@ export function createAttemptMetrics(registry?: Registry): AttemptMetrics {
       if (draft.firstChunkMs !== null) {
         firstChunkMs.observe(labels, draft.firstChunkMs);
       }
+    },
+    countImage(input: { format: string; sizeBucket: string; result: 'accepted' | 'rejected'; reason: string }): void {
+      multimodalImages.inc({ channel: CHANNEL1, ...input }, 1);
     },
   };
 }

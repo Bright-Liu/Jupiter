@@ -108,6 +108,12 @@ export type AttemptLedgerEvent = AttemptLedgerDraft & {
 /** 尝试指标端口：每次尝试结束（无论成败取消）调用一次。 */
 export interface AttemptMetrics {
   observeAttempt(d: AttemptLedgerDraft & { callerId: string; model: string }): void;
+  /**
+   * 多模态图片逐张计数（add-multimodal-image-input tasks 3.5/design D7）：
+   * labels 全部有界枚举；通道一探针批准前只产 rejected 序列（图像拒绝路径调用），
+   * accepted 待探针批准后接入。可选端口：旧指标实现未实现时拒绝路径跳过计数。
+   */
+  countImage?(input: { format: string; sizeBucket: string; result: 'accepted' | 'rejected'; reason: string }): void;
 }
 
 /** 执行编排依赖注入集合。 */

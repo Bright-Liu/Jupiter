@@ -83,7 +83,9 @@ import {
   type ExecuteInput,
   type ExecutorEvent,
 } from '../executor/assist-executor.js';
+import { imageFormatBucketOf, imageSizeBucketOf } from '@jupiter/contracts';
 import type { IdentitySelector } from '../identity/types.js';
+import type { AttemptMetrics } from '../executor/assist-executor.js';
 import { parseChatRequest, type ChatRequest } from '../protocol/openai-request.js';
 import {
   assembleNonStreamResponse,
@@ -155,6 +157,55 @@ function adapterErrorBody(error: AdapterError, correlationId: string): AdapterEr
 /** 未劫持路径的 AdapterError 响应：HTTP 状态按 kind 映射，关联 ID 头已由 correlationHook 写入。 */
 function respondAdapterError(reply: FastifyReply, correlationId: string, error: AdapterError): void {
   void reply.status(responseStatusFor(error)).send(adapterErrorBody(error, correlationId));
+}
+
+/**
+ * 图像拒绝逐张计数（add-multimodal-image-input tasks 3.5/design D7）。labels 取
+ * 请求侧可得保守值：data URI 头声明的白名单 MIME（白名单外/远程 URL 归 other），
+ * 大小桶按 base64 长度估算解码字节；全程不解析也不记录图像内容本身。
+ */
+function countRejectedImages(
+  metrics: AttemptMetrics,
+  body: unknown,
+): void {
+  if (metrics.countImage === undefined) return;
+  const messages = (body as { messages?: unknown } | null)?.messages;
+  if (!Array.isArray(messages)) return;
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') continue;
+    const content = (message as { content?: unknown }).content;
+    if (!Array.isArray(content)) continue;
+    for (const item of content) {
+      if (item === null || typeof item !== 'object') continue;
+      const part = item as Record<string, unknown>;
+      if (part['type'] !== 'image_url' && part['type'] !== 'input_image') continue;
+      const source =
+        typeof part['image_url'] === 'string'
+          ? part['image_url']
+          : typeof part['image_url'] === 'object' && part['image_url'] !== null
+            ? (part['image_url'] as { url?: unknown }).url
+            : undefined;
+      let format = 'other';
+      let decodedEstimate = 0;
+      if (typeof source === 'string' && source.startsWith('data:')) {
+        const match = /^data:([a-z]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(source);
+        if (match !== null) {
+          format = imageFormatBucketOf(match[1]!.toLowerCase());
+          decodedEstimate = Math.floor((match[2]!.length * 3) / 4);
+        }
+      }
+      try {
+        metrics.countImage({
+          format,
+          sizeBucket: imageSizeBucketOf(decodedEstimate),
+          result: 'rejected',
+          reason: 'channel1_unsupported',
+        });
+      } catch {
+        // 指标实现未升级或标签非法：拒绝响应不受影响。
+      }
+    }
+  }
 }
 
 /**
@@ -323,6 +374,13 @@ async function handleChatCompletions(
     const error = err instanceof AdapterError
       ? err
       : new AdapterError({ kind: 'invalid_request', detail: String(err), cause: err });
+    // 图像拒绝逐张计数（add-multimodal-image-input tasks 3.5/design D7）：labels 取
+    // 请求侧可得保守值——data URI 头 MIME（白名单外归 other）与 base64 估算解码桶；
+    // 远程 URL 不抓取，format=other、size_bucket=lt_100k 不可知时按 other/large 兜底
+    // 一律 result=rejected、reason=channel1_unsupported。计数失败不影响拒绝响应。
+    if (error.outboundCode === 'image_input_unsupported') {
+      countRejectedImages(deps.executor.metrics, request.body);
+    }
     // 工具协议校验类 400 记 request_rejected 结构化事件（design D7）。
     // model 在工具校验前必已通过校验，从请求体防御性回读；失败场景仅影响日志字段。
     if (error.toolReason !== undefined) {

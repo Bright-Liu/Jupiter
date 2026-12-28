@@ -214,3 +214,40 @@ describe('responseStatusFor', () => {
     expect(responseStatusFor(new AdapterError({ kind: 'internal' }))).toBe(500);
   });
 });
+
+describe('outboundCode 显式对外码（add-multimodal-image-input tasks 3.2/3.4）', () => {
+  it('合法非 draft 码被接受并输出到错误体（400 invalid_request_error 形态）', () => {
+    const err = new AdapterError({
+      kind: 'invalid_request',
+      detail: 'content part #1: image input is not supported on this channel',
+      outboundCode: 'image_input_unsupported',
+    });
+    expect(err.outboundCode).toBe('image_input_unsupported');
+    const body = toErrorBody(err);
+    expect(body.error.code).toBe('image_input_unsupported');
+    expect(body.error.type).toBe('invalid_request_error');
+    expect(responseStatusFor(err)).toBe(400);
+  });
+
+  it('draft 码与未登记码在构造期即拒绝', () => {
+    expect(
+      () =>
+        new AdapterError({
+          kind: 'invalid_request',
+          outboundCode: 'daily_quota_exhausted', // draft 码
+        }),
+    ).toThrow();
+    expect(
+      () =>
+        new AdapterError({
+          kind: 'invalid_request',
+          outboundCode: 'not_a_registered_code',
+        }),
+    ).toThrow();
+  });
+
+  it('缺省 outboundCode 保持既有映射（internal_error）', () => {
+    const body = toErrorBody(new AdapterError({ kind: 'invalid_request' }));
+    expect(body.error.code).toBe('internal_error');
+  });
+});

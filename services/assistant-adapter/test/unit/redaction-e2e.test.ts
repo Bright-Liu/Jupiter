@@ -21,6 +21,7 @@ import { Registry } from 'prom-client';
 
 import type { AdapterConfig } from '../../src/config.js';
 import { AdapterError, toErrorBody } from '../../src/errors.js';
+import { parseChatRequest } from '../../src/protocol/openai-request.js';
 import { executeAssist, type ExecuteDeps, type ExecutorEvent } from '../../src/executor/assist-executor.js';
 import { createFakeSelector } from '../../src/identity/fake.js';
 import { buildChannel1Event } from '../../src/ledger/attempt-event.js';
@@ -277,5 +278,39 @@ describe('脱敏端到端断言', () => {
     expect(serialized).not.toContain('gcp-billing-project-42');
     expect(serialized).not.toContain('X-Goog-User-Project');
     expect(serialized).not.toContain('identity_unavailable');
+  });
+});
+
+describe('图像拒绝脱敏端到端（add-multimodal-image-input tasks 3.5）', () => {
+  it('image_url 分片被拒时：错误体不含 data URI 片段与 URL 原文（parse→errorBody 全链路）', async () => {
+    // 伪签名 data URI（不含真实图片，注入可检索的哨兵串）与签名 URL 两种形态。
+    const sentinel = 'LEAKY_IMAGE_SENTINEL_Q7f9';
+    const leakyDataUri = `data:image/png;base64,${Buffer.from(sentinel.repeat(4)).toString('base64')}`;
+    const leakyUrl = 'https://signed.example.com/a.png?sig=LEAKY_SIG_TOKEN';
+    for (const imagePart of [
+      { type: 'image_url', image_url: leakyDataUri },
+      { type: 'image_url', image_url: { url: leakyUrl } },
+    ]) {
+      let body: unknown;
+      try {
+        parseChatRequest(
+          {
+            model: 'ge-streamassist',
+            messages: [{ role: 'user', content: [{ type: 'text', text: '看图' }, imagePart] }],
+          },
+          testConfig({ maxRetries: 0 }),
+          { callerId: 'caller-redact-image' },
+        );
+        expect.unreachable('image part must be rejected');
+      } catch (err) {
+        body = toErrorBody(err as AdapterError);
+      }
+      const serialized = JSON.stringify(body);
+      expect(body).toMatchObject({ error: { code: 'image_input_unsupported' } });
+      expect(serialized).not.toContain('data:');
+      expect(serialized).not.toContain('LEAKY_IMAGE_SENTINEL');
+      expect(serialized).not.toContain('LEAKY_SIG_TOKEN');
+      expect(serialized).not.toContain('signed.example.com');
+    }
   });
 });
