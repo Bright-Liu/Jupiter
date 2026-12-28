@@ -37,7 +37,7 @@ usage() {
 
 SERVICE="${1:-}"
 PUSH_FLAG=""
-if [ "${2:-}" = "--push" ]; then
+if [ "${2:-}" = "--push" ] || [ "${JUPITER_PUSH:-}" = "1" ]; then
   PUSH_FLAG="--push"
 elif [ -n "${2:-}" ]; then
   usage
