@@ -1,12 +1,14 @@
-// Task 6（tasks.md 2.3）：LedgerSink 与台账事件映射失败测试。
+// Task 6（tasks.md 2.3）+ complete-ledger-pipeline 2.5：LedgerSink、D7 五类映射与 HTTP 上报测试。
 //
 // 绑定口径（审查裁决三条的测试落点）：
 // 1. raw 不入台账事件或日志：sink.events 与 logSink 输出的 JSON 串不含 usage.raw 的
-//    inputTokens 等原始键；toChannel2LedgerEvent 映射只取 NormalizedUsage.normalized。
-// 2. usageSource：tool_calls 收尾（ACP 挂起）的中间步估算标 'intermediate'，传给
-//    toChannel2LedgerEvent 必须 throw（防双计入账）；正常 stop/length 终局标 'final'。
+//    inputTokens 等原始键；toChannel2FinishItem 映射只取 NormalizedUsage.normalized。
+// 2. usageSource：tool_calls 收尾（ACP 挂起）的中间步估算标 'intermediate'，按 D7 推荐
+//    形态发缺失标记（reason=intermediate_suppressed）防双计入账，终态可追溯；
+//    正常 stop/length 终局标 'final'。
 //    fake-agy 无法注入 tool_calls 收尾场景，该口径以 ledger-sink 单测直接构造事件覆盖。
-// 3. errorClass：成功为 null；失败按 server 侧映射（超时 round_timeout 直取本地码）。
+// 3. errorClass：成功为 null；失败按 server 侧映射（超时 round_timeout 直取本地码），
+//    finish 条目原样透传（自由字符串，分类归桶在服务端聚合）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,13 +16,14 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Writable } from 'node:stream';
 import { expect, test } from 'vitest';
-import { channel2LedgerEventSchema } from '@jupiter/contracts';
+import { attemptStartItemSchema, channel2FinishItemSchema } from '@jupiter/contracts';
+import { LedgerEventWriter } from '@jupiter/ledger-client';
 import {
-  IntermediateUsageError,
-  UsageMissingError,
+  createHttpSink,
   createInMemorySink,
   createLogSink,
-  toChannel2LedgerEvent,
+  toChannel2FinishItem,
+  toChannel2StartItem,
   type AgyRuntimeEvent,
 } from '../../src/ledger-sink.ts';
 import type { RoundEndEvent } from '../../src/round-registry.ts';
@@ -173,25 +176,26 @@ test('a) 回合完成：inMemorySink 收到 start+end 两条，start 含关联�
   }
 });
 
-test('b) toChannel2LedgerEvent：成功 end 事件经 contracts strict 校验，usage 恰为六字段', () => {
+test('b) toChannel2FinishItem：成功 end 事件 → attempt_finish 条目（strict 校验，usage 恰为六字段）', () => {
   const event = successEndEvent({ usage: { status: 'ok', normalized: {
     prompt_tokens: 120, candidates_tokens: 50, thoughts_tokens: 10, cached_tokens: 20, total_tokens: 180, quotatype: 'arjuna',
   }, raw: { inputTokens: 100, outputTokens: 50, thoughtTokens: 10, cachedReadTokens: 20, totalTokens: 180 } } });
-  const ledgerEvent = toChannel2LedgerEvent(event, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null });
+  const item = toChannel2FinishItem(event, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null });
   // contracts 真校验：strict schema parse 必须通过。
-  expect(channel2LedgerEventSchema.safeParse(ledgerEvent).success).toBe(true);
-  expect(ledgerEvent.channel).toBe('channel2');
-  expect(ledgerEvent.correlation.caller_id).toBe('seat-agent');
-  expect(ledgerEvent.correlation.correlation_id).toBe('req_ledger_unit_01');
-  expect(ledgerEvent.correlation.attempt_id).toBe(event.attemptId);
-  expect(ledgerEvent.seat.identity_id).toBe('it-ledger');
-  expect(ledgerEvent.seat.scope).toBe('local');
-  expect(ledgerEvent.seat.pod).toBeNull();
-  expect(ledgerEvent.seat.slot).toBeNull();
-  expect(ledgerEvent.result.status).toBe('success');
-  expect(ledgerEvent.result.error_class).toBeNull();
-  // 绑定口径 1：映射只取 normalized 六字段，raw 不进入台账事件。
-  expect(ledgerEvent.usage).toEqual({
+  expect(channel2FinishItemSchema.safeParse(item).success).toBe(true);
+  expect(item.event_kind).toBe('attempt_finish');
+  expect(item.channel).toBe('channel2');
+  expect(item.correlation.caller_id).toBe('seat-agent');
+  expect(item.correlation.correlation_id).toBe('req_ledger_unit_01');
+  expect(item.correlation.attempt_id).toBe(event.attemptId);
+  expect(item.seat.identity_id).toBe('it-ledger');
+  expect(item.seat.scope).toBe('local');
+  expect(item.seat.pod).toBeNull();
+  expect(item.seat.slot).toBeNull();
+  expect(item.result.status).toBe('success');
+  expect(item.result.error_class).toBeNull();
+  // 绑定口径 1：映射只取 normalized 六字段，raw 不进入台账条目。
+  expect(item.usage).toEqual({
     prompt_tokens: 120,
     candidates_tokens: 50,
     thoughts_tokens: 10,
@@ -199,22 +203,155 @@ test('b) toChannel2LedgerEvent：成功 end 事件经 contracts strict 校验，
     total_tokens: 180,
     quotatype: 'arjuna',
   });
-  expect(JSON.stringify(ledgerEvent)).not.toContain('inputTokens');
+  expect(JSON.stringify(item)).not.toContain('inputTokens');
 });
 
-test('c) usage missing：end 事件带 usageMissingReason，toChannel2LedgerEvent 抛 UsageMissingError', () => {
-  const event = successEndEvent({
-    usage: { status: 'missing', reason: '回合未返回用量（session/prompt 无 usage 字段）' },
-    usageMissingReason: '回合未返回用量（session/prompt 无 usage 字段）',
+test('b2) toChannel2StartItem：start 事件 → attempt_start 条目，attempt_id 复用 roundId', () => {
+  const startEvent: AgyRuntimeEvent = {
+    kind: 'start',
+    channel: 'channel2',
+    correlationId: 'req_ledger_unit_02',
+    attemptId: 'att_0b9e1c5a-2c7d-4e3f-8a1b-9c2d3e4f5a6b',
+    identityId: 'it-ledger',
+    model: 'gemini-4-carbon',
+    sessionKey: 'sk-unit',
+    receivedAt: '2026-12-22T00:00:00.000Z',
+    startedAt: '2026-12-22T00:00:00.005Z',
+    finishedAt: '2026-12-22T00:00:00.005Z',
+    usageSource: 'final',
+  };
+  const item = toChannel2StartItem(startEvent, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null });
+  expect(attemptStartItemSchema.safeParse(item).success).toBe(true);
+  expect(item.event_kind).toBe('attempt_start');
+  expect(item.channel).toBe('channel2');
+  expect(item.attempt_id).toBe('att_0b9e1c5a-2c7d-4e3f-8a1b-9c2d3e4f5a6b');
+  expect(item.correlation_id).toBe('req_ledger_unit_02');
+  expect(item.caller_id).toBe('seat-agent');
+  expect(item.identity_id).toBe('it-ledger');
+  expect(item.scope).toBe('local');
+  expect(item.internal_session_id).toBe('sk-unit');
+  expect(item.switched_identity).toBe(false);
+  expect(item.attempt_no).toBe(1);
+  // kind 错传：start 映射不接受 end 事件（end 事件无 started 语义）。
+  expect(() =>
+    toChannel2StartItem(successEndEvent(), { callerId: 'x', scope: 's', pod: null, slot: null }),
+  ).toThrow();
+});
+
+test('c) D7 五类 usage 决策：完整只在成功可解析时出现，其余如实记缺失原因', () => {
+  const ctx = { callerId: 'seat-agent', scope: 'local', pod: null, slot: null };
+  const usageOf = (event: AgyRuntimeEvent) => toChannel2FinishItem(event, ctx).usage;
+
+  // 1) 成功且可解析 → 完整六字段（见 b 用例）
+  expect(usageOf(successEndEvent())).toMatchObject({ total_tokens: 180 });
+
+  // 2) 成功但用量缺失 → usage_unavailable（不伪造零值）
+  expect(usageOf(successEndEvent({ usage: { status: 'missing', reason: 'no usage in vendor payload' } })))
+    .toEqual({ status: 'missing', reason: 'usage_unavailable' });
+
+  // 3) 中间步估算（tool_calls 收尾，防双计）→ intermediate_suppressed，状态仍如实为 success
+  const intermediate = usageOf(successEndEvent({ usageSource: 'intermediate' }));
+  expect(intermediate).toEqual({ status: 'missing', reason: 'intermediate_suppressed' });
+  expect(toChannel2FinishItem(successEndEvent({ usageSource: 'intermediate' }), ctx).result.status).toBe('success');
+
+  // 4) 超时失败 → timeout
+  expect(usageOf(successEndEvent({ status: 'failed', errorClass: 'round_timeout', usage: undefined })))
+    .toEqual({ status: 'missing', reason: 'timeout' });
+
+  // 5) 本地终止（取消/客户端断开）→ cancelled；上游失败 → upstream_error
+  expect(usageOf(successEndEvent({ status: 'failed', errorClass: 'cancelled', usage: undefined })))
+    .toEqual({ status: 'missing', reason: 'cancelled' });
+  expect(usageOf(successEndEvent({ status: 'failed', errorClass: 'client_disconnected', usage: undefined })))
+    .toEqual({ status: 'missing', reason: 'cancelled' });
+  expect(usageOf(successEndEvent({ status: 'failed', errorClass: 'rate_limit', usage: undefined })))
+    .toEqual({ status: 'missing', reason: 'upstream_error' });
+  // 失败终态条目的 error_class 原样透传（自由字符串，分类归桶在服务端聚合）。
+  expect(toChannel2FinishItem(successEndEvent({ status: 'failed', errorClass: 'rate_limit', usage: undefined }), ctx).result.error_class).toBe('rate_limit');
+});
+
+test('f) createHttpSink + LedgerEventWriter：start/finish 入队并按批 POST（start 先于 finish、同 attempt_id）', async () => {
+  const posts: Array<{ url: string; token: string | undefined; body: unknown }> = [];
+  const writer = new LedgerEventWriter({
+    endpoint: 'http://seat-ledger.example:3100',
+    token: 'ledger-writer-token',
+    enabled: true,
+    flushIntervalMs: 0, // 关闭定时 flush，手动驱动
+    fetchImpl: (async (url, init) => {
+      posts.push({
+        url: String(url),
+        token: (init?.headers as Record<string, string> | undefined)?.authorization?.slice('Bearer '.length),
+        body: JSON.parse(String(init?.body)),
+      });
+      return new Response(JSON.stringify({ accepted: 2, rejected: [] }), { status: 200 });
+    }) as typeof fetch,
   });
-  expect(() => toChannel2LedgerEvent(event, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null }))
-    .toThrow(UsageMissingError);
+  const sink = createHttpSink(writer, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null });
+  const attemptId = `att_${randomUUID()}`;
+  sink.write({
+    kind: 'start',
+    channel: 'channel2',
+    correlationId: 'req_ledger_http_01',
+    attemptId,
+    identityId: 'it-ledger',
+    model: 'gemini-4-carbon',
+    sessionKey: 'sk-http',
+    receivedAt: '2026-12-22T00:00:00.000Z',
+    startedAt: '2026-12-22T00:00:00.005Z',
+    finishedAt: '2026-12-22T00:00:00.005Z',
+    usageSource: 'final',
+  });
+  sink.write(successEndEvent({
+    correlationId: 'req_ledger_http_01',
+    attemptId,
+  }));
+
+  await writer.flush();
+  expect(posts).toHaveLength(1);
+  expect(posts[0]!.url).toBe('http://seat-ledger.example:3100/ledger/v1/attempts/events');
+  expect(posts[0]!.token).toBe('ledger-writer-token');
+  const events = (posts[0]!.body as { events: Array<Record<string, unknown>> }).events;
+  expect(events.map((e) => e.event_kind)).toEqual(['attempt_start', 'attempt_finish']);
+  // start/finish 同 attempt_id（roundId 复用裁决）
+  expect(events[0]!.attempt_id).toBe(attemptId);
+  expect((events[1]!.correlation as Record<string, unknown>).attempt_id).toBe(attemptId);
+  await writer.close();
+  expect(writer.pending).toBe(0);
 });
 
-test('c2) intermediate 用量（tool_calls 收尾中间步估算）：toChannel2LedgerEvent 抛错防双计', () => {
-  const event = successEndEvent({ usageSource: 'intermediate' });
-  expect(() => toChannel2LedgerEvent(event, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null }))
-    .toThrow(IntermediateUsageError);
+test('g) sink 装配：无 LEDGER_URL 时只有日志 sink（writer null）；配置后追加 HTTP sink', async () => {
+  // 缺省路径：现有 startServer 的 env 无 LEDGER_*。
+  const { server } = await startServer();
+  try {
+    expect(server.ledgerWriter).toBeNull();
+    expect(server.sinks).toHaveLength(1);
+  } finally {
+    await server.close();
+  }
+
+  // HTTP 装配路径：enabled + URL（端点不可达也不影响启动——writer 是惰性队列）。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-shell-ledger-http-'));
+  fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify(CATALOG));
+  const stateDir = path.join(dir, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  process.env.AGY_BIN = FIXTURE;
+  process.env.AGY_STATE_DIR = stateDir;
+  process.env.AGY_SHELL_IDENTITY_ID = 'it-ledger';
+  process.env.AGY_SHELL_IDENTITY_ROOT = dir;
+  process.env.AGY_SHELL_PORT = '0';
+  process.env.LEDGER_URL = 'http://127.0.0.1:1';
+  process.env.LEDGER_WRITER_TOKEN = 'ledger-writer-token';
+  delete process.env.LEDGER_ENABLED;
+  let httpServer: ShellServer | undefined;
+  try {
+    const started = await startServer();
+    httpServer = started.server;
+    expect(httpServer.ledgerWriter).not.toBeNull();
+    expect(httpServer.sinks).toHaveLength(2);
+  } finally {
+    delete process.env.LEDGER_URL;
+    delete process.env.LEDGER_WRITER_TOKEN;
+    if (httpServer !== undefined) await httpServer.close();
+  }
 });
 
 test('d) 提示词正文不泄漏：sink 事件与 logSink 输出的 JSON 串均不含请求 prompt 正文', async () => {

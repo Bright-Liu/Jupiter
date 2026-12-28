@@ -22,13 +22,19 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { attemptIdSchema, correlationIdSchema } from '@jupiter/contracts';
+import { LedgerEventWriter } from '@jupiter/ledger-client';
 import { AgyModelCatalog } from './vendor/catalog.js';
 import { LoopbackMcpBridge } from './vendor/mcp-bridge.js';
 import { AgyWorkerPool } from './vendor/worker-pool.js';
 import { ChannelBreaker, BreakerError, classifyUpstreamRejection } from './breaker.js';
 import { mapUpstreamError } from './errors.js';
 import { createLogger } from './logger.js';
-import { createLogSink, type AgyRuntimeEvent, type LedgerSink } from './ledger-sink.js';
+import {
+  createHttpSink,
+  createLogSink,
+  type AgyRuntimeEvent,
+  type LedgerSink,
+} from './ledger-sink.js';
 import { createMetrics, type Metrics } from './metrics.js';
 import {
   RoundRegistry,
@@ -69,6 +75,8 @@ export interface ShellServer {
   metrics: Metrics;
   /** 台账 sink 数组（Task 6）：默认含日志 sink（persisted:false），使用方可 push 注入。 */
   sinks: LedgerSink[];
+  /** 台账 HTTP writer（tasks 2.5）：LEDGER_ENABLED 且 LEDGER_URL 已配置时非 null；close 时有界排空。 */
+  ledgerWriter: LedgerEventWriter | null;
 }
 
 /** 关联头校验结果：absent=未携带（服务端生成）；invalid=携带但非法（含多值头）→ 400。 */
@@ -152,6 +160,33 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   // Task 6 观测面：默认日志 sink（persisted:false）+ 进程内指标；测试可再 push 内存 sink。
   const metrics = createMetrics();
   const sinks: LedgerSink[] = [createLogSink(log)];
+  // 台账 HTTP 上报（tasks 2.5 / design.md D7）：enabled 且 URL 已配置时在日志 sink
+  // 之后追加 HTTP sink（fan-out：日志 sink 保留为降级与本地排查面）。URL 缺省或
+  // LEDGER_ENABLED=false 时不建 writer、不加 sink，服务照常启动（降级路径）。
+  // writer 回调只输出脱敏事实（kind/字段路径/错误摘要），令牌与事件内容不入日志。
+  const ledgerCallContext = { callerId: cfg.callerId, scope: cfg.scope, pod: cfg.pod, slot: cfg.slot };
+  const ledgerWriter =
+    cfg.ledger.enabled && cfg.ledger.url !== null
+      ? new LedgerEventWriter({
+          endpoint: cfg.ledger.url,
+          ...(cfg.ledger.token !== null ? { token: cfg.ledger.token } : {}),
+          enabled: true,
+          onError: (error) => {
+            log.warn('ledger_writer_error', {
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          },
+          onDeadLetter: (info) => {
+            log.warn('ledger_dead_letter', { kind: info.kind, field_paths: info.field_paths });
+          },
+          onDropped: (kind) => {
+            log.warn('ledger_event_dropped', { kind });
+          },
+        })
+      : null;
+  if (ledgerWriter !== null) {
+    sinks.push(createHttpSink(ledgerWriter, ledgerCallContext));
+  }
   // 台账身份维度：生产配置必给；直构 ShellConfig 的测试路径回退占位（非空串即可）。
   const identityId = cfg.identityId ?? 'unknown';
   // 最近回合完成时刻（ISO），/healthz last_activity_at 消费；无回合完成为 null。
@@ -646,12 +681,18 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     roundEvents,
     metrics,
     sinks,
+    ledgerWriter,
     close: async () => {
       if (retentionTimer !== undefined) {
         clearInterval(retentionTimer);
         retentionTimer = undefined;
       }
+      // 先停收新请求（回合事件都已收敛进 sink/队列），再让 writer 有界排空
+      // （closeDrainTimeoutMs 兜底），最后关 worker 与 MCP 桥。
       server.close();
+      if (ledgerWriter !== null) {
+        await ledgerWriter.close();
+      }
       await pool.dispose();
       await mcpBridge.close();
     },
