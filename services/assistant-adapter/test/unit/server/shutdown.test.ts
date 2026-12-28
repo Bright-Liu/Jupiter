@@ -28,6 +28,8 @@ function createFakeTargets(overrides: {
   redisQuit?: () => Promise<void>;
   redisDisconnect?: () => void;
   poolEnd?: (calls: string[]) => Promise<void>;
+  /** 注入台账 writer（tasks 2.4 的 ledger.close 步骤）及其可选故障。 */
+  ledgerWriter?: { closeError?: Error };
 } = {}): FakeTargets {
   const calls: string[] = [];
   const targets: ShutdownTargets = {
@@ -47,6 +49,18 @@ function createFakeTargets(overrides: {
         calls.push('app.close');
       },
     },
+    ...(overrides.ledgerWriter !== undefined
+      ? {
+          ledgerWriter: {
+            close: async () => {
+              if (overrides.ledgerWriter?.closeError !== undefined) {
+                throw overrides.ledgerWriter.closeError;
+              }
+              calls.push('ledger.close');
+            },
+          },
+        }
+      : {}),
     redis: {
       quit: async () => {
         if (overrides.redisQuit) {
@@ -172,5 +186,40 @@ describe('shutdownAdapter 关闭序列（spec 3.3、brief Task 8）', () => {
       ok: false,
       error: 'string-thrown',
     });
+  });
+});
+
+describe('shutdownAdapter 台账步骤（complete-ledger-pipeline tasks 2.4）', () => {
+  it('注入 ledgerWriter：五步顺序 server → app → ledger → redis → pool', async () => {
+    const { targets, calls } = createFakeTargets({ ledgerWriter: {} });
+
+    const results = await shutdownAdapter(targets);
+
+    expect(calls).toEqual(['server.close', 'app.close', 'ledger.close', 'redis.close', 'pool.end']);
+    expect(results.map((r) => r.step)).toEqual([
+      'server.close',
+      'app.close',
+      'ledger.close',
+      'redis.close',
+      'pool.end',
+    ]);
+    expect(results.every((r) => r.ok)).toBe(true);
+  });
+
+  it('ledger.close 抛错不阻断后续：redis 与 pool 照常关闭', async () => {
+    const { targets, calls } = createFakeTargets({
+      ledgerWriter: { closeError: new Error('ledger drain timeout') },
+    });
+
+    const results = await shutdownAdapter(targets);
+
+    expect(calls).toEqual(['server.close', 'app.close', 'redis.close', 'pool.end']);
+    expect(results.find((r) => r.step === 'ledger.close')).toEqual({
+      step: 'ledger.close',
+      ok: false,
+      error: 'ledger drain timeout',
+    });
+    expect(results.find((r) => r.step === 'redis.close')?.ok).toBe(true);
+    expect(results.find((r) => r.step === 'pool.end')?.ok).toBe(true);
   });
 });

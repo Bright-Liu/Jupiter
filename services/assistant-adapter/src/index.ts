@@ -13,10 +13,11 @@
  * 拼装裁决（brief 未明说处的口径）：
  * - 单身份 identityId 取 config.assistantId：本部署的唯一身份就是配置的 GE 助手，
  *   该值只作台账/指标归因（IdentityLease.identityId），scope 带 channel1 前缀；
- * - onLedger 落地一行 JSON：台账草稿加请求级关联字段（callerId、model、correlationId）。
- *   correlationId 与对外错误体的 request_id、响应头 x-request-id 同值，排障时拿
- *   request_id 可以直接在日志里检索到对应的尝试；字段全部结构化，无提示词与凭证。
- *   channel1 完整事件组装（buildChannel1Event）等台账 sink 接入时在同一出口补时间字段；
+ * - 台账生产端（tasks 2.4）：createLedgerProducer 把 onLedger 接到 contracts
+ *   组装（buildChannel1Event）+ LedgerEventWriter HTTP 上报，并保留一行脱敏关联
+ *   日志。correlationId 与对外错误体的 request_id、响应头 x-request-id 同值，
+ *   排障时拿 request_id 可以直接检索到对应的尝试；LEDGER_URL 缺省或
+ *   LEDGER_ENABLED=false 时 writer 空实现，只剩关联日志（降级路径）；
  * - 连接池由 admission/pool.ts 创建：search_path 在连接建立时固定到 seat_control，
  *   空闲连接错误降级为 warn，连接串不依赖 options 参数；
  * - 启动不等待 Redis/PG 就绪：准入依赖故障时请求按 spec fail closed（503），
@@ -29,6 +30,7 @@ import { Registry } from 'prom-client';
 import { createAdmissionPool } from './admission/pool.js';
 import { ConfigError, loadConfig } from './config.js';
 import { createSingleIdentitySelector } from './identity/single-identity.js';
+import { createLedgerProducer } from './ledger/producer.js';
 import { buildAdapterApp } from './server/app.js';
 import { createAttemptMetrics } from './server/metrics.js';
 import type { RequestLog } from './server/observability.js';
@@ -72,6 +74,11 @@ async function main(): Promise<void> {
   };
 
   const registry = new Registry();
+
+  // 台账生产端（tasks 2.4）：LEDGER_URL 缺省或 LEDGER_ENABLED=false 时为空实现
+  // （writer 降级），onLedger 退化为纯关联日志；故障不中断模型流（producer.ts）。
+  const ledger = createLedgerProducer(config, log);
+
   const app = buildAdapterApp({
     pool,
     redis,
@@ -87,9 +94,7 @@ async function main(): Promise<void> {
     executor: {
       fetchImpl: fetch,
       provider: new StaticTokenCredentialProvider(config.bearerToken),
-      onLedger: (event) => {
-        log.info(event, 'attempt finished');
-      },
+      onLedger: ledger.onLedger,
       metrics: createAttemptMetrics(registry),
     },
   });
@@ -102,7 +107,15 @@ async function main(): Promise<void> {
   const onSignal = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
-    void shutdownAdapter({ server: app.server, app, redis, pool })
+    void shutdownAdapter({
+      server: app.server,
+      app,
+      // ledger.close（tasks 2.4）：在 app.close 排空在飞请求之后、redis/pool 之前
+      // 有界排空台账批；producer.close 委托 writer.close（内部超时保护）。
+      ledgerWriter: { close: () => ledger.close() },
+      redis,
+      pool,
+    })
       .then((results) => {
         for (const result of results) {
           if (!result.ok) {

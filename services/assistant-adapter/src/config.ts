@@ -28,6 +28,21 @@ export interface AdapterConfig {
    * 打开后丢弃这些参数并照常处理，被丢弃的参数名列在响应头与访问日志里。
    */
   dropUnsupportedParams: boolean;
+  /**
+   * 台账服务基地址（LEDGER_URL，如 http://seat-ledger:3100；tasks 2.4）。
+   * 缺省或空串为 null：writer 降级为空实现（本地与测试不配 LEDGER_URL 维持现状）。
+   */
+  ledgerUrl: string | null;
+  /**
+   * 台账服务间写令牌（LEDGER_WRITER_TOKEN，Secret 注入；与服务端
+   * LEDGER_WRITER_TOKENS 中一项同值）。缺省 null，只随 LEDGER_URL 一起生效。
+   */
+  ledgerWriterToken: string | null;
+  /**
+   * 台账上报显式开关（LEDGER_ENABLED）。缺省 true（URL 存在即上报），
+   * 只有字面量 'false' 硬关——部署回滚时把它置 false 即降级为纯日志。
+   */
+  ledgerEnabled: boolean;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -55,6 +70,9 @@ const EnvSchema = z.object({
   ADAPTER_REDIS_URL: z.string().trim().min(1),
   ADAPTER_TRUSTED_PROXY_CIDRS: z.string().optional(),
   ADAPTER_DROP_UNSUPPORTED_PARAMS: z.enum(['true', 'false']).optional(),
+  LEDGER_URL: z.string().trim().min(1).optional(),
+  LEDGER_WRITER_TOKEN: z.string().trim().min(1).optional(),
+  LEDGER_ENABLED: z.enum(['true', 'false']).optional(),
 });
 
 /**
@@ -174,5 +192,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
         : [],
     // 只认字面量 true，其余合法取值只有 false：拼错的取值在 schema 阶段就按非法变量名报错。
     dropUnsupportedParams: values.ADAPTER_DROP_UNSUPPORTED_PARAMS === 'true',
+    // 台账上报（tasks 2.4）：缺省启用（writer 对 endpoint 缺省自降级），
+    // LEDGER_ENABLED=false 是部署回滚开关。
+    ledgerUrl: values.LEDGER_URL ?? null,
+    ledgerWriterToken: values.LEDGER_WRITER_TOKEN ?? null,
+    ledgerEnabled: values.LEDGER_ENABLED !== 'false',
   };
 }

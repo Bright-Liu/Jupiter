@@ -7,8 +7,11 @@
  *      在飞请求由下一步的 app.close 继续等待收尾）；
  *   2. app.close      —— Fastify 排空在飞请求并执行 onClose 钩子（其内部再次
  *      close 已关闭的 server 时，Fastify 自身忽略 ERR_SERVER_NOT_RUNNING）；
- *   3. redis.close    —— closeAdmissionRedis：优先 quit 排空缓冲命令，失败改 disconnect；
- *   4. pool.end       —— 归还并关闭全部 PG 连接。
+ *   3. ledger.close   —— 台账 HTTP writer 有界排空（tasks 2.4，可选目标：
+ *      未注入台账生产端时本步跳过、不产生结果项）；排在 app.close 之后是因为
+ *      在飞请求的台账事件要先落完，排空在 redis/pool 关闭前完成；
+ *   4. redis.close    —— closeAdmissionRedis：优先 quit 排空缓冲命令，失败改 disconnect；
+ *   5. pool.end       —— 归还并关闭全部 PG 连接。
  *
  * 可测性：序列收敛为纯函数，逐步返回结果（步骤名 + 成败 + 脱敏错误摘要），
  * 单元测试用假 server/app/redis/pool 记录调用顺序并注入单步故障；
@@ -25,8 +28,13 @@ import type { Pool } from 'pg';
 
 import { redactText } from '../redact.js';
 
-/** 关闭步骤名，枚举顺序即执行顺序。 */
-export type ShutdownStepName = 'server.close' | 'app.close' | 'redis.close' | 'pool.end';
+/** 关闭步骤名，枚举顺序即执行顺序（ledger.close 可选，无目标时不在结果里）。 */
+export type ShutdownStepName =
+  | 'server.close'
+  | 'app.close'
+  | 'ledger.close'
+  | 'redis.close'
+  | 'pool.end';
 
 /** 单步执行结果：失败时 error 为经 redactText 脱敏的错误摘要。 */
 export interface ShutdownStepResult {
@@ -41,6 +49,8 @@ export interface ShutdownTargets {
   server: { close(callback?: (err?: Error) => void): unknown };
   /** Fastify 实例；排空在飞请求并执行生命周期钩子。 */
   app: { close(): Promise<void> };
+  /** 台账 HTTP writer（tasks 2.4）；缺省时 ledger.close 步骤整体跳过。 */
+  ledgerWriter?: { close(): Promise<void> };
   /** 准入 Redis 客户端（closeAdmissionRedis 消费）。 */
   redis: Redis;
   /** PG 连接池。 */
@@ -48,8 +58,9 @@ export interface ShutdownTargets {
 }
 
 /**
- * 按固定顺序执行四步关闭。任何一步抛错都记为该步失败并继续下一步，
- * 返回全部步骤结果；调用方据此输出日志，本函数不写日志、不退出进程。
+ * 按固定顺序执行关闭（4 或 5 步，取决于是否注入 ledgerWriter）。任何一步抛错
+ * 都记为该步失败并继续下一步，返回全部步骤结果；调用方据此输出日志，
+ * 本函数不写日志、不退出进程。
  */
 export async function shutdownAdapter(targets: ShutdownTargets): Promise<ShutdownStepResult[]> {
   const steps: ReadonlyArray<readonly [ShutdownStepName, () => Promise<void>]> = [
@@ -61,6 +72,9 @@ export async function shutdownAdapter(targets: ShutdownTargets): Promise<Shutdow
         }),
     ],
     ['app.close', () => targets.app.close()],
+    ...(targets.ledgerWriter !== undefined
+      ? [['ledger.close', () => targets.ledgerWriter!.close()] as const]
+      : []),
     ['redis.close', () => closeAdmissionRedis(targets.redis)],
     ['pool.end', () => targets.pool.end()],
   ];

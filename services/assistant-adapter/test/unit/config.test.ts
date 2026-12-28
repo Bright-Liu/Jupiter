@@ -165,6 +165,63 @@ describe('loadConfig ADAPTER_DROP_UNSUPPORTED_PARAMS', () => {
   });
 });
 
+describe('loadConfig LEDGER_*（tasks 2.4 台账生产端）', () => {
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+    ADAPTER_REDIS_URL: 'redis://cache:6379',
+  };
+
+  it('缺省：ledgerUrl/ledgerWriterToken 为 null，ledgerEnabled 为 true', () => {
+    const config = loadConfig(env);
+
+    expect(config.ledgerUrl).toBeNull();
+    expect(config.ledgerWriterToken).toBeNull();
+    // 缺省启用：URL 存在即上报，由 writer 对 endpoint 缺省自降级。
+    expect(config.ledgerEnabled).toBe(true);
+  });
+
+  it('显式配置：URL 与令牌修剪后透传，LEDGER_ENABLED=true 合法', () => {
+    const config = loadConfig({
+      ...env,
+      LEDGER_URL: ' http://seat-ledger:3100 ',
+      LEDGER_WRITER_TOKEN: 'ledger-writer-token',
+      LEDGER_ENABLED: 'true',
+    });
+
+    expect(config.ledgerUrl).toBe('http://seat-ledger:3100');
+    expect(config.ledgerWriterToken).toBe('ledger-writer-token');
+    expect(config.ledgerEnabled).toBe(true);
+  });
+
+  it('LEDGER_ENABLED=false 是回滚开关：字段保留但开关硬关', () => {
+    const config = loadConfig({
+      ...env,
+      LEDGER_URL: 'http://seat-ledger:3100',
+      LEDGER_WRITER_TOKEN: 'ledger-writer-token',
+      LEDGER_ENABLED: 'false',
+    });
+
+    expect(config.ledgerUrl).not.toBeNull();
+    expect(config.ledgerEnabled).toBe(false);
+  });
+
+  it('LEDGER_ENABLED 只接受 true/false，其他取值按非法变量名报错', () => {
+    const error = expectConfigError({ ...env, LEDGER_ENABLED: 'yes' });
+    expect(error.message).toContain('LEDGER_ENABLED');
+    expect(error.message).not.toContain('yes');
+  });
+
+  it('错误消息不回显令牌值', () => {
+    const error = expectConfigError({
+      ...env,
+      LEDGER_WRITER_TOKEN: '   ',
+    });
+    expect(error.message).toContain('LEDGER_WRITER_TOKEN');
+    expect(error.message).not.toContain('ledger-writer-token');
+  });
+});
+
 describe('loadConfig upstream URL component whitelist', () => {
   /** 准入连接串齐全、只按用例改写 GE_* 组件的环境。 */
   function envWith(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
