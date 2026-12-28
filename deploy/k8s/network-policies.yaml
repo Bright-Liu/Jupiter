@@ -11,16 +11,17 @@
 # 放行关系一览（端口都是目标 Pod 端口）：
 #   web-console → seat-router:3000（控制台 /admin/v1 反代）
 #   web-console → seat-ledger:3100（控制台 /ledger/v1 反代）
+#   web-console → assistant-adapter:3000（控制台 /adapter/ 反代）
 #   seat-router → postgres:5432、seat-router → redis:6379、seat-router → seat-agent:8790
 #   seat-ledger → postgres:5432
+#   assistant-adapter → postgres:5432（adapter 用同一套 control-plane 数据自准入）
 #   seat-router-migrate Job → postgres:5432（迁移）
+#   moldex-maas-new(moldex-api/moldex-channel) → assistant-adapter:3000（通道一入口）
+#   moldex-maas-new(moldex-api/moldex-channel) → seat-router:3000（E6 外部验收路径）
 #
-# ⚠️⚠️ New API 调用 seat-router（E6 验收在途）：若 New API 与本命名空间不同，
-# 必须为 seat-router:3000 补一条来源规则（把下面 allow-web-console-to-seat-router
-# 的 from 复制一份，namespaceSelector 换成 New API 所在命名空间），否则调用全部
-# 被 default-deny 拦截。assistant-adapter 的放行规则已在本文件内
-# （allow-web-console-to-assistant-adapter）；再上线其他调用方时同理：
-# 先补放行规则再联调。
+# 跨命名空间调用方（New API，moldex-maas-new 命名空间）的放行已按 Pod 标签
+# 写成实规则：moldex-api 是请求入口，moldex-channel 也可能发起渠道调用，两者
+# 都放行。再上线其他调用方时同理：先补放行规则再联调。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -146,6 +147,14 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: seat-router-migrate
+        # assistant-adapter 共用同一 PG 做准入（共库不同 schema），不放行则
+        # 通道一全部请求在准入层失败。
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: assistant-adapter
       ports:
         - port: 5432
           protocol: TCP
@@ -196,6 +205,70 @@ spec:
               app.kubernetes.io/name: seat-router
       ports:
         - port: 8790
+          protocol: TCP
+---
+# New API（moldex-maas-new 命名空间）→ assistant-adapter:3000：通道一入口。
+# 只放行发请求的两个组件（Helm 固定标签），其余 Pod 不通。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-moldex-maas-new-to-assistant-adapter
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: assistant-adapter
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: moldex-maas-new
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: moldex-api
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: moldex-maas-new
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: moldex-channel
+      ports:
+        - port: 3000
+          protocol: TCP
+---
+# New API（moldex-maas-new 命名空间）→ seat-router:3000：E6 外部验收路径，
+# 与上一条同源不同目标，拆两条便于单独启停。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-moldex-maas-new-to-seat-router
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-router
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: moldex-maas-new
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: moldex-api
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: moldex-maas-new
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: moldex-channel
+      ports:
+        - port: 3000
           protocol: TCP
 ---
 # 以下为注释态模板，启用时机见各自说明。
