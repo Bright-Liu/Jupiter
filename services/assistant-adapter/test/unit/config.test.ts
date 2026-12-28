@@ -472,3 +472,124 @@ describe('loadConfig 工具模拟环境变量（ADAPTER_TOOL_SIM_*）', () => {
     expect(config.toolSimulation?.nameLogAllowlist).toEqual(['get_weather', 'read_file']);
   });
 });
+
+/**
+ * GE OAuth 凭据刷新变量（add-ge-credential-refresh tasks 1.3 / design D3）。
+ * 口径：缺省值齐备且缺目录不报错（回退静态 provider 由装配层按目录内容选择，
+ * config 只登记设置）；非法数值启动失败且报错只点名变量，绝不回显值。
+ */
+describe('loadConfig GE OAuth 变量（tasks 1.3）', () => {
+  const oauthEnv: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+    ADAPTER_REDIS_URL: 'redis://cache:6379',
+  };
+
+  it('全部缺省：目录/token URL/提前量/超时/文件 TTL/退避/慢探测/锁 TTL，回写开关缺省开启', () => {
+    const config = loadConfig(oauthEnv);
+
+    expect(config.geOAuth.credentialsDir).toBe('/etc/jupiter/ge-oauth');
+    expect(config.geOAuth.tokenUrl).toBe('https://oauth2.googleapis.com/token');
+    expect(config.geOAuth.refreshSkewSeconds).toBe(300);
+    expect(config.geOAuth.refreshTimeoutMs).toBe(10_000);
+    expect(config.geOAuth.fileCacheTtlMs).toBe(30_000);
+    expect(config.geOAuth.backoffBaseMs).toBe(1_000);
+    expect(config.geOAuth.backoffMaxMs).toBe(300_000);
+    expect(config.geOAuth.invalidGrantRetryMs).toBe(600_000);
+    expect(config.geOAuth.refreshLockTtlMs).toBe(30_000);
+    expect(config.geOAuth.rotationWritebackEnabled).toBe(true);
+  });
+
+  it('逐项覆盖生效（数值经 z.coerce 字符串化产出）', () => {
+    const config = loadConfig({
+      ...oauthEnv,
+      GE_OAUTH_CREDENTIALS_DIR: '/tmp/ge-oauth-test',
+      GE_OAUTH_TOKEN_URL: 'http://127.0.0.1:9/token',
+      GE_OAUTH_REFRESH_SKEW_SECONDS: '30',
+      GE_OAUTH_REFRESH_TIMEOUT_MS: '2500',
+      GE_OAUTH_FILE_CACHE_TTL_MS: '1000',
+      GE_OAUTH_BACKOFF_BASE_MS: '200',
+      GE_OAUTH_BACKOFF_MAX_MS: '5000',
+      GE_OAUTH_INVALID_GRANT_RETRY_MS: '12345',
+      GE_OAUTH_ROTATION_WRITEBACK_ENABLED: 'false',
+      GE_OAUTH_REFRESH_LOCK_TTL_MS: '4000',
+    });
+
+    expect(config.geOAuth.credentialsDir).toBe('/tmp/ge-oauth-test');
+    expect(config.geOAuth.tokenUrl).toBe('http://127.0.0.1:9/token');
+    expect(config.geOAuth.refreshSkewSeconds).toBe(30);
+    expect(config.geOAuth.refreshTimeoutMs).toBe(2500);
+    expect(config.geOAuth.fileCacheTtlMs).toBe(1000);
+    expect(config.geOAuth.backoffBaseMs).toBe(200);
+    expect(config.geOAuth.backoffMaxMs).toBe(5000);
+    expect(config.geOAuth.invalidGrantRetryMs).toBe(12_345);
+    expect(config.geOAuth.rotationWritebackEnabled).toBe(false);
+    expect(config.geOAuth.refreshLockTtlMs).toBe(4000);
+  });
+
+  it('数值取 0、负数、小数或非数字时 ConfigError 只点名该变量', () => {
+    for (const name of [
+      'GE_OAUTH_REFRESH_SKEW_SECONDS',
+      'GE_OAUTH_REFRESH_TIMEOUT_MS',
+      'GE_OAUTH_FILE_CACHE_TTL_MS',
+      'GE_OAUTH_BACKOFF_BASE_MS',
+      'GE_OAUTH_BACKOFF_MAX_MS',
+      'GE_OAUTH_INVALID_GRANT_RETRY_MS',
+    ] as const) {
+      for (const bad of ['0', '-1', '1.5', 'abc']) {
+        const error = expectConfigError({ ...oauthEnv, [name]: bad });
+
+        expect(error.message, `${name}=${bad}`).toContain(name);
+        expect(error.message, `${name}=${bad}`).not.toMatch(/=/);
+      }
+    }
+    // 锁 TTL 允许 0（=关闭跨副本锁，tasks 2.5），但不允许负数与非数字。
+    for (const bad of ['-1', '1.5', 'abc']) {
+      const error = expectConfigError({ ...oauthEnv, GE_OAUTH_REFRESH_LOCK_TTL_MS: bad });
+
+      expect(error.message, `LOCK_TTL=${bad}`).toContain('GE_OAUTH_REFRESH_LOCK_TTL_MS');
+    }
+    expect(loadConfig({ ...oauthEnv, GE_OAUTH_REFRESH_LOCK_TTL_MS: '0' }).geOAuth.refreshLockTtlMs).toBe(0);
+  });
+
+  it('GE_OAUTH_ROTATION_WRITEBACK_ENABLED 只认 true/false，其他取值点名报错', () => {
+    expect(
+      loadConfig({ ...oauthEnv, GE_OAUTH_ROTATION_WRITEBACK_ENABLED: 'true' })
+        .geOAuth.rotationWritebackEnabled,
+    ).toBe(true);
+    const error = expectConfigError({
+      ...oauthEnv,
+      GE_OAUTH_ROTATION_WRITEBACK_ENABLED: 'yes',
+    });
+
+    expect(error.message).toContain('GE_OAUTH_ROTATION_WRITEBACK_ENABLED');
+  });
+
+  it('GE_OAUTH_TOKEN_URL 非 URL 形态时点名报错', () => {
+    const error = expectConfigError({ ...oauthEnv, GE_OAUTH_TOKEN_URL: 'not-a-url' });
+
+    expect(error.message).toContain('GE_OAUTH_TOKEN_URL');
+    expect(error.message).not.toContain('not-a-url');
+  });
+
+  it('GE_OAUTH_BACKOFF_MAX_MS 小于 BASE_MS 时点名 MAX 变量（跨字段下限）', () => {
+    const error = expectConfigError({
+      ...oauthEnv,
+      GE_OAUTH_BACKOFF_BASE_MS: '5000',
+      GE_OAUTH_BACKOFF_MAX_MS: '1000',
+    });
+
+    expect(error.message).toContain('GE_OAUTH_BACKOFF_MAX_MS');
+  });
+
+  it('静态 GE_BEARER_TOKEN 与 OAuth 变量并存合法：provider 选择留给装配层', () => {
+    const config = loadConfig({
+      ...oauthEnv,
+      GE_BEARER_TOKEN: 'static-token',
+      GE_OAUTH_CREDENTIALS_DIR: '/tmp/ge-oauth-test',
+    });
+
+    expect(config.bearerToken).toBe('static-token');
+    expect(config.geOAuth.credentialsDir).toBe('/tmp/ge-oauth-test');
+  });
+});

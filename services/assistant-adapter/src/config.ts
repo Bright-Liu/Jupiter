@@ -2,6 +2,34 @@ import { KEY_COMPONENT_PATTERN } from '@jupiter/contracts';
 import { z } from 'zod';
 
 /**
+ * GE OAuth 凭据自动刷新配置（add-ge-credential-refresh tasks 1.3 / design D3）。
+ * 全部来自 GE_OAUTH_* 环境变量；目录是否存在三键文件由装配层运行时探测，
+ * 缺目录或缺键不视为配置错误（回退静态 GE_BEARER_TOKEN）。
+ */
+export interface GeOAuthConfig {
+  /** 凭据目录（GE_OAUTH_CREDENTIALS_DIR），挂载 Secret 卷只读挂载点。 */
+  credentialsDir: string;
+  /** token 端点（GE_OAUTH_TOKEN_URL），测试用 mock 端点覆盖。 */
+  tokenUrl: string;
+  /** 到期前提前量秒（GE_OAUTH_REFRESH_SKEW_SECONDS）。 */
+  refreshSkewSeconds: number;
+  /** 单次刷新请求超时毫秒（GE_OAUTH_REFRESH_TIMEOUT_MS）。 */
+  refreshTimeoutMs: number;
+  /** 凭据文件缓存 TTL 毫秒（GE_OAUTH_FILE_CACHE_TTL_MS），感知 Secret 卷更新。 */
+  fileCacheTtlMs: number;
+  /** 可重试失败退避起点毫秒（GE_OAUTH_BACKOFF_BASE_MS）。 */
+  backoffBaseMs: number;
+  /** 退避上限毫秒（GE_OAUTH_BACKOFF_MAX_MS），须不低于 BASE。 */
+  backoffMaxMs: number;
+  /** invalid_grant 失效态慢探测间隔毫秒（GE_OAUTH_INVALID_GRANT_RETRY_MS）。 */
+  invalidGrantRetryMs: number;
+  /** 轮换回写开关（GE_OAUTH_ROTATION_WRITEBACK_ENABLED），缺省开启。 */
+  rotationWritebackEnabled: boolean;
+  /** Redis 跨副本刷新锁 TTL 毫秒（GE_OAUTH_REFRESH_LOCK_TTL_MS），0=关闭锁。 */
+  refreshLockTtlMs: number;
+}
+
+/**
  * 服务运行配置。全部来自环境变量；GE_* 变量对应 GE Discovery Engine 上游，
  * ADAPTER_* 变量对应准入链（control-plane PostgreSQL、限流 Redis、可信代理网段）。
  * 禁止内置默认令牌或默认连接串。
@@ -75,6 +103,8 @@ export interface AdapterConfig {
    * 通道一探针批准前不声明 image 能力）。/v1/models input_modalities 消费。
    */
   visionModels?: string[];
+  /** GE OAuth 凭据刷新设置（tasks 1.3）：静态路径与此并存，选择归装配层。 */
+  geOAuth: GeOAuthConfig;
 }
 
 /** 工具调用模拟配置（全部来自 ADAPTER_TOOL_SIM_* 环境变量，缺省安全侧）。 */
@@ -151,6 +181,19 @@ const EnvSchema = z.object({
   // （通道一探针批准前恒 text-only）。
   ADAPTER_BODY_LIMIT_BYTES: z.coerce.number().int().positive().optional(),
   ADAPTER_VISION_MODELS: z.string().optional(),
+  // GE OAuth 凭据刷新（add-ge-credential-refresh tasks 1.3 / design D3）：
+  // 全部可选带缺省；目录缺失不报错（回退静态），非法数值点名变量启动失败。
+  // GE_OAUTH_REVOKE_URL 仅 runbook/文档使用，服务不消费，不入 schema。
+  GE_OAUTH_CREDENTIALS_DIR: z.string().trim().min(1).optional(),
+  GE_OAUTH_TOKEN_URL: z.url().optional(),
+  GE_OAUTH_REFRESH_SKEW_SECONDS: z.coerce.number().int().positive().optional(),
+  GE_OAUTH_REFRESH_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  GE_OAUTH_FILE_CACHE_TTL_MS: z.coerce.number().int().positive().optional(),
+  GE_OAUTH_BACKOFF_BASE_MS: z.coerce.number().int().positive().optional(),
+  GE_OAUTH_BACKOFF_MAX_MS: z.coerce.number().int().positive().optional(),
+  GE_OAUTH_INVALID_GRANT_RETRY_MS: z.coerce.number().int().positive().optional(),
+  GE_OAUTH_ROTATION_WRITEBACK_ENABLED: z.enum(['true', 'false']).optional(),
+  GE_OAUTH_REFRESH_LOCK_TTL_MS: z.coerce.number().int().nonnegative().optional(),
 });
 
 /** 缺省上限：与 design D10 一致（单请求 64 个工具、清单 32768 字节）。 */
@@ -257,6 +300,17 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
     );
   }
 
+  // GE OAuth 退避上下限只在同时给出时做跨字段下限校验：MAX < BASE 会让退避
+  // 永远贴住 BASE 失去上限语义，按非法变量处理（点名 MAX，不回显值）。
+  if (
+    parsed.success &&
+    parsed.data.GE_OAUTH_BACKOFF_BASE_MS !== undefined &&
+    parsed.data.GE_OAUTH_BACKOFF_MAX_MS !== undefined &&
+    parsed.data.GE_OAUTH_BACKOFF_MAX_MS < parsed.data.GE_OAUTH_BACKOFF_BASE_MS
+  ) {
+    missingOrInvalid.add('GE_OAUTH_BACKOFF_MAX_MS');
+  }
+
   if (!parsed.success || missingOrInvalid.size > 0) {
     const names = [...missingOrInvalid].sort();
     throw new ConfigError(`missing or invalid environment variables: ${names.join(', ')}`);
@@ -313,5 +367,20 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
       values.ADAPTER_VISION_MODELS !== undefined
         ? parseStringList(values.ADAPTER_VISION_MODELS)
         : [],
+    // GE OAuth 凭据刷新（tasks 1.3 / design D3）：缺省与 D3 表一致。
+    // 目录是否存在三键文件不做启动期校验——装配层按运行时探测选 provider。
+    geOAuth: {
+      credentialsDir: values.GE_OAUTH_CREDENTIALS_DIR ?? '/etc/jupiter/ge-oauth',
+      tokenUrl: values.GE_OAUTH_TOKEN_URL ?? 'https://oauth2.googleapis.com/token',
+      refreshSkewSeconds: values.GE_OAUTH_REFRESH_SKEW_SECONDS ?? 300,
+      refreshTimeoutMs: values.GE_OAUTH_REFRESH_TIMEOUT_MS ?? 10_000,
+      fileCacheTtlMs: values.GE_OAUTH_FILE_CACHE_TTL_MS ?? 30_000,
+      backoffBaseMs: values.GE_OAUTH_BACKOFF_BASE_MS ?? 1_000,
+      backoffMaxMs: values.GE_OAUTH_BACKOFF_MAX_MS ?? 300_000,
+      invalidGrantRetryMs: values.GE_OAUTH_INVALID_GRANT_RETRY_MS ?? 600_000,
+      // 只认字面量 false 硬关（与 LEDGER_ENABLED 同口径）：缺省开启回写。
+      rotationWritebackEnabled: values.GE_OAUTH_ROTATION_WRITEBACK_ENABLED !== 'false',
+      refreshLockTtlMs: values.GE_OAUTH_REFRESH_LOCK_TTL_MS ?? 30_000,
+    },
   };
 }
