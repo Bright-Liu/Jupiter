@@ -117,17 +117,18 @@ function isPresent(value: unknown): boolean {
   return value !== undefined && value !== null;
 }
 
-/** 无状态裁决（design D5）：store 仅缺省/false；previous_response_id 仅 null/缺省/空串。 */
+/** 无状态裁决（design D5）：store 仅缺省/null/false；previous_response_id 仅 null/缺省/空串。 */
 function guardStatelessFields(body: Record<string, unknown>): void {
   const store = body.store;
-  if (store === true) {
-    throw new ResponsesInvalidRequestError(
-      'this endpoint is a stateless text subset: only store:false is supported; ' +
-        'replay the full conversation history in input instead of relying on server-side storage',
-      'store',
-    );
-  }
-  if (store !== undefined && store !== false) {
+  // 缺省/null 均按 false（OpenAI 客户端惯例：显式 null 等价未设置）。
+  if (store !== undefined && store !== null && store !== false) {
+    if (store === true) {
+      throw new ResponsesInvalidRequestError(
+        'this endpoint is a stateless text subset: only store:false is supported; ' +
+          'replay the full conversation history in input instead of relying on server-side storage',
+        'store',
+      );
+    }
     throw new ResponsesInvalidRequestError('store must be a boolean (only false is supported)', 'store');
   }
   const previousResponseId = body.previous_response_id;
