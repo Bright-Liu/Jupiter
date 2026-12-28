@@ -1,0 +1,9 @@
+{
+  "id": "pod-heartbeat-key-pod-contains-separator",
+  "kind": "policy",
+  "target": "podHeartbeatKeyRoundtrip",
+  "input": {
+    "pod_id": "seat:router"
+  },
+  "expected": "reject"
+}

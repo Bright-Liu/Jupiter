@@ -9,7 +9,9 @@
  * - 会话粘滞绑定：`sticky:{caller_id}:{session_digest}`，值为身份与 ACP 会话号，带过期时间；
  * - 身份当前状态与所在 Pod：`identity:{identity_id}:state`；
  * - 并发占用计数：`identity:{identity_id}:inflight`；
- * - 429 计数与限速冷却截止：`identity:{identity_id}:rate429`。
+ * - 429 计数与限速冷却截止：`identity:{identity_id}:rate429`；
+ * - 派发副本存活心跳：`pod:{pod_id}:heartbeat`，值为 Pod 标识，带 TTL
+ *   （harden-dispatch-state-machine design.md D2；健康 Pod 集合由 SCAN 存活心跳键得到）。
  *
  * 字段编码规则：
  * - `caller_id`、`identity_id`：1-64 字符，仅字母数字与 `._-`，禁止分隔符 `:`；
@@ -30,6 +32,7 @@ export const SESSION_DIGEST_PATTERN = /^[0-9a-f]{32}$/;
 
 export const callerKeyComponentSchema = z.string().regex(KEY_COMPONENT_PATTERN);
 export const identityKeyComponentSchema = z.string().regex(KEY_COMPONENT_PATTERN);
+export const podKeyComponentSchema = z.string().regex(KEY_COMPONENT_PATTERN);
 export const sessionDigestSchema = z.string().regex(SESSION_DIGEST_PATTERN);
 
 /** 键段分隔符。 */
@@ -40,6 +43,12 @@ export const STICKY_KEY_SEGMENT = 'sticky';
 
 /** 身份状态键段前缀。 */
 export const IDENTITY_KEY_SEGMENT = 'identity';
+
+/** 副本心跳键段前缀（harden-dispatch-state-machine design.md D2）。 */
+export const POD_KEY_SEGMENT = 'pod';
+
+/** 心跳键第三段固定用途名。 */
+export const POD_HEARTBEAT_SEGMENT = 'heartbeat';
 
 /** 计算会话摘要：对输入 parts 依序做 SHA-256，取十六进制前 32 字符。
  *  摘要输入建议为 [会话标识] 或 [系统提示词, 首条用户消息]（§6.2），由调度侧决定并保持稳定。 */
@@ -105,4 +114,22 @@ export function parseIdentityKey(
     return undefined;
   }
   return { identityId: identity.data, kind };
+}
+
+/** 构造派发副本心跳键；非法 Pod 标识抛 ZodError。 */
+export function buildPodHeartbeatKey(podId: string): string {
+  return [POD_KEY_SEGMENT, podKeyComponentSchema.parse(podId), POD_HEARTBEAT_SEGMENT].join(KEY_SEPARATOR);
+}
+
+/** 解析派发副本心跳键，返回 Pod 标识；结构或组件非法返回 undefined。 */
+export function parsePodHeartbeatKey(key: string): { podId: string } | undefined {
+  const segments = key.split(KEY_SEPARATOR);
+  if (segments.length !== 3 || segments[0] !== POD_KEY_SEGMENT || segments[2] !== POD_HEARTBEAT_SEGMENT) {
+    return undefined;
+  }
+  const pod = podKeyComponentSchema.safeParse(segments[1]);
+  if (!pod.success || pod.data === undefined) {
+    return undefined;
+  }
+  return { podId: pod.data };
 }

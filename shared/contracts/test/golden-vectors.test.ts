@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   LEDGER_ERROR_CLASS_VALUES,
+  buildPodHeartbeatKey,
   buildStickyKey,
   callerKeyComponentSchema,
   channel1LedgerEventSchema,
@@ -16,7 +17,9 @@ import {
   identityKeyComponentSchema,
   identityStateSchema,
   ledgerIngestEnvelopeSchema,
+  parsePodHeartbeatKey,
   parseStickyKey,
+  podKeyComponentSchema,
   sessionDigestSchema,
 } from '../src/index.js';
 
@@ -93,6 +96,7 @@ const errorCodeCatalog = JSON.parse(
 const sessionKeyComponentsZod = z.object({
   callerId: callerKeyComponentSchema,
   identityId: identityKeyComponentSchema,
+  podId: podKeyComponentSchema.optional(),
   sessionDigest: sessionDigestSchema,
 });
 
@@ -104,7 +108,12 @@ const SCHEMA_TARGETS: Record<string, z.ZodType> = {
   ledgerIngestEnvelopeSchema: ledgerIngestEnvelopeSchema,
 };
 
-const POLICY_TARGETS = ['errorCodeAvailability', 'stickyKeyRoundtrip', 'ledgerErrorClassBucket'] as const;
+const POLICY_TARGETS = [
+  'errorCodeAvailability',
+  'stickyKeyRoundtrip',
+  'podHeartbeatKeyRoundtrip',
+  'ledgerErrorClassBucket',
+] as const;
 
 const schemaVectors = manifestEntries
   .filter((entry) => entry.kind === 'schema')
@@ -307,6 +316,31 @@ describe('policy 类向量：粘性键 build/parse 往返（tasks 3.2）', () =>
         expect(() => buildStickyKey(input.caller_id as string, input.session_digest as string)).toThrow(
           z.ZodError,
         );
+      }
+    });
+  }
+});
+
+describe('policy 类向量：副本心跳键 build/parse 往返（harden-dispatch-state-machine tasks 1.2）', () => {
+  const heartbeatVectors = policyVectors.filter((v) => v.target === 'podHeartbeatKeyRoundtrip');
+
+  interface HeartbeatInput {
+    pod_id?: string;
+    expected_pod_key?: string;
+    key?: string;
+  }
+
+  for (const vector of heartbeatVectors) {
+    it(`${vector.id}：${vector.expected}`, () => {
+      const input = vector.input as HeartbeatInput;
+      if (vector.expected === 'accept') {
+        const built = buildPodHeartbeatKey(input.pod_id as string);
+        expect(built).toBe(input.expected_pod_key);
+        expect(parsePodHeartbeatKey(built)).toEqual({ podId: input.pod_id });
+      } else if (input.key !== undefined) {
+        expect(parsePodHeartbeatKey(input.key)).toBeUndefined();
+      } else {
+        expect(() => buildPodHeartbeatKey(input.pod_id as string)).toThrow(z.ZodError);
       }
     });
   }

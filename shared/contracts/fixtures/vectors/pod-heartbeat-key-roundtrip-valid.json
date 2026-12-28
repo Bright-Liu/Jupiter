@@ -1,0 +1,10 @@
+{
+  "id": "pod-heartbeat-key-roundtrip-valid",
+  "kind": "policy",
+  "target": "podHeartbeatKeyRoundtrip",
+  "input": {
+    "pod_id": "seat-router-7f3c",
+    "expected_pod_key": "pod:seat-router-7f3c:heartbeat"
+  },
+  "expected": "accept"
+}

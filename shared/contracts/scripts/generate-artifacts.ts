@@ -37,6 +37,7 @@ import {
   ledgerIngestEnvelopeSchema,
   ledgerIngestItemSchema,
   metricDefinitionSchema,
+  podKeyComponentSchema,
   sessionDigestSchema,
 } from '../src/index.js';
 
@@ -48,12 +49,14 @@ const GENERATED_COMMENT =
 const SCHEMA_DRAFT_URI = 'https://json-schema.org/draft/2020-12/schema';
 
 /**
- * 会话缓存键三分量组合 schema（design.md D4）。
- * 三个分量 schema 取自 src/session-keys.ts，这里只做结构组合，不改语义。
+ * 会话缓存键分量组合 schema（design.md D4；podId 为 harden-dispatch-state-machine
+ * D2 心跳键新增分量）。分量 schema 取自 src/session-keys.ts，这里只做结构组合，不改语义。
+ * podId 可选：粘滞与身份键不携带该分量，携带时必须满足键组件规则。
  */
 const sessionKeyComponentsSchema = z.object({
   callerId: callerKeyComponentSchema,
   identityId: identityKeyComponentSchema,
+  podId: podKeyComponentSchema.optional(),
   sessionDigest: sessionDigestSchema,
 });
 

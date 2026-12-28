@@ -146,6 +146,48 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     description: '槽位利用率',
     source: '生产设计篇 §12.2 容量行',
   },
+  {
+    name: 'jupiter_dispatch_reconcile_rounds_total',
+    type: 'counter',
+    labels: [],
+    description: '完成的调度状态对账轮次（首轮与周期轮，成功跑完一轮 +1）',
+    source: 'harden-dispatch-state-machine design.md D7',
+  },
+  {
+    name: 'jupiter_dispatch_reconcile_actions_total',
+    type: 'counter',
+    labels: ['action'],
+    description: '对账身份级动作数，action 白名单 dead_pod_reset/rate_limit_recovered/orphan_removed',
+    source: 'harden-dispatch-state-machine design.md D7',
+  },
+  {
+    name: 'jupiter_dispatch_lease_renewals_total',
+    type: 'counter',
+    labels: ['result'],
+    description: '回合租约续期结果计数，result 白名单 renewed/lost/failed',
+    source: 'harden-dispatch-state-machine design.md D7',
+  },
+  {
+    name: 'jupiter_dispatch_lease_cleanup_total',
+    type: 'counter',
+    labels: ['trigger'],
+    description: '惰性清理删除的过期租约 field 数，trigger 白名单 acquire/release',
+    source: 'harden-dispatch-state-machine design.md D7',
+  },
+  {
+    name: 'jupiter_dispatch_event_prune_total',
+    type: 'counter',
+    labels: [],
+    description: '调度事件保留期清理删除的事件行数',
+    source: 'harden-dispatch-state-machine design.md D7',
+  },
+  {
+    name: 'jupiter_sticky_renewals_total',
+    type: 'counter',
+    labels: ['result'],
+    description: '粘滞绑定命中续期结果计数，result 白名单 renewed/failed',
+    source: 'harden-dispatch-state-machine design.md D7',
+  },
 ];
 
 const registeredMetricNames: ReadonlySet<string> = new Set(METRIC_CATALOG.map((m) => m.name));
