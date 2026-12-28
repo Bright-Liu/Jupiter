@@ -12,6 +12,16 @@
 #   push 本地删除永不传播到备份源（防瞬时空目录清空备份源）。
 set -u
 
+# 快速失败调优（默认值可在环境覆盖）：rclone 对不可达端点的内部重试阶梯
+# （低层 10 次 × 3 轮，指数退避）实测要数分钟才放弃，拖慢 pull 的 fail-fast
+# 与 push 的周期节奏。这里钉成 1×1：连接被拒几秒内返回，重试节奏交给
+# wait_ready（pull）与 push 循环（push）自己控制。
+export RCLONE_RETRIES="${RCLONE_RETRIES:-1}"
+export RCLONE_LOW_LEVEL_RETRIES="${RCLONE_LOW_LEVEL_RETRIES:-1}"
+# 对齐九江共享 MinIO：provider 未设时 rclone 会打「provider not known」提示，
+# 且 Minio 预设的签名/路径行为才与 MinIO 匹配。
+export RCLONE_CONFIG_S3_PROVIDER="${RCLONE_CONFIG_S3_PROVIDER:-Minio}"
+
 REMOTE="s3:${IDENTITY_BUCKET:-jupiter-identities}"
 LOCAL_DIR="${IDENTITY_LOCAL_DIR:-/data/identities}"
 INTERVAL="${SYNC_INTERVAL_SECONDS:-60}"
