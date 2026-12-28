@@ -152,3 +152,19 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+---
+# PDB（harden-delivery-baseline B1）：2 副本保 1。自愿中断（drain/升级）一次最多
+# 驱逐一个 Pod；selector 与 Deployment spec.selector.matchLabels 逐字一致。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-console
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: web-console
+    app.kubernetes.io/part-of: jupiter
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: web-console

@@ -1,0 +1,110 @@
+{
+  "generatedAt": "2026-12-28T11:53:52.663Z",
+  "biomeVersion": "2.6.12",
+  "entries": [
+    {
+      "file": "services/agy-shell/src/vendor/acp-client.ts",
+      "rule": "lint/suspicious/noAssignInExpressions",
+      "count": 1
+    },
+    {
+      "file": "services/agy-shell/src/vendor/worker-pool.ts",
+      "rule": "lint/suspicious/noAssignInExpressions",
+      "count": 1
+    },
+    {
+      "file": "services/assistant-adapter/test/unit/upstream-client.test.ts",
+      "rule": "lint/correctness/noUnsafeOptionalChaining",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/api/ledger-data.ts",
+      "rule": "lint/correctness/useExhaustiveDependencies",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/api/live-channels.ts",
+      "rule": "lint/correctness/useExhaustiveDependencies",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/api/usePageData.ts",
+      "rule": "lint/correctness/useExhaustiveDependencies",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pages/callers/CallerForm.tsx",
+      "rule": "lint/a11y/noLabelWithoutControl",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pages/callers/CallerForm.tsx",
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pages/callers/CallersPage.tsx",
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 2
+    },
+    {
+      "file": "web/console/src/pages/ledger/LedgerPage.tsx",
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pages/policy/PolicyPage.tsx",
+      "rule": "lint/suspicious/noArrayIndexKey",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pages/pool/PoolPage.tsx",
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 3
+    },
+    {
+      "file": "web/console/src/pages/requests/RequestsPage.tsx",
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pagination/Pager.tsx",
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pagination/Pager.tsx",
+      "rule": "lint/suspicious/noArrayIndexKey",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/pagination/usePagination.ts",
+      "rule": "lint/correctness/useExhaustiveDependencies",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/security/security.test.tsx",
+      "rule": "lint/suspicious/useIterableCallbackReturn",
+      "count": 1
+    },
+    {
+      "file": "web/console/src/testing/fakeAdminApi.ts",
+      "rule": "lint/suspicious/noAssignInExpressions",
+      "count": 3
+    }
+  ],
+  "burndown": [
+    {
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 9
+    },
+    {
+      "rule": "lint/suspicious/noAssignInExpressions",
+      "count": 5
+    },
+    {
+      "rule": "lint/correctness/useExhaustiveDependencies",
+      "count": 4
+    }
+  ]
+}

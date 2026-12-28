@@ -1,4 +1,6 @@
 # web-console 镜像（add-k8s-deployment）。
+# 基础镜像 digest 取值日 2026-12-28（docker buildx imagetools inspect），
+# 更新方式见 openspec/changes/harden-delivery-baseline design D3。
 #
 # 构建上下文必须是仓库根（console 依赖根 workspaces 里的 @jupiter/contracts）：
 #   cd <仓库根> && docker buildx build --platform linux/amd64 \
@@ -23,7 +25,7 @@
 # 回落 index.html；/admin/v1/ 反代 seat-router:3000，免浏览器 CORS。
 
 # ---- 阶段 1：按根锁文件安装 contracts 与 console 两个 workspace ----
-FROM node:22-slim AS deps
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS deps
 WORKDIR /build
 COPY package.json package-lock.json ./
 COPY shared/contracts/package.json shared/contracts/
@@ -44,7 +46,7 @@ RUN npm run build --workspace @jupiter/contracts \
 
 # ---- 阶段 3：nginx 非 root 托管静态产物 ----
 # 镜像默认 USER 101（nginx-unprivileged），无需再显式声明。
-FROM nginxinc/nginx-unprivileged:stable-alpine
+FROM nginxinc/nginx-unprivileged:stable-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
 COPY --from=build /build/web/console/dist /usr/share/nginx/html
 EXPOSE 8080
 # 托管纯静态文件，无内部状态；k8s 模板用 tcpSocket 8080 探针

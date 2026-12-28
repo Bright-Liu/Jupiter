@@ -1,4 +1,6 @@
 # seat-router 生产镜像。
+# 基础镜像 digest 取值日 2026-12-28（docker buildx imagetools inspect），
+# 更新方式见 openspec/changes/harden-delivery-baseline design D3。
 #
 # 构建上下文必须是仓库根，不是本目录：
 #   cd <仓库根> && docker build -f services/seat-router/Dockerfile -t seat-router:<tag> .
@@ -8,20 +10,22 @@
 # @jupiter/admission（file:../../shared/admission）同理，上下文必须携带 shared/admission。
 #
 # 镜像内容约束（Task 10 brief）：
-# - 基础镜像 node:22-slim（Node 22 LTS，满足 engines >=22.13.0 <23）；
+# - 基础镜像 node:22-slim（钉 digest 见上；Node 22 LTS，满足 engines >=22.13.0 <23）；
 # - 非 root 用户 node 运行；
 # - 只装生产依赖（npm ci --omit=dev），不含 vitest/typescript 等开发依赖与 .env；
 # - 准入脚本已内联于 @jupiter/admission（随其 dist 交付，镜像内不再有独立 .lua 文件）；
 # - migrations/ 随镜像携带，可用一次性容器执行 `npm run migrate`。
 
 # ---- 阶段 1：构建产物（含 devDependencies，跑 tsc）----
-FROM node:22-slim AS build
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 WORKDIR /build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析
+COPY package.json package-lock.json ./
 # 共享契约包先装先编：seat-router 的运行时类型与指标名校验来自它的 dist/
 COPY shared/contracts/ shared/contracts/
 COPY shared/admission/ shared/admission/
-RUN cd shared/contracts && npm install --no-audit --no-fund && npm run build
-RUN cd shared/admission && npm install --no-audit --no-fund && npm run build
+RUN npm ci --no-audit --no-fund --workspace @jupiter/contracts --workspace @jupiter/admission \
+  && npm run build --workspace @jupiter/contracts && npm run build --workspace @jupiter/admission
 # 服务依赖按 package-lock.json 锁定安装
 COPY services/seat-router/package.json services/seat-router/package-lock.json services/seat-router/
 COPY services/seat-router/tsconfig.json services/seat-router/
@@ -30,28 +34,39 @@ COPY services/seat-router/src/ services/seat-router/src/
 COPY services/seat-router/migrations/ services/seat-router/migrations/
 RUN cd services/seat-router && npm run build
 
-# ---- 阶段 2：生产依赖（不含 devDependencies）----
-FROM node:22-slim AS prod-deps
+# ---- 阶段 2：运行时依赖（不含 devDependencies）----
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime-deps
 WORKDIR /build
-COPY shared/contracts/ shared/contracts/
-COPY shared/admission/ shared/admission/
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析。
+# shared 生产依赖按根锁 workspace 安装并 hoist 到 /build/node_modules
+# （含 @jupiter/* 相对 symlink 与 zod/fastify 等），运行层须随拷 /build/node_modules。
+COPY package.json package-lock.json ./
+# shared 两包整树取自 build 阶段（含 dist），只拷 package.json 的话运行层 dist 断链
+COPY --from=build /build/shared/contracts /build/shared/contracts
+COPY --from=build /build/shared/admission /build/shared/admission
 COPY services/seat-router/package.json services/seat-router/package-lock.json services/seat-router/
-RUN cd services/seat-router && npm ci --omit=dev --no-audit --no-fund
+RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts --workspace @jupiter/admission \
+  && cd services/seat-router && npm ci --omit=dev --no-audit --no-fund
 
 # ---- 阶段 3：运行镜像 ----
-FROM node:22-slim
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 ENV NODE_ENV=production
-# 目录布局必须维持 <root>/services/seat-router 与 <root>/shared/{contracts,admission} 的相对关系：
-# 阶段 2 的 node_modules/@jupiter/contracts 与 @jupiter/admission 都是相对符号链接
-# （../../../../shared/contracts、../../../../shared/admission），换任何布局都会断链，
+# 目录布局必须维持 /app/services/seat-router 与 /app/shared/{contracts,admission} 的相对关系：
+# /app/node_modules/@jupiter/* 与 services/seat-router/node_modules/@jupiter/* 都是相对符号链接
+# 指向 ../../shared/*，与仓库布局同构；换任何布局都会断链，
 # 两个 @jupiter 包解析失败。准入脚本内联在 @jupiter/admission 的 dist 里，随包携带。
 WORKDIR /app/services/seat-router
-COPY --from=prod-deps /build/services/seat-router/node_modules ./node_modules
+COPY --from=runtime-deps /build/services/seat-router/node_modules ./node_modules
+# shared 生产依赖树 hoist 在 /build/node_modules（zod/fastify 等 + @jupiter/* symlink）
+COPY --from=runtime-deps /build/node_modules /app/node_modules
+COPY --from=runtime-deps /build/shared/contracts /app/shared/contracts
+COPY --from=runtime-deps /build/shared/admission /app/shared/admission
 COPY --from=build /build/services/seat-router/dist ./dist
 COPY --from=build /build/services/seat-router/migrations ./migrations
 COPY --from=build /build/services/seat-router/package.json ./package.json
-COPY --from=build /build/shared/contracts /app/shared/contracts
-COPY --from=build /build/shared/admission /app/shared/admission
+# 冒烟：验证运行层依赖可解析。期望输出「seat-router runtime deps OK」；
+# 报 ERR_MODULE_NOT_FOUND 即 @jupiter/* symlink 或 hoist 依赖树断了，构建必须判失败。
+RUN node --input-type=module -e "await import('@jupiter/contracts'); await import('@jupiter/admission'); console.log('seat-router runtime deps OK')"
 # 官方镜像内置的非 root 用户；生产进程不以 root 运行
 USER node
 EXPOSE 3000

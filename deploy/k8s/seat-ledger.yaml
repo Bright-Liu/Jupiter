@@ -120,6 +120,17 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+          # startupProbe 覆盖启动迁移窗口：本服务先跑迁移后监听（src/server.ts），
+          # startupProbe 成功前 kubelet 不执行 liveness/readiness。启动预算 300 秒
+          # （period 10s × 失败 30 次），可按现场迁移时长在 deploy/k8s/seat-ledger.yaml 调整。
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 30
+            successThreshold: 1
           livenessProbe:
             httpGet:
               path: /health/live

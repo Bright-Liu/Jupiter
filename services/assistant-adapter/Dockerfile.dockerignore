@@ -2,6 +2,9 @@
 # 的构建），把仓库根 context 裁剪到 COPY 实际需要的路径。
 # node_modules、dist、test、fixtures 及仓库其余内容都不在白名单，不进上下文。
 **
+# 根清单：shared 包根锁 npm ci --workspace 需要
+!package.json
+!package-lock.json
 !services/assistant-adapter/package.json
 !services/assistant-adapter/package-lock.json
 !services/assistant-adapter/tsconfig.json

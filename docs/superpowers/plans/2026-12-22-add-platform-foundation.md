@@ -321,7 +321,7 @@ Expected: 健康、指标和脱敏测试 PASS。
 Run: `npm test && npm run test:integration && npm run typecheck && npm audit --omit=dev`
 Expected: 测试与类型检查通过；高危漏洞为 0，或在追踪表记录无法立即升级的原因与处置。
 
-Run: `cd /Users/kaixin/00.github-private/Jupiter && openspec validate add-platform-foundation --strict`
+Run: `cd <仓库根> && openspec validate add-platform-foundation --strict`
 Expected: `Change 'add-platform-foundation' is valid`。
 
 - [ ] **Step 4: 构建并运行生产镜像**

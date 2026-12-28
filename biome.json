@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true,
+    "defaultBranch": "master"
+  },
+  "files": {
+    "includes": [
+      "services/**/*.{ts,tsx}",
+      "shared/**/*.{ts,tsx}",
+      "web/console/src/**/*.{ts,tsx}",
+      "scripts/**/*.mjs",
+      "!**/dist/**",
+      "!**/node_modules/**",
+      "!pocs/**",
+      "!docs/**",
+      "!openspec/**",
+      "!.worktrees/**"
+    ]
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended"
+    }
+  },
+  "formatter": {
+    "enabled": false
+  }
+}

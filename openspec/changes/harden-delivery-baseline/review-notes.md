@@ -17,7 +17,7 @@
 
 ## P2 记录项（留痕，不修改工件）
 
-- kaixin 清理判据双口径：tasks 3.2 与 design 的验收用两条 grep，即具体口径 `/Users/ka[x]in/00[.]github-private` 与通用口径 `/Users/[A-Za-z0-9._-]+/00[.]github-private`。实测抽检发现：字符类 `[x]in` 与原串 `kaixin`（k-a-i-x-i-n）错位一位，具体口径实际匹配的是不存在的 `kaxin`，在本机（macOS BSD grep 与 git grep 同样复现）恒为空输出，属死判据；design 中「该正则能匹配待清理原串」的断言不成立。通用口径正常，实测命中 7 个文件 8 处。实施任务 3.2 时必须以通用口径为准，并额外人工核对 `pocs/03-agy-shell/evidence/test-output.txt:4`：该行是「路径脱敏：/Users/kaixin → ~」，不带 `/00.github-private` 后缀，通用口径也匹配不到，两条 grep 全绿仍有漏网可能。两条 grep 的结果都要在实施报告留痕。
+- kaixin 清理判据双口径：tasks 3.2 与 design 的验收用两条 grep，即具体口径 `/Users/ka[x]in/00[.]github-private` 与通用口径 `/Users/[A-Za-z0-9._-]+/00[.]github-private`。实测抽检发现：字符类 `[x]in` 与原串 `kaixin`（k-a-i-x-i-n）错位一位，具体口径实际匹配的是不存在的 `kaxin`，在本机（macOS BSD grep 与 git grep 同样复现）恒为空输出，属死判据；design 中「该正则能匹配待清理原串」的断言不成立。通用口径正常，实测命中 7 个文件 8 处。实施任务 3.2 时必须以通用口径为准，并额外人工核对 `pocs/03-agy-shell/evidence/test-output.txt:4`：该行是「路径脱敏：原机器用户主目录 → ~」形式的脱敏注记（原串含他人机器用户主目录字面量，实施后已同形式改写），不带 `/00.github-private` 后缀，通用口径也匹配不到，两条 grep 全绿仍有漏网可能。两条 grep 的结果都要在实施报告留痕。
 - README 并行更新合并顺序：本 change、add-observability-stack、harden-egress-network 都要改 `deploy/k8s/README.md`（本 change 另有根 `README.md`）。建议按 delivery-baseline → add-observability-stack → harden-egress-network 串行合并，后合并方 rebase 后复跑各自验证并核对前序小节未被覆盖。
 
 ## 实施放行

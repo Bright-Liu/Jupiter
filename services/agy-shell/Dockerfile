@@ -1,4 +1,6 @@
 # agy-shell 生产镜像（tasks.md 4.2 / 实施计划 Task 12）。
+# 基础镜像 digest 取值日 2026-12-28（docker buildx imagetools inspect），
+# 更新方式见 openspec/changes/harden-delivery-baseline design D3。
 #
 # 构建命令（必须在仓库根执行）：
 #   docker build -f services/agy-shell/Dockerfile -t jupiter-agy-shell:dev .
@@ -14,23 +16,28 @@
 # 才 npm ci --omit=dev。
 #
 # 阶段说明：
-#   contracts-build — 构建 @jupiter/contracts（它没有 lockfile，用 npm install）
+#   contracts-build — 按根 package-lock 锁定安装并构建 @jupiter/contracts
+#                     （npm ci --workspace，替代原裸 npm install 浮动解析）
 #   build           — 完整依赖 + tsc 编译本服务
-#   runtime-deps    — 生产依赖树。contracts 经 symlink
+#   runtime-deps    — 生产依赖树。contracts 走根锁 workspace 安装（--omit=dev），
+#                     其 zod 被 hoist 到 /srv/node_modules；本服务按自身锁文件
+#                     npm ci --omit=dev。contracts 经 symlink
 #                     （node_modules/@jupiter/contracts -> ../../../../shared/contracts）
-#                     接入，npm ci 只建链、不安装 contracts 自己的依赖，其 zod 必须由
-#                     contracts 目录内 npm install --omit=dev 提供，否则运行期
-#                     ERR_MODULE_NOT_FOUND（已在本仓容器布局模拟中实测确认）。
+#                     接入，npm 只建链、不安装被链接包自己的依赖，
+#                     否则运行期 ERR_MODULE_NOT_FOUND（已在本仓容器布局模拟中实测确认）。
 #   runtime         — 非 root 运行层，镜像内布局与仓库一致（/srv 根），
 #                     使上述相对 symlink 与 seat-agent 的兄弟目录缺省解析都成立。
 
-FROM node:22-bookworm-slim AS contracts-build
-WORKDIR /srv/shared/contracts
-COPY shared/contracts/package.json shared/contracts/tsconfig.json ./
-COPY shared/contracts/src ./src
-RUN npm install --no-audit --no-fund && npm run build
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS contracts-build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析；
+# WORKDIR 提到 /srv 建根清单，dist 仍落在 /srv/shared/contracts（下游拷贝路径不变）
+WORKDIR /srv
+COPY package.json package-lock.json ./
+COPY shared/contracts/package.json shared/contracts/tsconfig.json shared/contracts/
+COPY shared/contracts/src shared/contracts/src
+RUN npm ci --no-audit --no-fund --workspace @jupiter/contracts && npm run build --workspace @jupiter/contracts
 
-FROM node:22-bookworm-slim AS build
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 WORKDIR /srv/services/agy-shell
 # contracts-build 的产物先落位：npm ci 建立的相对 symlink 指向 /srv/shared/contracts，
 # 不先放好会让本层 tsc 报 TS2307（Cannot find module '@jupiter/contracts'）。
@@ -41,21 +48,23 @@ COPY services/agy-shell/tsconfig.json ./
 COPY services/agy-shell/src ./src
 RUN npm run build
 
-FROM node:22-bookworm-slim AS runtime-deps
-WORKDIR /srv/shared/contracts
-COPY shared/contracts/package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime-deps
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析：
+# contracts 的 zod 被 hoist 到 /srv/node_modules，运行层整树拷 /srv 自动带上
+WORKDIR /srv
+COPY package.json package-lock.json ./
+COPY shared/contracts/package.json shared/contracts/
+RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts
 WORKDIR /srv/services/agy-shell
 COPY services/agy-shell/package.json services/agy-shell/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime
 WORKDIR /srv/services/agy-shell
 COPY --from=runtime-deps /srv /srv
 COPY --from=contracts-build /srv/shared/contracts/dist /srv/shared/contracts/dist
 COPY --from=build /srv/services/agy-shell/dist ./dist
-# fixtures/fake-agy.mjs 仅离线冒烟用（测试把 AGY_BIN 指向它）；生产镜像可删除本行。
-COPY services/agy-shell/fixtures ./fixtures
+# fixtures/fake-agy.mjs 仅宿主机测试经源码相对路径使用，不进生产镜像。
 
 ENV NODE_ENV=production
 USER node

@@ -1,6 +1,9 @@
 # BuildKit 按 <Dockerfile 名>.dockerignore 自动加载本文件（仅作用于用本 Dockerfile
 # 的构建），把仓库根 context 裁剪到 COPY 实际需要的路径。
 **
+# 根清单：shared 包根锁 npm ci --workspace 需要
+!package.json
+!package-lock.json
 !services/agy-shell/package.json
 !services/agy-shell/package-lock.json
 !services/agy-shell/tsconfig.json

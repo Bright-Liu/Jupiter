@@ -1,4 +1,6 @@
 # assistant-adapter 生产镜像（p0-adapter-deploy）。
+# 基础镜像 digest 取值日 2026-12-28（docker buildx imagetools inspect），
+# 更新方式见 openspec/changes/harden-delivery-baseline design D3。
 #
 # 构建上下文必须是仓库根，不是本目录：
 #   cd <仓库根> && docker buildx build --platform linux/amd64 \
@@ -9,19 +11,21 @@
 # 本服务与两个 shared 包的源文件。
 #
 # 阶段结构沿用 seat-ledger 已实测的同构模式（services/seat-ledger/Dockerfile）：
-#   contracts-build — 构建 @jupiter/contracts（无 lockfile，用 npm install）
-#   admission-build — 构建 @jupiter/admission（无 lockfile，用 npm install）。
-#                     现状 admission 的 package.json 与源码都不依赖 contracts
-#                     （错误码/关联 ID 只靠字面量文本对齐），contracts 先落位属
-#                     前瞻性排序：admission 日后引入 @jupiter/contracts 时本层免重排。
+#   contracts-build — 按根 package-lock 锁定安装并构建 @jupiter/contracts
+#                     （npm ci --workspace，替代原裸 npm install 浮动解析）
+#   admission-build — 按根 package-lock 锁定安装并构建 @jupiter/admission
+#                     （npm ci --workspace）。现状 admission 的 package.json 与源码
+#                     都不依赖 contracts（错误码/关联 ID 只靠字面量文本对齐），
+#                     contracts 先落位属前瞻性排序：admission 日后引入
+#                     @jupiter/contracts 时本层免重排。
 #   build           — 完整依赖 + tsc 编译本服务（typescript 是 devDependency，
 #                     构建层必须含 dev，运行层才 --omit=dev）
-#   runtime-deps    — 生产依赖树。npm ci/install 对 file: 依赖只建 symlink、不安装
-#                     被链接包自己的依赖（seat-agent 实测确认），所以 contracts 的
-#                     zod、admission 的 fastify/ioredis/ipaddr.js 都要在各自目录内
-#                     --omit=dev 显式装齐。shared 两包从构建阶段整树拷入（含 dist），
-#                     随后 --omit=dev 剪掉构建层 devDependencies——与 seat-ledger
-#                     同款做法；只拷 package.json 的话 dist 不在本层，运行层
+#   runtime-deps    — 生产依赖树。shared 两包按根锁 workspace 安装（--omit=dev），
+#                     zod/fastify 等 hoist 到 /build/node_modules（运行层随拷
+#                     /srv/node_modules）；本服务按自身锁文件 npm ci --omit=dev。
+#                     npm ci 对 file: 依赖只建 symlink、不安装被链接包自己的依赖
+#                     （seat-agent 实测确认）。shared 两包从构建阶段整树拷入
+#                     （含 dist）；只拷 package.json 的话 dist 不在本层，运行层
 #                     @jupiter/*/dist 断链（2026-12-26 首次构建实测失败点）。
 #   runtime         — 非 root 运行层。镜像内布局与仓库同构（/srv 根），
 #                     node_modules/@jupiter/* 的相对 symlink 才能成立。
@@ -40,52 +44,66 @@
 #   ADAPTER_REDIS_URL），缺失时 fail-fast，错误信息只含变量名。
 
 # ---- 阶段 1：构建 @jupiter/contracts ----
-FROM node:22-slim AS contracts-build
-WORKDIR /build/shared/contracts
-COPY shared/contracts/package.json shared/contracts/tsconfig.json ./
-COPY shared/contracts/src ./src
-RUN npm install --no-audit --no-fund && npm run build
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS contracts-build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析；
+# WORKDIR 提到 /build 建根清单，dist 仍落在 /build/shared/contracts（下游拷贝路径不变）
+WORKDIR /build
+COPY package.json package-lock.json ./
+COPY shared/contracts/package.json shared/contracts/tsconfig.json shared/contracts/
+COPY shared/contracts/src shared/contracts/src
+RUN npm ci --no-audit --no-fund --workspace @jupiter/contracts && npm run build --workspace @jupiter/contracts
 
 # ---- 阶段 2：构建 @jupiter/admission ----
-FROM node:22-slim AS admission-build
-WORKDIR /build/shared/admission
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS admission-build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析
+WORKDIR /build
 # contracts 先落位（现状无代码依赖，见文件头说明）
 COPY --from=contracts-build /build/shared/contracts /build/shared/contracts
-COPY shared/admission/package.json shared/admission/tsconfig.json ./
-COPY shared/admission/src ./src
-RUN npm install --no-audit --no-fund && npm run build
+COPY package.json package-lock.json ./
+COPY shared/admission/package.json shared/admission/tsconfig.json shared/admission/
+COPY shared/admission/src shared/admission/src
+RUN npm ci --no-audit --no-fund --workspace @jupiter/admission && npm run build --workspace @jupiter/admission
 
 # ---- 阶段 3：编译本服务（含 devDependencies，跑 tsc）----
-FROM node:22-slim AS build
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 WORKDIR /build/services/assistant-adapter
 # 两个 shared 包（含 dist）先落位，npm ci 建立的相对 symlink 才能解析 @jupiter/*
 # 的类型，否则 tsc 报 TS2307（Cannot find module '@jupiter/contracts'）。
 COPY --from=contracts-build /build/shared/contracts /build/shared/contracts
 COPY --from=admission-build /build/shared/admission /build/shared/admission
+# admission 的 dist d.ts 引用 fastify/ioredis 类型（含 declare module 'fastify' 增强），
+# 其依赖已按根锁 hoist 到 admission-build 的 /build/node_modules；本阶段只拷包目录的话
+# tsc 解析不到这些类型，服务编译报 TS2339/TS2741（2026-12-28 本地构建实测失败点）。
+COPY --from=admission-build /build/node_modules /build/node_modules
 COPY services/assistant-adapter/package.json services/assistant-adapter/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY services/assistant-adapter/tsconfig.json ./
 COPY services/assistant-adapter/src ./src
 RUN npm run build
 
-# ---- 阶段 4：生产依赖树（不含 devDependencies）----
-FROM node:22-slim AS runtime-deps
+# ---- 阶段 4：运行时依赖树（不含 devDependencies）----
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime-deps
 WORKDIR /build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析。
 # shared 两包从各自构建阶段整树拷入（含 dist），随后 --omit=dev 剪掉 devDependencies；
 # 只拷 package.json 的话 dist 不在本层，运行层 @jupiter/*/dist 断链（首次构建实测失败点）。
+# shared 生产依赖按根锁 workspace 安装并 hoist 到 /build/node_modules
+# （含 @jupiter/* 相对 symlink 与 zod/fastify 等），运行层须随拷 /build/node_modules。
+COPY package.json package-lock.json ./
 COPY --from=contracts-build /build/shared/contracts /build/shared/contracts
 COPY --from=admission-build /build/shared/admission /build/shared/admission
 COPY services/assistant-adapter/package.json services/assistant-adapter/package-lock.json ./services/assistant-adapter/
-RUN cd /build/shared/contracts && npm install --omit=dev --no-audit --no-fund \
-    && cd /build/shared/admission && npm install --omit=dev --no-audit --no-fund \
+RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts --workspace @jupiter/admission \
     && cd /build/services/assistant-adapter && npm ci --omit=dev --no-audit --no-fund
 
 # ---- 阶段 5：运行镜像 ----
-FROM node:22-slim
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 ENV NODE_ENV=production
 # 目录布局必须维持 /srv/services/assistant-adapter 与 /srv/shared/{contracts,admission}
-# 的相对关系：node_modules/@jupiter/* 是相对符号链接（../../../../shared/*），换布局即断链。
+# 的相对关系：node_modules/@jupiter/* 是相对符号链接（../../../../shared/*），换布局即断链；
+# shared 生产依赖 hoist 在根 /srv/node_modules，不随拷则运行层 import zod/fastify 断链。
 WORKDIR /srv/services/assistant-adapter
+COPY --from=runtime-deps /build/node_modules /srv/node_modules
 COPY --from=runtime-deps /build/shared/contracts /srv/shared/contracts
 COPY --from=runtime-deps /build/shared/admission /srv/shared/admission
 COPY --from=runtime-deps /build/services/assistant-adapter/node_modules ./node_modules

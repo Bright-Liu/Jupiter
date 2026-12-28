@@ -2,6 +2,9 @@
 # （规则：<Dockerfile 路径>.dockerignore）。与 services/seat-router/.dockerignore 内容一致。
 # 默认全部排除，只放行镜像构建需要的路径，防止 .env、node_modules、web/、.worktrees/ 等进上下文。
 *
+# 根清单：shared 包根锁 npm ci --workspace 需要
+!package.json
+!package-lock.json
 !shared/contracts
 !shared/admission
 !services/seat-router
