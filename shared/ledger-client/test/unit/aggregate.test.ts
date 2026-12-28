@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest';
 
-import { deriveLedgerKind, windowStartFor } from '../../src/aggregate.js';
+import {
+  FORBIDDEN_ERROR_CLASSES,
+  RATE_LIMITED_ERROR_CLASSES,
+} from '@jupiter/contracts';
+
+import { deriveLedgerKind, recomputeAggregates, windowStartFor } from '../../src/aggregate.js';
+import type { AffectedKey, TransactionRunner } from '../../src/writer.js';
 
 /**
- * 聚合维度纯函数用例（tasks 3.1）。
+ * 聚合维度纯函数与重算 SQL 用例（tasks 3.1）。
  *
  * deriveLedgerKind 按通道映射账种；windowStartFor 用固定 ISO 时间断言
  * UTC 日/周边界：跨日零点、周日与周一的周起点、weekly 起点恒为周一。
+ * recomputeAggregates 用 fake runner 捕获 SQL 参数：429/403 计数必须走
+ * contracts 桶成员数组 ANY($5)/ANY($6)，禁止 '429'/'403' 字面量。
  */
 
 describe('deriveLedgerKind', () => {
@@ -47,5 +55,53 @@ describe('windowStartFor', () => {
     expect(windowStartFor('weekly', new Date('2026-12-26T23:59:59Z')).toISOString()).toBe(
       '2026-12-21T00:00:00.000Z',
     );
+  });
+});
+
+describe('recomputeAggregates 分类桶参数', () => {
+  /** 记录每条 SQL 与参数的 fake runner（仅重算路径，无事务边界）。 */
+  function makeFakeRunner() {
+    const executed: Array<{ sql: string; params: unknown[] }> = [];
+    const runner: TransactionRunner = {
+      query: async (sql: string, params: unknown[]) => {
+        executed.push({ sql, params });
+        return { rowCount: 1, rows: [] };
+      },
+    };
+    return { runner, executed };
+  }
+
+  const KEY: AffectedKey = {
+    identity_id: 'agy-pool-001',
+    ledger_kind: 'daily',
+    window_start: new Date('2026-12-28T00:00:00Z'),
+    model: 'gemini-3.8-flash',
+  };
+
+  it('429/403 计数以 ANY($5)/ANY($6) 消费 contracts 桶数组，SQL 无字面量', async () => {
+    const { runner, executed } = makeFakeRunner();
+
+    await recomputeAggregates(runner, [KEY]);
+
+    expect(executed.length).toBe(2); // DELETE + INSERT ... SELECT
+    const insert = executed[1]!;
+    expect(insert.sql).toContain('= ANY($5::text[])');
+    expect(insert.sql).toContain('= ANY($6::text[])');
+    expect(insert.sql).not.toContain("= '429'");
+    expect(insert.sql).not.toContain("= '403'");
+    expect(insert.params[4]).toEqual([...RATE_LIMITED_ERROR_CLASSES]);
+    expect(insert.params[5]).toEqual([...FORBIDDEN_ERROR_CLASSES]);
+  });
+
+  it('分组键四参数位置不变：$1 身份、$2 账种、$3 窗口起点、$4 模型', async () => {
+    const { runner, executed } = makeFakeRunner();
+
+    await recomputeAggregates(runner, [KEY]);
+
+    const insert = executed[1]!;
+    expect(insert.params[0]).toBe('agy-pool-001');
+    expect(insert.params[1]).toBe('daily');
+    expect(insert.params[2]).toBe(KEY.window_start);
+    expect(insert.params[3]).toBe('gemini-3.8-flash');
   });
 });

@@ -13,6 +13,8 @@
 
 export type LedgerKind = 'daily' | 'weekly' | 'functional';
 
+import { FORBIDDEN_ERROR_CLASSES, RATE_LIMITED_ERROR_CLASSES } from '@jupiter/contracts';
+
 import type { AffectedKey, TransactionRunner } from './writer.js';
 
 /**
@@ -26,8 +28,10 @@ import type { AffectedKey, TransactionRunner } from './writer.js';
  * writer 的 deriveAffectedKeys（start 用 started_at??received_at、end 用
  * finished_at）一致：跨窗口完成的尝试最终归属结束窗口。
  *
- * error_class 约定：上游适配器对 HTTP 状态拒绝一律传数字字符串
- * （如 '429'、'403'），聚合按字符串精确匹配计数。
+ * error_class 约定（tasks 3.1 / design.md D8）：error_class 是 contracts 词表
+ * 之外的自由字符串，聚合不写死 '429'/'403' 字面量，改以 `= ANY($n)` 消费
+ * contracts 导出的分类桶成员数组（RATE_LIMITED_ERROR_CLASSES /
+ * FORBIDDEN_ERROR_CLASSES）；未登记字符串与 null 不进任何计数列。
  */
 
 /** 按通道推导账种；model 参数为将来按模型扩展功能账预留，当前不参与推导。 */
@@ -93,7 +97,7 @@ const USAGE_COLUMNS =
  * 计数定义（与变更简报 Interfaces 节一致）：
  * - attempts_count = count(*)，success/failed 按 status 过滤
  * - query_count = count(channel='channel1' AND status<>'started')
- * - status_429/403_count 按 error_class 数字字符串精确匹配
+ * - status_429/403_count 按 contracts 分类桶成员数组 ANY 匹配（tasks 3.1）
  * - token 五列 = sum(...)，SUM 忽略 NULL，空组 COALESCE 成 0
  * - last_used_at = max(coalesce(finished_at, received_at))
  */
@@ -122,8 +126,8 @@ export async function recomputeAggregates(
               count(*) FILTER (WHERE status = 'success'),
               count(*) FILTER (WHERE status = 'failed'),
               count(*) FILTER (WHERE channel = 'channel1' AND status <> 'started'),
-              count(*) FILTER (WHERE error_class = '429'),
-              count(*) FILTER (WHERE error_class = '403'),
+              count(*) FILTER (WHERE error_class = ANY($5::text[])),
+              count(*) FILTER (WHERE error_class = ANY($6::text[])),
               COALESCE(sum(prompt_tokens), 0),
               COALESCE(sum(candidates_tokens), 0),
               COALESCE(sum(thoughts_tokens), 0),
@@ -135,7 +139,15 @@ export async function recomputeAggregates(
          AND channel = '${channel}'
          AND coalesce(finished_at, started_at, received_at) >= $3::timestamptz
          AND coalesce(finished_at, started_at, received_at) < $3::timestamptz + interval '${windowLength}'`,
-      [key.identity_id, key.ledger_kind, key.window_start, key.model],
+      [
+        key.identity_id,
+        key.ledger_kind,
+        key.window_start,
+        key.model,
+        // 桶成员数组与 seat-ledger models 路由共用 contracts 同一导出（D8 禁止字面量）
+        [...RATE_LIMITED_ERROR_CLASSES],
+        [...FORBIDDEN_ERROR_CLASSES],
+      ],
     );
   }
 }

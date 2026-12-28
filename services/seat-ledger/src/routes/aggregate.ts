@@ -6,7 +6,8 @@
  * - attempts_count = count(*)
  * - success_count = count(status='success')
  * - query_count = count(channel='channel1' AND status<>'started')（通道一按次计量）
- * - status_429/403_count 按 error_class 数字字符串精确匹配
+ * - status_429/403_count 按 contracts 分类桶成员数组 ANY 匹配（tasks 3.1，
+ *   与 shared/ledger-client 的 recomputeAggregates 共用同一导出，禁止字面量）
  * - token 五列 = sum(...)，空组 COALESCE 成 0
  * /aggregate/identities：透传 shared/ledger-client 的 queryIdentityUsage，
  * 本模块不重写聚合 SQL。
@@ -14,6 +15,7 @@
 
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
+import { FORBIDDEN_ERROR_CLASSES, RATE_LIMITED_ERROR_CLASSES } from '@jupiter/contracts';
 import { queryIdentityUsage } from '@jupiter/ledger-client';
 
 import { requireAnyAdmin } from '../auth.js';
@@ -71,6 +73,7 @@ export function registerAggregateRoutes(
 
     // 计数列用 ::bigint 避免 int4 溢出；pg 驱动把 bigint 以字符串返回，
     // JS 侧转回 number 保持计数类型与 ledger-client IdentityUsageRow 一致。
+    // 分类桶数组占位在 where 参数之后、limit/offset 之前（$n+1 / $n+2）。
     const rowsResult = await deps.pool.query<{
       model: string;
       attempts_count: string;
@@ -88,13 +91,19 @@ export function registerAggregateRoutes(
         `count(*)::bigint AS attempts_count, ` +
         `count(*) FILTER (WHERE status = 'success')::bigint AS success_count, ` +
         `count(*) FILTER (WHERE channel = 'channel1' AND status <> 'started')::bigint AS query_count, ` +
-        `count(*) FILTER (WHERE error_class = '429')::bigint AS status_429_count, ` +
-        `count(*) FILTER (WHERE error_class = '403')::bigint AS status_403_count, ` +
+        `count(*) FILTER (WHERE error_class = ANY($${where.params.length + 1}::text[]))::bigint AS status_429_count, ` +
+        `count(*) FILTER (WHERE error_class = ANY($${where.params.length + 2}::text[]))::bigint AS status_403_count, ` +
         `${TOKEN_SUMS_SQL} ` +
         `FROM attempts WHERE ${where.sql} ` +
         `GROUP BY model ORDER BY attempts_count DESC, model ASC ` +
-        `LIMIT $${where.params.length + 1} OFFSET $${where.params.length + 2}`,
-      [...where.params, pagination.limit, pagination.offset]
+        `LIMIT $${where.params.length + 3} OFFSET $${where.params.length + 4}`,
+      [
+        ...where.params,
+        [...RATE_LIMITED_ERROR_CLASSES],
+        [...FORBIDDEN_ERROR_CLASSES],
+        pagination.limit,
+        pagination.offset,
+      ]
     );
     const totalResult = await deps.pool.query<{ total: string }>(
       `SELECT count(DISTINCT model)::bigint AS total FROM attempts WHERE ${where.sql}`,

@@ -88,3 +88,33 @@ export function createFakePoolWithRollbackTracking(controls: FakePoolControls = 
   };
   return { ...base, rollbackAttempted: () => rollbackSeen };
 }
+
+/**
+ * 查询路由用记录池：直接记录 pool.query 的 SQL 与参数（不建事务），
+ * 固定返回 setRows 注入的行集。列表路由的两次查询（数据页 + count）共用
+ * 同一行集：count 查询只取 rows[0].total，缺该键时按 0 处理，不影响断言。
+ */
+export interface RecordingPool {
+  pool: Pool;
+  queries: ExecutedQuery[];
+  setRows: (rows: unknown[]) => void;
+}
+
+export function createRecordingPool(initialRows: unknown[] = []): RecordingPool {
+  const queries: ExecutedQuery[] = [];
+  let rows = initialRows;
+  const pool = {
+    query: async (sql: string, params?: unknown[]) => {
+      queries.push({ sql, params });
+      return { rowCount: rows.length, rows };
+    },
+    on: () => {},
+  } as unknown as Pool;
+  return {
+    pool,
+    queries,
+    setRows: (next: unknown[]) => {
+      rows = next;
+    },
+  };
+}
