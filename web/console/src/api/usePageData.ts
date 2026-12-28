@@ -12,13 +12,19 @@ import { BackendNotReadyError } from './live.js';
  * - 缺少管理员凭证得到 auth；
  * - 其余失败（管理 API 报错、网络不通、响应不符契约）得到 request，提示按错误码语义翻译。
  * refreshKey 变化时重新加载（增改后刷新列表、凭证变化时重取）。
+ *
+ * 卸载取消（complete-console-operations task 3.2）：每次 effect 建一个
+ * AbortController，cleanup 时 abort 在途请求并置 alive=false 双保险；
+ * signal 透传到 loadPageData → 各客户端 → fetch。外部 abort 的
+ * AbortError 走 request 分支也不会写状态（alive 已为 false）。
  */
 export function usePageData<T>(key: PageKey, refreshKey?: string | number): PageResult<T> {
   const [result, setResult] = useState<PageResult<T>>({ status: 'loading' });
 
   useEffect(() => {
     let alive = true;
-    loadPageData<T>(key).then(
+    const controller = new AbortController();
+    loadPageData<T>(key, controller.signal).then(
       (data) => {
         if (alive) setResult({ status: 'ready', data });
       },
@@ -38,6 +44,7 @@ export function usePageData<T>(key: PageKey, refreshKey?: string | number): Page
     );
     return () => {
       alive = false;
+      controller.abort();
     };
   }, [key, refreshKey]);
 

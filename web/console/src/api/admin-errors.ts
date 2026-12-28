@@ -41,6 +41,18 @@ export class AdminNetworkError extends Error {
   }
 }
 
+/**
+ * 请求超时（complete-console-operations task 3.1）：服务端在 timeoutMs 内未响应。
+ * 继承 AdminNetworkError 的会话语义——超时不属于凭证被拒或越权，
+ * MUST NOT 清除 token 或降级角色；文案在 describeAdminError 单独给出。
+ */
+export class AdminRequestTimeoutError extends AdminNetworkError {
+  constructor(readonly timeoutMs: number) {
+    super(new DOMException('request timeout', 'TimeoutError'));
+    this.name = 'AdminRequestTimeoutError';
+  }
+}
+
 /** 管理 API 的响应形态与 admin-api.yaml 不符。 */
 export class AdminProtocolError extends Error {
   constructor(message: string) {
@@ -72,6 +84,15 @@ export const ADMIN_PLANE_ERROR_TEXT: Readonly<Record<string, string>> = {
   caller_conflict: 'caller_id 已存在，请换一个',
   caller_delete_not_allowed: '不支持物理删除，请改用停用',
   key_not_found: 'key 不存在、不属于该接入方或已吊销',
+  // 调度/容量面错误码（complete-console-operations task 2.3.2）：码值取自
+  // seat-router 服务源码（scheduling-routes.ts / capacity-routes.ts），OpenAPI
+  // 回填归后端 change（tasks 1.6）。
+  invalid_scheduling_query: '调度状态/事件查询参数非法',
+  invalid_policy_params: '调度策略字段非法或取值不符',
+  invalid_capacity_query: '容量事件查询参数非法',
+  invalid_capacity_params: '容量配置参数非法（含 auto 模式 E4/E7 未校准被拒）',
+  drain_not_found: '排空任务不存在',
+  invalid_breaker_scope: '熔断 scope 非法（只接受 pool 与 channel:channel2）',
 };
 
 /**
@@ -89,6 +110,12 @@ const SERVER_MESSAGE_CODES: ReadonlySet<string> = new Set([
   'invalid_request_body',
   'invalid_audit_query',
   'invalid_request',
+  // 调度/容量面的校验类错误消息写明了具体拒绝原因（如 auto 的 E4/E7 说明、
+  // active_target 越上限的上限名），与审计类同口径回显。
+  'invalid_scheduling_query',
+  'invalid_policy_params',
+  'invalid_capacity_query',
+  'invalid_capacity_params',
 ]);
 
 export function isAdminApiError(error: unknown): error is AdminApiError {
@@ -98,6 +125,9 @@ export function isAdminApiError(error: unknown): error is AdminApiError {
 /** 把一次失败翻译成给管理员看的提示：错误码语义、可选的服务端原因、关联 ID。 */
 export function describeAdminError(error: unknown): string {
   if (error instanceof AdminTokenRequiredError) return '尚未输入管理 token';
+  if (error instanceof AdminRequestTimeoutError) {
+    return `请求超时（${Math.round(error.timeoutMs / 1000)} 秒），请检查网络或稍后重试`;
+  }
   if (error instanceof AdminNetworkError) return '无法连接管理 API，请检查网络或服务是否已启动';
   if (error instanceof AdminProtocolError) return `管理 API 的响应与契约不符：${error.message}`;
   if (!(error instanceof AdminApiError)) {

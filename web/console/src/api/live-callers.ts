@@ -19,6 +19,7 @@ import {
   isAdminApiError,
 } from './admin-errors.js';
 import { getAdminToken } from './admin-session.js';
+import { formatLocalDateTime } from './time-format.js';
 import type {
   AdminAuditRecord,
   CallerInput,
@@ -40,19 +41,13 @@ import type {
 /** 审计查询一次取满契约上限，尽量多带审计行回来。 */
 export const AUDIT_QUERY_LIMIT = ADMIN_API_AUDIT_LIMIT_MAX;
 
-/** ISO 时刻转展示用本地时间；null 表示从未发生。 */
+/**
+ * ISO 时刻转展示用本地时间；null 表示从未发生。
+ * task 3.3 起复用统一时间工具（浏览器本地时区），不再各自维护实现。
+ */
 export function formatAdminTime(iso: string | null | undefined): string {
   if (!iso) return '从未';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return formatLocalDateTime(iso);
 }
 
 function toKeyRecord(key: KeyMeta): CallerKeyRecord {
@@ -96,12 +91,12 @@ function lastUsedOf(keys: KeyMeta[]): string | undefined {
  * 审计查询与列表并行：ops 凭证查审计会得到 403 admin_forbidden，这是预期行为，
  * 客户端已据此把角色降为只读，这里把审计置空而不是让整页失败。
  */
-export async function loadLiveCallers(): Promise<CallersPageData> {
+export async function loadLiveCallers(signal?: AbortSignal): Promise<CallersPageData> {
   if (getAdminToken() === null) throw new AdminTokenRequiredError();
 
   const [summaries, audit] = await Promise.all([
-    listCallers(),
-    listAudit({ limit: AUDIT_QUERY_LIMIT }).then(
+    listCallers(signal),
+    listAudit({ limit: AUDIT_QUERY_LIMIT }, signal).then(
       (events) => events.map(toAuditRecord),
       (error: unknown) => {
         if (isAdminApiError(error) && error.code === 'admin_forbidden') return null;
@@ -112,7 +107,10 @@ export async function loadLiveCallers(): Promise<CallersPageData> {
 
   const loaded = await Promise.all(
     summaries.map(async (summary) => {
-      const [detail, keys] = await Promise.all([getCaller(summary.callerId), listKeys(summary.callerId)]);
+      const [detail, keys] = await Promise.all([
+        getCaller(summary.callerId, signal),
+        listKeys(summary.callerId, signal),
+      ]);
       return { detail, keys };
     }),
   );

@@ -4,6 +4,7 @@ import { useState, type ReactNode } from 'react';
 
 import {
   AdminTokenPrompt,
+  formatLocalClock,
   loadRequestAttempts,
   useAdminSession,
   useDataset,
@@ -21,8 +22,16 @@ import { PaginatedTable, type Column, type PageSize } from '../../pagination/ind
  * 服务端过滤，分页用服务端 total；「刷新」重发当前查询。
  */
 
-function fmtClock(iso: string): string {
-  return iso.slice(11, 19);
+/**
+ * 时间单元格（task 3.3）：浏览器本地时区时钟，悬停 title 保留原始 ISO
+ * （即原始 UTC 时刻）供核对。不再做 iso.slice 的 UTC 切片。
+ */
+function timeCell(iso: string): ReactNode {
+  return (
+    <span className="mono" title={iso}>
+      {formatLocalClock(iso)}
+    </span>
+  );
 }
 
 function shortId(id: string): string {
@@ -158,7 +167,7 @@ export function RequestsPage() {
   };
 
   const columns: Column<AttemptRow>[] = [
-    { key: 'time', header: '时间', render: (r) => <span className="mono">{fmtClock(effectiveTime(r))}</span> },
+    { key: 'time', header: '时间', render: (r) => timeCell(effectiveTime(r)) },
     {
       key: 'corr',
       header: '关联 ID',

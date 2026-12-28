@@ -5,7 +5,7 @@ import { ADMIN_TOKEN, OPS_TOKEN, errorBody, installFakeAdminApi, jsonResponse, r
 import { AdminApiError, AdminProtocolError, AdminTokenRequiredError, CallerCreatedKeyFailedError } from './admin-errors.js';
 import { getAdminSession, resetAdminSession, setAdminToken } from './admin-session.js';
 import { AUDIT_QUERY_LIMIT, liveCallersActions, loadLiveCallers } from './live-callers.js';
-import { BackendNotReadyError, LIVE_READY_PAGES, NOT_READY_REASONS, liveLoad } from './live.js';
+import { LIVE_READY_PAGES, NOT_READY_REASONS, liveLoad } from './live.js';
 
 /**
  * live 适配层（task 2.2 + task 8）：接入方页接真实管理 API；台账与请求监控
@@ -24,33 +24,24 @@ afterEach(() => {
   resetAdminSession();
 });
 
-describe('接线范围：接入方页 + 通道与模型页 + 台账与请求监控两页', () => {
-  it('已接线页键恰为 callers、channels、ledger、requests', () => {
-    expect(LIVE_READY_PAGES).toEqual(['callers', 'channels', 'ledger', 'requests']);
+describe('接线范围：九页全部接线（task 1.4）', () => {
+  it('已接线页键恰为全部九页', () => {
+    expect([...LIVE_READY_PAGES].sort()).toEqual([...TABS.map((t) => t.key)].sort());
   });
 
-  it('未接线五页在 live 模式下仍抛 BackendNotReadyError，不伪造数据', async () => {
-    for (const tab of TABS) {
-      if ((LIVE_READY_PAGES as readonly string[]).includes(tab.key)) continue;
-      const load = liveLoad(tab.key);
-      await expect(load).rejects.toBeInstanceOf(BackendNotReadyError);
-    }
-    expect(api.requests).toHaveLength(0);
-  });
-
-  it('ledger/requests 改数据集取数：误经 liveLoad 按协议错误拒绝', async () => {
-    await expect(liveLoad('ledger')).rejects.toBeInstanceOf(AdminProtocolError);
-    await expect(liveLoad('requests')).rejects.toBeInstanceOf(AdminProtocolError);
-    expect(api.requests).toHaveLength(0);
-  });
-
-  it('未就绪原因表与接线登记表互补且不相交', () => {
+  it('原因表为空：七页数据集页与两个整页 loader 页互补覆盖全部页键', () => {
+    expect(Object.keys(NOT_READY_REASONS)).toEqual([]);
     const all = TABS.map((t) => t.key);
-    const notReady = Object.keys(NOT_READY_REASONS);
-    expect([...notReady, ...LIVE_READY_PAGES].sort()).toEqual([...all].sort());
-    for (const key of notReady) {
-      expect(LIVE_READY_PAGES).not.toContain(key);
+    expect([...LIVE_READY_PAGES].sort()).toEqual([...all].sort());
+  });
+
+  it('七页数据集页误经 liveLoad 按协议错误拒绝，不伪造数据', async () => {
+    for (const tab of TABS) {
+      if (tab.key === 'callers' || tab.key === 'channels') continue;
+      const load = liveLoad(tab.key);
+      await expect(load).rejects.toBeInstanceOf(AdminProtocolError);
     }
+    expect(api.requests).toHaveLength(0);
   });
 });
 

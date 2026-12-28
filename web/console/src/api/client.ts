@@ -26,9 +26,9 @@ export type PageResult<T> =
   | { status: 'ready'; data: T }
   | { status: 'not_ready'; cause: PageUnavailableCause; reason: string };
 
-export async function loadPageData<T>(key: PageKey): Promise<T> {
+export async function loadPageData<T>(key: PageKey, signal?: AbortSignal): Promise<T> {
   if (getApiMode() === 'live') {
-    return liveLoad<T>(key);
+    return liveLoad<T>(key, signal);
   }
   const loader = getMockLoader(key);
   if (!loader) {

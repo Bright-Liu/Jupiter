@@ -11,6 +11,7 @@ import {
   loadReconciliation,
   useAdminSession,
   useDataset,
+  formatLocalClock,
   type AttemptRow,
   type AttemptsQuery,
   type DatasetState,
@@ -29,8 +30,16 @@ import { SubviewNav, type PageProps } from '../../router/SubviewNav.js';
  * 没有的列显示「—」，不伪造数据。
  */
 
-function fmtClock(iso: string): string {
-  return iso.slice(11, 19);
+/**
+ * 时间单元格（task 3.3）：浏览器本地时区时钟，悬停 title 保留原始 ISO
+ * （即原始 UTC 时刻）供核对。不再做 iso.slice 的 UTC 切片。
+ */
+function timeCell(iso: string): ReactNode {
+  return (
+    <span className="mono" title={iso}>
+      {formatLocalClock(iso)}
+    </span>
+  );
 }
 
 function shortId(id: string): string {
@@ -136,7 +145,7 @@ function quotatypeCell(row: AttemptRow): ReactNode {
 }
 
 const attemptColumns: Column<AttemptRow>[] = [
-  { key: 'time', header: '时间', render: (r) => <span className="mono">{fmtClock(effectiveTime(r))}</span> },
+  { key: 'time', header: '时间', render: (r) => timeCell(effectiveTime(r)) },
   { key: 'corr', header: '关联 ID', render: (r) => <span className="mono">{shortId(r.correlationId)}</span> },
   { key: 'caller', header: '接入方', render: (r) => <span className="mono">{r.callerId}</span> },
   { key: 'model', header: '模型', render: (r) => <span className="mono">{r.model}</span> },

@@ -4,6 +4,7 @@ import {
   AdminApiError,
   AdminNetworkError,
   AdminProtocolError,
+  AdminRequestTimeoutError,
   AdminTokenRequiredError,
 } from './admin-errors.js';
 import type { PlaneRules } from './transport.js';
@@ -32,6 +33,9 @@ export const ADAPTER_ERROR_TEXT: Readonly<Record<string, string>> = {
 /** 把一次失败翻译成给管理员看的提示：错误码语义、可选的服务端原因、关联 ID。 */
 export function describeAdapterError(error: unknown): string {
   if (error instanceof AdminTokenRequiredError) return '尚未输入 adapter caller key';
+  if (error instanceof AdminRequestTimeoutError) {
+    return `assistant-adapter 请求超时（${Math.round(error.timeoutMs / 1000)} 秒），请检查网络或稍后重试`;
+  }
   if (error instanceof AdminNetworkError) return '无法连接 assistant-adapter，请检查网络或服务是否已部署';
   if (error instanceof AdminProtocolError) return `assistant-adapter 的响应与预期不符：${error.message}`;
   if (!(error instanceof AdminApiError)) {

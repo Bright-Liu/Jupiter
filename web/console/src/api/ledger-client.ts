@@ -210,7 +210,7 @@ function toWireQuery(
  * 尝试明细分页查询。from/to 作用在服务端的时间归属表达式
  * coalesce(finished_at, started_at, received_at)，排序 received_at DESC。
  */
-export async function fetchAttempts(query: AttemptsQuery): Promise<DatasetResult<AttemptRow>> {
+export async function fetchAttempts(query: AttemptsQuery, signal?: AbortSignal): Promise<DatasetResult<AttemptRow>> {
   const body = await bearerJsonRequest({
     baseUrl: ledgerApiBaseUrl(),
     method: 'GET',
@@ -226,12 +226,13 @@ export async function fetchAttempts(query: AttemptsQuery): Promise<DatasetResult
       ['to', query.to],
     ]),
     rules: LEDGER_PLANE_RULES,
+    signal,
   });
   return toDatasetResult(body, '尝试明细响应', toAttemptRow);
 }
 
 /** 模型用量分页聚合：按 model 分组，计数语义与坐席聚合一致。 */
-export async function fetchModelUsage(query: ModelUsageQuery): Promise<DatasetResult<ModelUsageRow>> {
+export async function fetchModelUsage(query: ModelUsageQuery, signal?: AbortSignal): Promise<DatasetResult<ModelUsageRow>> {
   const body = await bearerJsonRequest({
     baseUrl: ledgerApiBaseUrl(),
     method: 'GET',
@@ -244,6 +245,7 @@ export async function fetchModelUsage(query: ModelUsageQuery): Promise<DatasetRe
       ['to', query.to],
     ]),
     rules: LEDGER_PLANE_RULES,
+    signal,
   });
   return toDatasetResult(body, '模型用量响应', toModelUsageRow);
 }
@@ -254,6 +256,7 @@ export async function fetchModelUsage(query: ModelUsageQuery): Promise<DatasetRe
  */
 export async function fetchIdentityUsage(
   query: IdentityUsageQuery,
+  signal?: AbortSignal,
 ): Promise<IdentityAggregateRow[]> {
   const body = await bearerJsonRequest({
     baseUrl: ledgerApiBaseUrl(),
@@ -266,6 +269,7 @@ export async function fetchIdentityUsage(
       ['until', query.until],
     ]),
     rules: LEDGER_PLANE_RULES,
+    signal,
   });
   const record = expectRecord(body, '坐席用量响应');
   return expectArray(record.items, 'items').map(toIdentityAggregateRow);
@@ -274,6 +278,7 @@ export async function fetchIdentityUsage(
 /** 对账报告分页查询。服务端还支持 status 与 from/to（按 window_start），当前页面未用到。 */
 export async function fetchReconciliation(
   query: ReconciliationQuery,
+  signal?: AbortSignal,
 ): Promise<DatasetResult<ReconciliationRow>> {
   const body = await bearerJsonRequest({
     baseUrl: ledgerApiBaseUrl(),
@@ -287,6 +292,7 @@ export async function fetchReconciliation(
       ['page_size', query.pageSize],
     ]),
     rules: LEDGER_PLANE_RULES,
+    signal,
   });
   return toDatasetResult(body, '对账报告响应', toReconciliationRow);
 }

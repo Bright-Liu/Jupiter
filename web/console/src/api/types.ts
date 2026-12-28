@@ -595,3 +595,249 @@ export interface DatasetResult<T> {
   page: number;
   pageSize: number;
 }
+
+// ---------- 调度/容量数据集（complete-console-operations） ----------
+//
+// seat-router 管理面 scheduling/capacity 端点的响应投影（snake_case 在
+// api/live-scheduling.ts / api/live-capacity.ts 边界处转 camelCase）。字段
+// 白名单与路由 DTO 逐字段对齐（scheduling-routes.ts / capacity-routes.ts）；
+// 时间字段保留原始 ISO，展示层经 api/time-format.ts 本地化。
+
+/** 调度状态行：GET /admin/v1/scheduling/state 的一行（路由 schedulingStateDto 十字段）。 */
+export interface SchedulingStateRow {
+  identityId: string;
+  channel: string;
+  /** contracts 七态枚举；越界值在投影层按协议错误拒绝，不静默渲染。 */
+  state: IdentityState;
+  /** Redis 运行态的 pod；无租约时为 null。 */
+  pod: string | null;
+  inflight: number | null;
+  maxConcurrency: number | null;
+  allowedModels: string[] | null;
+  cooldownUntil: string | null;
+  quotaExhausted: boolean | null;
+  lastErrorClass: string | null;
+}
+
+/** 调度状态查询条件。查询参数在线格式里是 snake_case，由客户端转换。 */
+export interface SchedulingStateQuery {
+  /** 1..200（服务端缺省 50）；控制台固定页长走显式值。 */
+  limit: number;
+  offset: number;
+  identityId?: string;
+  state?: IdentityState;
+  channel?: string;
+}
+
+/** 调度事件行：GET /admin/v1/scheduling/events 的一行（路由 schedulingEventDto 十二字段）。 */
+export interface SchedulingEventRow {
+  /** bigserial 升序主键；等价时间序，熔断重建按它取各 scope 最后状态。 */
+  eventId: number;
+  ts: string;
+  identityId: string | null;
+  callerId: string | null;
+  /** kind 是开放词汇表（随调度链路演进），不做封闭枚举；未知 kind 不丢行。 */
+  kind: string;
+  reason: string | null;
+  correlationId: string | null;
+  actor: string | null;
+  sourceIp: string | null;
+  beforeState: string | null;
+  afterState: string | null;
+  /** 自由 JSON（派单打分、处置说明等原样透出）。 */
+  details: Record<string, unknown>;
+}
+
+/** 调度事件查询条件。kind 开放词汇，identityId 精确过滤。 */
+export interface SchedulingEventsQuery {
+  limit: number;
+  offset: number;
+  identityId?: string;
+  kind?: string;
+}
+
+/**
+ * 身份管理行：GET /admin/v1/identities 的一行（路由 identityDto 十六字段，
+ * 含 Redis 合并的运行态）。端点无服务端分页（缺口见 tasks 1.6）。
+ */
+export interface IdentityAdminRow {
+  identityId: string;
+  channel: string;
+  projectRef: string;
+  credentialRef: string;
+  allowedModels: string[];
+  maxConcurrency: number;
+  enabled: boolean;
+  tosFrozen: boolean;
+  cooldownUntil: string | null;
+  quotaExhausted: boolean;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+  state: IdentityState | null;
+  pod: string | null;
+  inflight: number | null;
+}
+
+/**
+ * 调度策略记录：GET/PATCH /admin/v1/scheduling/policy 的 policy 对象。
+ * policy_data 是自由 JSON record，已消费键仅 classification/dispatch；
+ * 其余键只读展示，整对象 PATCH 不做深表单。
+ */
+export interface PolicyRecord {
+  policyData: Record<string, unknown>;
+  version: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+/**
+ * 容量快照：GET /admin/v1/capacity 的 snapshot 对象（路由 capacitySnapshotDto，
+ * 字段一一对应 CapacitySnapshot）。data_quality 三注记原样透出，UI 必须以
+ * 「桩数据/待校准」呈现，防止桩读数被误读为线上实测。
+ */
+export interface CapacitySummary {
+  collectedAt: string;
+  slotCapacity: { total: number; perPod: Record<string, number> };
+  /** config 未初始化时为 null。 */
+  activeTarget: number | null;
+  actualActive: number;
+  /** 七态全量（含 0）。 */
+  stateCounts: Record<IdentityState, number>;
+  dispatchableConcurrency: number;
+  /** 桩源读数（dataQuality.queue 注记）。 */
+  queueDepth: number;
+  dispatchWaitP95Ms: number | null;
+  slotUtilization: number | null;
+  inflightTotal: number;
+  reserve: number;
+  /** 桩源读数（dataQuality.logins 注记）。 */
+  loginsLastHour: number;
+  loginFailureRate: number | null;
+  stickyBindings: number;
+  rebindsLastHour: number;
+  dataQuality: { queue: string; logins: string; cache: string };
+}
+
+/**
+ * 容量配置：GET /admin/v1/capacity 的 config 对象（capacityConfigDto 十五字段，
+ * 全量透出）。config 未初始化时端点返回 null，控制卡显示空态不回退 mock 数字。
+ */
+export interface CapacityConfig {
+  mode: 'off' | 'manual' | 'auto';
+  activeTarget: number;
+  maxTotalSlots: number;
+  maxActiveIdentities: number;
+  maxNewLoginsPerHour: number;
+  maxIdentityTurnoverPercent: number;
+  scaleUpStepMax: number;
+  scaleDownStepMax: number;
+  scaleUpCooldownMs: number;
+  scaleDownCooldownMs: number;
+  evaluationIntervalMs: number;
+  /** 通道一日池三元组；null = 未设置（E8 校准前语义）。 */
+  dailyPool: { demand: number; dailyCap: number; targetRatio: number } | null;
+  version: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+/** GET /admin/v1/capacity 的响应整体（快照 + 配置 + 数据质量注记在 snapshot 内）。 */
+export interface CapacitySummaryResponse {
+  snapshot: CapacitySummary;
+  config: CapacityConfig | null;
+  dataQuality: { queue: string; logins: string; cache: string };
+}
+
+/** 上限校验结果（recommendationItemDto 的 blocked_by 元素）。 */
+export interface RecommendationLimitCheck {
+  ok: boolean;
+  /** ok=false 时携带：checkActiveTarget 的拒绝码。 */
+  code?: string;
+  reason?: string;
+}
+
+/**
+ * 有序扩容建议条：GET /admin/v1/capacity/recommendations 的一行。action 是
+ * 封闭四值；raise_active_target 带 suggested_step 与 blocked_by，hold 带
+ * stop_conditions，其余两个动作只有 reason。
+ */
+export type RecommendationItem =
+  | { action: 'use_existing_capacity'; reason: string }
+  | { action: 'raise_active_target'; suggestedStep: number; reason: string; blockedBy: RecommendationLimitCheck[] }
+  | { action: 'request_pod_scale'; reason: string }
+  | { action: 'hold'; reason: string; stopConditions: string[] };
+
+/** 建议响应整体：mode 与 config.mode 同源；off/未初始化时 items 为空。 */
+export interface RecommendationsResponse {
+  mode: 'off' | 'manual' | 'auto';
+  items: RecommendationItem[];
+  dataQuality: { queue: string; logins: string; cache: string };
+}
+
+/** 容量配置调整请求体：camelCase，至少一个配置字段；reason 必填（审计）。 */
+export interface CapacityConfigPatch {
+  reason: string;
+  mode?: 'off' | 'manual';
+  activeTarget?: number;
+  maxTotalSlots?: number;
+  maxActiveIdentities?: number;
+  maxNewLoginsPerHour?: number;
+  maxIdentityTurnoverPercent?: number;
+  scaleUpStepMax?: number;
+  scaleDownStepMax?: number;
+  scaleUpCooldownMs?: number;
+  scaleDownCooldownMs?: number;
+  evaluationIntervalMs?: number;
+}
+
+/** 排空任务行：GET/POST /admin/v1/capacity/drain（路由 drainDto 九字段 + Pod 分支的 pending）。 */
+export interface DrainTask {
+  drainId: number;
+  scope: 'identity' | 'pod';
+  targetId: string;
+  reason: string;
+  requestedBy: string;
+  requestedAt: string;
+  deadlineAt: string | null;
+  finishedAt: string | null;
+  /** draining/completed/timeout（状态机无 cancelled——取消端点缺，见 tasks 1.6）。 */
+  status: string;
+  /** 仅 Pod 排空携带：尚被粘滞绑定钉住的身份清单。 */
+  pending: { identityId: string; inflight: number; stickyCount: number }[] | null;
+}
+
+/** 排空提交请求体：identity/pod 二分支（scope 判别）。 */
+export type DrainRequestBody =
+  | { scope: 'identity'; identityId: string; reason: string }
+  | { scope: 'pod'; podId: string; reason: string; timeoutMs: number };
+
+/** 容量事件行：GET /admin/v1/capacity/events 的一行（与调度事件 DTO 同形状）。 */
+export type CapacityEvent = SchedulingEventRow;
+
+/** 容量事件查询条件。kind 封闭五类（capacity-events.ts），缺省全集。 */
+export interface CapacityEventsQuery {
+  limit: number;
+  offset: number;
+  kind?: (typeof CAPACITY_EVENT_KINDS)[number];
+}
+
+/** 容量事件 kind 封闭集（services/seat-router/src/capacity/capacity-events.ts）。 */
+export const CAPACITY_EVENT_KINDS = [
+  'capacity_config_updated',
+  'pod_scale_requested',
+  'drain_requested',
+  'drain_finished',
+  'drain_timeout',
+] as const;
+
+/** 熔断重建事件 kind：三个 kind 的事件按 event_id 取各 scope 最后状态。 */
+export const BREAKER_EVENT_KINDS = ['pool_breaked', 'channel_frozen', 'channel_restored'] as const;
+
+/**
+ * 熔断当前态（由事件重建）：active 时携带 scope 与最后一条冻结事件；
+ * scope 取事件 details.scope，缺省 channel:channel2（pool 熔断 scope=pool）。
+ */
+export type BreakerStatus =
+  | { active: true; scope: string; kind: 'pool_breaked' | 'channel_frozen'; event: SchedulingEventRow }
+  | { active: false };

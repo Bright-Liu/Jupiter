@@ -56,13 +56,18 @@ export type DatasetState<T> =
  * 数据集取数 hook：挂载或 deps 变化时加载，卸载后不再写状态（同
  * usePageData 姿态）。错误按原因分类，提示走台账面文案表
  * describeLedgerError。
+ *
+ * 卸载取消（complete-console-operations task 3.2）：每次 effect 建一个
+ * AbortController，cleanup 时 abort 在途请求并置 alive=false 双保险；
+ * signal 透传给 load 回调（mock loader 忽略 signal 也可，alive 已兜底）。
  */
-export function useDataset<T>(load: () => Promise<T>, deps: readonly unknown[]): DatasetState<T> {
+export function useDataset<T>(load: (signal: AbortSignal) => Promise<T>, deps: readonly unknown[]): DatasetState<T> {
   const [state, setState] = useState<DatasetState<T>>({ status: 'loading' });
 
   useEffect(() => {
     let alive = true;
-    load().then(
+    const controller = new AbortController();
+    load(controller.signal).then(
       (data) => {
         if (alive) setState({ status: 'ready', data });
       },
@@ -78,6 +83,7 @@ export function useDataset<T>(load: () => Promise<T>, deps: readonly unknown[]):
     );
     return () => {
       alive = false;
+      controller.abort();
     };
   }, deps);
 
@@ -87,15 +93,17 @@ export function useDataset<T>(load: () => Promise<T>, deps: readonly unknown[]):
 /**
  * 数据集取数的公共骨架：live 走调用方给定的 fetch 实现；mock 查注册表，
  * 未注册按接线缺口抛 BackendNotReadyError（cause 取数据集所属页键）。
+ * console-data.ts 复用本函数登记调度/容量数据集键。
  */
-async function loadDataset<T>(
-  key: DatasetKey,
+export async function loadDataset<T>(
+  key: DatasetKey | string,
   notReadyPage: PageKey,
-  live: () => Promise<T>,
+  live: (signal?: AbortSignal) => Promise<T>,
   query: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   if (getApiMode() === 'live') {
-    return live();
+    return live(signal);
   }
   const loader = getMockLoader(key);
   if (!loader) {
@@ -105,31 +113,31 @@ async function loadDataset<T>(
 }
 
 /** 尝试明细分页查询。live 走 /ledger/v1/attempts；mock 走 ledger:attempts 数据集。 */
-export async function loadAttempts(query: AttemptsQuery): Promise<DatasetResult<AttemptRow>> {
-  return loadDataset('ledger:attempts', 'ledger', () => fetchAttempts(query), query);
+export async function loadAttempts(query: AttemptsQuery, signal?: AbortSignal): Promise<DatasetResult<AttemptRow>> {
+  return loadDataset('ledger:attempts', 'ledger', (sig) => fetchAttempts(query, sig), query, signal);
 }
 
 /** 模型用量分页聚合。live 走 /ledger/v1/aggregate/models；mock 走 ledger:models 数据集。 */
-export async function loadModelUsage(query: ModelUsageQuery): Promise<DatasetResult<ModelUsageRow>> {
-  return loadDataset('ledger:models', 'ledger', () => fetchModelUsage(query), query);
+export async function loadModelUsage(query: ModelUsageQuery, signal?: AbortSignal): Promise<DatasetResult<ModelUsageRow>> {
+  return loadDataset('ledger:models', 'ledger', (sig) => fetchModelUsage(query, sig), query, signal);
 }
 
 /**
  * 坐席身份用量聚合（不分页）。live 走 /ledger/v1/aggregate/identities；
  * mock 走 ledger:identities 数据集。
  */
-export async function loadIdentityUsage(query: IdentityUsageQuery): Promise<IdentityAggregateRow[]> {
-  return loadDataset('ledger:identities', 'ledger', () => fetchIdentityUsage(query), query);
+export async function loadIdentityUsage(query: IdentityUsageQuery, signal?: AbortSignal): Promise<IdentityAggregateRow[]> {
+  return loadDataset('ledger:identities', 'ledger', (sig) => fetchIdentityUsage(query, sig), query, signal);
 }
 
 /** 对账报告分页查询：report_type 决定数据集键，live 与 mock 同键取数。 */
-export async function loadReconciliation(query: ReconciliationQuery): Promise<DatasetResult<ReconciliationRow>> {
+export async function loadReconciliation(query: ReconciliationQuery, signal?: AbortSignal): Promise<DatasetResult<ReconciliationRow>> {
   const key: DatasetKey =
     query.reportType === 'aggregate_check' ? 'ledger:recon-aggregate' : 'ledger:recon-quota-diff';
-  return loadDataset(key, 'ledger', () => fetchReconciliation(query), query);
+  return loadDataset(key, 'ledger', (sig) => fetchReconciliation(query, sig), query, signal);
 }
 
 /** 请求监控页的尝试明细分页查询；mock 走 requests:attempts 数据集。 */
-export async function loadRequestAttempts(query: AttemptsQuery): Promise<DatasetResult<AttemptRow>> {
-  return loadDataset('requests:attempts', 'requests', () => fetchAttempts(query), query);
+export async function loadRequestAttempts(query: AttemptsQuery, signal?: AbortSignal): Promise<DatasetResult<AttemptRow>> {
+  return loadDataset('requests:attempts', 'requests', (sig) => fetchAttempts(query, sig), query, signal);
 }

@@ -20,8 +20,11 @@ import {
  *
  * 管理 API 的错误码分两处登记：
  * - 平台层码在 contracts 错误码目录（ERROR_CODE_CATALOG），提示直接取目录的 description；
- * - 管理面 10 个带外码不在目录内，语义以 admin-api.yaml 的响应 description 为准，
- *   控制台维护一张本地文案表，并由本文件与契约文档做双向比对。
+ * - 管理面带外码不在目录内。callers/audit 面的 10 个码以 admin-api.yaml 的响应
+ *   description 为准，与契约文档做双向比对；scheduling/capacity 面的码
+ *   （complete-console-operations task 2.3.2）目前只在 seat-router 服务源码，
+ *   OpenAPI 回填归后端 change（tasks 1.6），本地文案表以服务源码码值登记，
+ *   本文件只断言「文档码 ⊆ 本地表」且新码不与目录重叠。
  */
 // vitest 的 cwd 是 web/console；jsdom 下 import.meta.url 不是 file: 协议，故用 cwd 拼仓库相对路径
 const OPENAPI_PATH = join(process.cwd(), '../../shared/contracts/openapi/admin-api.yaml');
@@ -127,6 +130,16 @@ describe('错误提示按错误码来源映射', () => {
   });
 });
 
+/** scheduling/capacity 面的带外码（complete-console-operations task 2.3.2，码值取自 seat-router 服务源码；OpenAPI 回填归后端 change）。 */
+const SCHEDULING_CAPACITY_CODES = [
+  'invalid_scheduling_query',
+  'invalid_policy_params',
+  'invalid_capacity_query',
+  'invalid_capacity_params',
+  'drain_not_found',
+  'invalid_breaker_scope',
+] as const;
+
 describe('管理面带外码文案表与 admin-api.yaml 一致', () => {
   it('文档 x-error-codes 里恰好 10 个码在错误码目录之外', () => {
     const outOfBand = [...documentedCodes].filter((code) => !catalogCodes.has(code));
@@ -134,9 +147,16 @@ describe('管理面带外码文案表与 admin-api.yaml 一致', () => {
     expect(outOfBand).toEqual(expect.arrayContaining(['admin_unauthorized', 'admin_forbidden', 'caller_conflict']));
   });
 
-  it('本地文案表的键与文档的管理面带外码完全一致', () => {
+  it('本地文案表包含文档的全部管理面带外码与调度/容量面新码', () => {
     const outOfBand = [...documentedCodes].filter((code) => !catalogCodes.has(code)).sort();
-    expect(Object.keys(ADMIN_PLANE_ERROR_TEXT).sort()).toEqual(outOfBand);
+    const localKeys = Object.keys(ADMIN_PLANE_ERROR_TEXT).sort();
+    expect(localKeys).toEqual(expect.arrayContaining(outOfBand));
+    // 调度/容量面的码逐个在表内（码值与服务源码一致）
+    for (const code of SCHEDULING_CAPACITY_CODES) {
+      expect(localKeys).toContain(code);
+    }
+    // 超出「文档带外码 ∪ 调度/容量新码」的键视为登记漂移，不允许悄悄加码
+    expect(localKeys.filter((code) => !outOfBand.includes(code) && !(SCHEDULING_CAPACITY_CODES as readonly string[]).includes(code))).toEqual([]);
   });
 
   it('本地文案表不收目录内已有的码，两处语义不重叠', () => {

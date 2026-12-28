@@ -38,11 +38,11 @@ export interface LiveChannelsData {
 }
 
 /** 模型清单一路取数：无凭证得到 auth；401 归入 auth，其余失败得到 error。 */
-async function loadAdapterModels(baseUrl: string): Promise<AdapterModelsOutcome> {
+async function loadAdapterModels(baseUrl: string, signal?: AbortSignal): Promise<AdapterModelsOutcome> {
   const key = getAdapterToken();
   if (key === null) return { state: 'auth' };
   try {
-    return { state: 'ready', models: await fetchAdapterModels(baseUrl, key) };
+    return { state: 'ready', models: await fetchAdapterModels(baseUrl, key, signal) };
   } catch (error) {
     if (isAdminApiError(error) && error.status === 401) return { state: 'auth' };
     return { state: 'error', reason: describeAdapterError(error) };
@@ -53,14 +53,14 @@ async function loadAdapterModels(baseUrl: string): Promise<AdapterModelsOutcome>
  * 通道与模型页 live 取数。健康与模型并行探测；两路都只收敛、不抛出——
  * 探测失败是页面的合法状态（占位或提示），不是整页异常。
  */
-export async function loadLiveChannels(): Promise<LiveChannelsData> {
+export async function loadLiveChannels(signal?: AbortSignal): Promise<LiveChannelsData> {
   const baseUrl = adapterApiBaseUrl();
   const [health, models] = await Promise.all([
-    fetchAdapterHealth(baseUrl).then(
+    fetchAdapterHealth(baseUrl, signal).then(
       (value): AdapterHealthOutcome => ({ state: 'ready', health: value }),
       (error: unknown): AdapterHealthOutcome => ({ state: 'unreachable', reason: describeAdapterError(error) }),
     ),
-    loadAdapterModels(baseUrl),
+    loadAdapterModels(baseUrl, signal),
   ]);
   return { health, models };
 }
@@ -78,11 +78,13 @@ export function useLiveChannels(): { status: 'loading' } | { status: 'ready'; da
 
   useEffect(() => {
     let alive = true;
-    loadLiveChannels().then((data) => {
+    const controller = new AbortController();
+    loadLiveChannels(controller.signal).then((data) => {
       if (alive) setState({ status: 'ready', data });
     });
     return () => {
       alive = false;
+      controller.abort();
     };
   }, [session.credentialVersion]);
 

@@ -16,6 +16,48 @@ export {
 } from './ledger-data.js';
 export { registerLedgerMockDatasets, registerRequestsMockDataset } from './ledger-mock.js';
 export {
+  loadAlertsBreaker,
+  loadAlertsEvents,
+  loadCapacityEventPage,
+  loadCapacityRecommendations,
+  loadCapacitySummary,
+  loadDrains,
+  loadPoolDaily,
+  loadPoolIdentities,
+  loadPoolLifecycleEvents,
+  loadPoolState,
+  loadPolicyEvents,
+  loadPolicyRecord,
+  type ConsoleDatasetKey,
+} from './console-data.js';
+export {
+  breakerScopeOf,
+  rebuildBreakerStatus,
+  restoreBreaker,
+  SCHEDULING_QUERY_LIMIT_MAX,
+  toIdentityAdminRow,
+  toPolicyRecord,
+  toSchedulingEventRow,
+  toSchedulingStateRow,
+} from './live-scheduling.js';
+export {
+  CAPACITY_QUERY_LIMIT_MAX,
+  patchCapacityConfig,
+  submitDrain,
+  submitPodScaleEvent,
+  toCapacityConfig,
+  toCapacityEvent,
+  toCapacitySummary,
+  toDrainTask,
+  toRecommendationItem,
+} from './live-capacity.js';
+export {
+  formatLocalClock,
+  formatLocalDateTime,
+} from './time-format.js';
+export { AdminRequestTimeoutError } from './admin-errors.js';
+export { DEFAULT_REQUEST_TIMEOUT_MS } from './transport.js';
+export {
   ADMIN_API_AUDIT_LIMIT_MAX,
   ADMIN_OPERATIONS,
   adminApiBaseUrl,

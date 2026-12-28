@@ -143,6 +143,8 @@ interface RequestOptions {
   pathParams?: Record<string, string>;
   body?: object;
   query?: Record<string, string>;
+  /** 外部取消信号（页面卸载取消在途读请求）；写操作不带。 */
+  signal?: AbortSignal;
 }
 
 /** 把路径模板的占位符替换成编码后的参数值：/admin/v1/callers/{callerId}。 */
@@ -176,6 +178,7 @@ async function adminRequest(
     query: options.query,
     body: options.body,
     rules: ADMIN_PLANE_RULES,
+    signal: options.signal,
   });
 }
 
@@ -240,14 +243,14 @@ function toAuditEvent(value: unknown): AuditEvent {
 // ---------- 操作 ----------
 
 /** 接入方列表（不含模型授权）。admin 与 ops 均可调用。 */
-export async function listCallers(): Promise<CallerSummary[]> {
-  const body = expectRecord(await adminRequest(ADMIN_OPERATIONS.listCallers), '接入方列表响应');
+export async function listCallers(signal?: AbortSignal): Promise<CallerSummary[]> {
+  const body = expectRecord(await adminRequest(ADMIN_OPERATIONS.listCallers, { signal }), '接入方列表响应');
   return expectArray(body.callers, 'callers').map(toCallerSummary);
 }
 
 /** 接入方详情，含模型授权列表。 */
-export async function getCaller(callerId: string): Promise<CallerDetail> {
-  return toCallerDetail(await adminRequest(ADMIN_OPERATIONS.getCaller, { pathParams: { callerId } }));
+export async function getCaller(callerId: string, signal?: AbortSignal): Promise<CallerDetail> {
+  return toCallerDetail(await adminRequest(ADMIN_OPERATIONS.getCaller, { pathParams: { callerId }, signal }));
 }
 
 /** 创建接入方（含初始模型授权）。caller_id 重复时服务端返回 409 caller_conflict。 */
@@ -263,9 +266,9 @@ export async function updateCaller(callerId: string, patch: UpdateCallerInput): 
 }
 
 /** 接入方名下的全部 key 元数据，含已吊销与已过期的行。 */
-export async function listKeys(callerId: string): Promise<KeyMeta[]> {
+export async function listKeys(callerId: string, signal?: AbortSignal): Promise<KeyMeta[]> {
   const body = expectRecord(
-    await adminRequest(ADMIN_OPERATIONS.listKeys, { pathParams: { callerId } }),
+    await adminRequest(ADMIN_OPERATIONS.listKeys, { pathParams: { callerId }, signal }),
     'key 列表响应',
   );
   return expectArray(body.keys, 'keys').map(toKeyMeta);
@@ -299,7 +302,7 @@ export async function revokeKey(callerId: string, keyId: string): Promise<KeyMet
 }
 
 /** 管理操作审计查询。仅 admin 可调用，ops 凭证得到 403 admin_forbidden。 */
-export async function listAudit(query: AuditQuery = {}): Promise<AuditEvent[]> {
+export async function listAudit(query: AuditQuery = {}, signal?: AbortSignal): Promise<AuditEvent[]> {
   const wireQuery: Record<string, string> = {};
   if (query.callerId !== undefined) wireQuery.caller_id = query.callerId;
   if (query.action !== undefined) wireQuery.action = query.action;
@@ -309,6 +312,6 @@ export async function listAudit(query: AuditQuery = {}): Promise<AuditEvent[]> {
     const limit = Math.trunc(query.limit);
     wireQuery.limit = String(Math.min(Math.max(1, limit), ADMIN_API_AUDIT_LIMIT_MAX));
   }
-  const body = expectRecord(await adminRequest(ADMIN_OPERATIONS.listAudit, { query: wireQuery }), '审计查询响应');
+  const body = expectRecord(await adminRequest(ADMIN_OPERATIONS.listAudit, { query: wireQuery, signal }), '审计查询响应');
   return expectArray(body.events, 'events').map(toAuditEvent);
 }

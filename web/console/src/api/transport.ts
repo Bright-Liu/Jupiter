@@ -2,6 +2,7 @@ import {
   AdminApiError,
   AdminNetworkError,
   AdminProtocolError,
+  AdminRequestTimeoutError,
   AdminTokenRequiredError,
 } from './admin-errors.js';
 import { clearAdminToken, demoteToReadOnly, getAdminToken } from './admin-session.js';
@@ -13,6 +14,11 @@ import { clearAdminToken, demoteToReadOnly, getAdminToken } from './admin-sessio
  * token 都取自 admin-session 的同一内存变量，fetch 选项、错误响应解析与
  * 响应形态守卫只在本文件实现一份。各 API 面通过 PlaneRules 声明自己的
  * 错误语义（哪些码算凭证被拒、哪些算越权），传输层不感知具体错误码。
+ *
+ * 请求超时与取消（complete-console-operations task 3.1）：每次请求默认
+ * 15 秒超时，调用方可传外部 AbortSignal（组件卸载取消）。超时转成
+ * AdminRequestTimeoutError；外部 abort 原样抛出 AbortError 由调用方静默。
+ * 两者都不清除凭证、不降级角色——只有服务端 401/403 才联动会话。
  */
 
 /** 各 API 面的错误语义：传输层按判定结果联动会话，具体错误码由各面自行定义。 */
@@ -26,6 +32,29 @@ export interface PlaneRules {
 }
 
 // ---------- 请求 ----------
+
+/** 请求超时缺省值（毫秒）。服务端 15 秒不响应即按超时失败，绝不无限 pending。 */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+/**
+ * 组合外部 signal 与超时 signal：任一触发都 abort。AbortSignal.any 在
+ * 目标环境（Node 22+ 与现代浏览器）可用，不可用时手写转发兜底。
+ */
+function combineSignals(external: AbortSignal | undefined, timeoutSignal: AbortSignal): AbortSignal {
+  if (external === undefined) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([external, timeoutSignal]);
+  const merged = new AbortController();
+  const forward = (source: AbortSignal) => {
+    if (source.aborted) {
+      merged.abort(source.reason);
+      return;
+    }
+    source.addEventListener('abort', () => merged.abort(source.reason), { once: true });
+  };
+  forward(external);
+  forward(timeoutSignal);
+  return merged.signal;
+}
 
 /** 拼接请求 URL：baseUrl 由各 API 面传入，query 存在时转成 URLSearchParams。 */
 export function buildQueryUrl(baseUrl: string, path: string, query?: Record<string, string>): string {
@@ -73,7 +102,9 @@ export async function toApiError(response: Response): Promise<AdminApiError> {
  *   Content-Type: application/json 仅在有请求体时携带；
  * - 凭证只来自 Bearer 头（credentials: 'omit'），响应一律不走缓存（cache: 'no-store'）；
  * - fetch 异常包成 AdminNetworkError；非 2xx 响应转成 AdminApiError，
- *   并按 rules 联动会话后抛出。
+ *   并按 rules 联动会话后抛出；
+ * - 超时（默认 15 秒，timeoutMs 可配）转成 AdminRequestTimeoutError；
+ *   外部 signal abort 原样抛出 AbortError（DOMException），调用方静默处理。
  */
 export async function bearerJsonRequest(options: {
   baseUrl: string;
@@ -82,12 +113,23 @@ export async function bearerJsonRequest(options: {
   query?: Record<string, string>;
   body?: object;
   rules: PlaneRules;
+  /** 超时毫秒数；缺省 DEFAULT_REQUEST_TIMEOUT_MS。 */
+  timeoutMs?: number;
+  /** 外部取消信号（组件卸载等）；abort 时请求中断并原样抛出 AbortError。 */
+  signal?: AbortSignal;
 }): Promise<unknown> {
   const token = getAdminToken();
   if (token === null) throw new AdminTokenRequiredError();
 
   const url = buildQueryUrl(options.baseUrl, options.path, options.query);
   const hasBody = options.body !== undefined;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const timeoutController = new AbortController();
+  const timer = setTimeout(
+    () => timeoutController.abort(new DOMException('request timeout', 'TimeoutError')),
+    timeoutMs,
+  );
+  const signal = combineSignals(options.signal, timeoutController.signal);
   let response: Response;
   try {
     response = await fetch(url, {
@@ -101,9 +143,18 @@ export async function bearerJsonRequest(options: {
       // 凭证只来自 Bearer 头；带一次性明文的响应不得进入缓存
       credentials: 'omit',
       cache: 'no-store',
+      signal,
     });
   } catch (cause) {
+    // 超时与外部 abort 都走 fetch reject：按 reason 区分——超时包成
+    // AdminRequestTimeoutError 给中文文案；外部 abort 原样抛出让调用方静默。
+    if (cause instanceof DOMException && cause.name === 'TimeoutError') {
+      throw new AdminRequestTimeoutError(timeoutMs);
+    }
+    if (options.signal?.aborted) throw cause;
     throw new AdminNetworkError(cause);
+  } finally {
+    clearTimeout(timer);
   }
   if (!response.ok) {
     const failure = await toApiError(response);

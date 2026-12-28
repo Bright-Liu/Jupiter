@@ -1,11 +1,12 @@
 import {
   AdminNetworkError,
   AdminProtocolError,
+  AdminRequestTimeoutError,
   AdminTokenRequiredError,
 } from './admin-errors.js';
 import { clearAdapterToken } from './adapter-session.js';
 import { ADAPTER_PLANE_RULES, describeAdapterError } from './adapter-errors.js';
-import { buildQueryUrl, expectArray, expectNumber, expectOneOf, expectRecord, expectString, readJson, toApiError } from './transport.js';
+import { DEFAULT_REQUEST_TIMEOUT_MS, buildQueryUrl, expectArray, expectNumber, expectOneOf, expectRecord, expectString, readJson, toApiError } from './transport.js';
 import type { AdapterHealth, AdapterModel } from './types.js';
 
 /**
@@ -68,17 +69,32 @@ function toAdapterModel(value: unknown): AdapterModel {
  * adapter 面的请求骨架：fetch 异常包成 AdminNetworkError；非 2xx 响应转成
  * AdminApiError 并按 ADAPTER_PLANE_RULES 联动 adapter 会话后抛出。token 为
  * null 表示匿名请求（健康检查），不携带 Authorization 头。响应一律不走缓存。
+ * 超时（task 3.1，默认 15 秒）包成 AdminRequestTimeoutError——健康探测超时
+ * 由调用方按 unreachable 收敛成降级占位，不整页报错。
  */
 async function adapterJsonRequest(options: {
   baseUrl: string;
   method: 'GET';
   path: string;
   token: string | null;
+  /** 外部取消信号；abort 原样抛出，由调用方静默。 */
+  signal?: AbortSignal;
 }): Promise<unknown> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (options.token !== null) {
     headers.Authorization = `Bearer ${options.token}`;
   }
+  const timeoutController = new AbortController();
+  const timer = setTimeout(
+    () => timeoutController.abort(new DOMException('request timeout', 'TimeoutError')),
+    DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+  const signal =
+    options.signal === undefined
+      ? timeoutController.signal
+      : typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([options.signal, timeoutController.signal])
+        : timeoutController.signal;
   let response: Response;
   try {
     response = await fetch(buildQueryUrl(options.baseUrl, options.path), {
@@ -87,9 +103,16 @@ async function adapterJsonRequest(options: {
       // 凭证只来自 Authorization 头；带一次性明文的响应不得进入缓存
       credentials: 'omit',
       cache: 'no-store',
+      signal,
     });
   } catch (cause) {
+    if (cause instanceof DOMException && cause.name === 'TimeoutError') {
+      throw new AdminRequestTimeoutError(DEFAULT_REQUEST_TIMEOUT_MS);
+    }
+    if (options.signal?.aborted) throw cause;
     throw new AdminNetworkError(cause);
+  } finally {
+    clearTimeout(timer);
   }
   if (!response.ok) {
     const failure = await toApiError(response);
@@ -108,7 +131,18 @@ async function adapterJsonRequest(options: {
  * 两种情况都解析就绪体返回，由页面按 status 与 dependencies 呈现。
  * 其余状态（如网关 404/502）按错误处理。
  */
-export async function fetchAdapterHealth(baseUrl: string): Promise<AdapterHealth> {
+export async function fetchAdapterHealth(baseUrl: string, signal?: AbortSignal): Promise<AdapterHealth> {
+  const timeoutController = new AbortController();
+  const timer = setTimeout(
+    () => timeoutController.abort(new DOMException('request timeout', 'TimeoutError')),
+    DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+  const mergedSignal =
+    signal === undefined
+      ? timeoutController.signal
+      : typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, timeoutController.signal])
+        : timeoutController.signal;
   let response: Response;
   try {
     response = await fetch(buildQueryUrl(baseUrl, '/health/ready'), {
@@ -116,9 +150,16 @@ export async function fetchAdapterHealth(baseUrl: string): Promise<AdapterHealth
       headers: { Accept: 'application/json' },
       credentials: 'omit',
       cache: 'no-store',
+      signal: mergedSignal,
     });
   } catch (cause) {
+    if (cause instanceof DOMException && cause.name === 'TimeoutError') {
+      throw new AdminRequestTimeoutError(DEFAULT_REQUEST_TIMEOUT_MS);
+    }
+    if (signal?.aborted) throw cause;
     throw new AdminNetworkError(cause);
+  } finally {
+    clearTimeout(timer);
   }
   if (response.status === 200 || response.status === 503) {
     return toAdapterHealth(await readJson(response));
@@ -131,13 +172,14 @@ export async function fetchAdapterHealth(baseUrl: string): Promise<AdapterHealth
  * AdminTokenRequiredError，不发请求；401 时客户端已把被拒的 key 清除。
  * 响应 data[] 的顺序即服务端给的字典序，不做重排。
  */
-export async function fetchAdapterModels(baseUrl: string, key: string): Promise<AdapterModel[]> {
+export async function fetchAdapterModels(baseUrl: string, key: string, signal?: AbortSignal): Promise<AdapterModel[]> {
   if (key.trim().length === 0) throw new AdminTokenRequiredError();
   const body = await adapterJsonRequest({
     baseUrl,
     method: 'GET',
     path: '/v1/models',
     token: key,
+    signal,
   });
   const record = expectRecord(body, '模型清单响应');
   if (record.object !== 'list') {
