@@ -1,14 +1,14 @@
-# 网络策略（P0 部署加固，与各 workload 模板同目录使用）。
+# 网络策略（P0 部署加固 + harden-egress-network egress 收口，与各 workload 模板同目录使用）。
 #
-# 语义：default-deny ingress 为底，再按调用关系逐条放行。全部策略只做 ingress
-# 隔离，不做 egress 隔离（原因见文末「为什么没有 egress 规则」）。来源一律限定
-# 同命名空间（namespaceSelector 匹配本 namespace 名）+ 各自 podSelector。
+# 语义：default-deny ingress 为底按调用关系放行入站；default-deny egress 为底按
+# 工作负载依赖放行出站（ingress + egress 成套隔离，egress 段见文末）。同命名空间
+# 来源/目标一律限定 namespaceSelector 匹配本 namespace 名 + 各自 podSelector。
 #
 # ⚠️ 生效前提：集群 CNI 必须支持并启用 NetworkPolicy 执行（Calico/Cilium 等）。
 # flannel 裸装不执行策略：apply 不报错但一切照旧，README 真机验证清单有核对项。
-# kubelet 探针与 kubectl port-forward 走节点侧链路，不受 ingress 策略影响。
+# kubelet 探针与 kubectl port-forward 走节点侧链路，不受策略影响。
 #
-# 放行关系一览（端口都是目标 Pod 端口）：
+# ingress 放行关系一览（端口都是目标 Pod 端口）：
 #   web-console → seat-router:3000（控制台 /admin/v1 反代）
 #   web-console → seat-ledger:3100（控制台 /ledger/v1 反代）
 #   web-console → assistant-adapter:3000（控制台 /adapter/ 反代）
@@ -18,6 +18,17 @@
 #   seat-router-migrate Job → postgres:5432（迁移）
 #   moldex-maas-new(moldex-api/moldex-channel) → assistant-adapter:3000（通道一入口）
 #   moldex-maas-new(moldex-api/moldex-channel) → seat-router:3000（E6 外部验收路径）
+#   assistant-adapter / seat-agent → egress-tunnel:3128（集群内代理面，harden-egress-network）
+#
+# egress 放行关系一览（端口都是目标端口，矩阵与 design D6 一一对应，对象清单
+# 见文末 egress 段注释）：
+#   六个工作负载 → 集群 DNS UDP/TCP 53（egress-tunnel、PG、Redis 不放 DNS）
+#   web-console → adapter/router/ledger；router → PG/Redis/seat-agent；
+#   ledger → PG；migrate → PG；adapter → PG/Redis/egress-tunnel；seat-agent → egress-tunnel
+#   egress-tunnel → 43.163.112.48/32:22（唯一公网出口）
+#   观察期临时：adapter → 43.163.112.48/32:1087（直连旧代理回滚保险，稳定后删）
+#   不放行：PG/Redis 主动外发、Harbor（镜像拉取走节点 containerd，不经 Pod egress）、
+#   云元数据 169.254.169.254（默认拒绝覆盖）
 #
 # 跨命名空间调用方（New API，moldex-maas-new 命名空间）的放行已按 Pod 标签
 # 写成实规则：moldex-api 是请求入口，moldex-channel 也可能发起渠道调用，两者
@@ -271,39 +282,384 @@ spec:
         - port: 3000
           protocol: TCP
 ---
-# 以下为注释态模板，启用时机见各自说明。
+---
+# ══════ egress 段（harden-egress-network，design D6 矩阵的正式化落地）══════
 #
-# ② 为什么没有 egress 规则（包括 DNS 放行）：NetworkPolicy 的语义是「任何一条
-#    带 egress 规则的策略选中某 Pod，该 Pod 的出站流量立即转为白名单制」。只给
-#    DNS 加一条 egress 放行而不同时放行 PG/Redis/adapter/外网出口，会把
-#    seat-router 等服务的全部出站流量掐断（表现：迁移连不上库、/health/ready
-#    全 503）。所以 egress 隔离必须成套做：DNS（见下方模板）+ 各自依赖 + agy
-#    对外出口（seat-agent 不可隔离，agy CLI 需要访问 GE 端点）。做之前还要确认
-#    集群 DNS 架构：若部署了 NodeLocal DNSCache，Pod 解析走节点 169.254.x.x，
-#    只放行 kube-system 的 53 会打不通 DNS。
+# 本文件尾原来的注释态 DNS 模板已正式化为下方对象。原警告的语义不变，且现在是
+# 现实约束：任一带 egress 规则的策略选中某 Pod，该 Pod 出站立即转白名单制。
+# 因此：
+#   - allow 类策略（default-deny-egress 以外的全部）必须整套一次性 apply
+#     （DNS 加每个源的全部依赖），禁止只 apply DNS 单条，否则被选中的 Pod
+#     立即断网（表现：迁移连不上库、/health/ready 全 503）。
+#   - default-deny-egress 必须在全部 allow 规则、egress-tunnel 部署与冒烟、
+#     adapter 切换验证都就位后最后 apply（README「egress 加固 runbook」节的
+#     应用顺序即此）。
+#   - 若现场部署 NodeLocal DNSCache（Pod /etc/resolv.conf 指向 169.254.x 链路
+#     地址），allow-egress-dns 的 to 改为实际地址的 /32 ipBlock；未核对前不得
+#     apply default-deny-egress（tasks 2.1/2.3）。
 #
-#    参考模板（启用前先补全各服务的依赖放行，勿单独 apply）：
+# egress 对象清单（10 条 allow + 1 条 deny；另含 1 条 ingress 侧新策略）：
+#   default-deny-egress                         全部 Pod 出站默认拒绝
+#   allow-egress-dns                            六个工作负载 → 集群 DNS UDP/TCP 53
+#   allow-web-console-egress-upstreams          web-console → adapter/router/ledger
+#   allow-seat-router-egress-deps               seat-router → PG/Redis/seat-agent
+#   allow-seat-ledger-egress-postgres           seat-ledger → PG
+#   allow-migrate-egress-postgres               migrate Job → PG
+#   allow-assistant-adapter-egress-deps         adapter → PG/Redis/egress-tunnel
+#   allow-adapter-egress-direct-proxy-rollback  adapter → 旧代理直连（观察期临时，稳定后删）
+#   allow-seat-agent-egress-proxy               seat-agent → egress-tunnel
+#   allow-egress-tunnel-to-ssh                  egress-tunnel → 43.163.112.48/32:22（唯一公网出口）
+#   allow-authorized-to-egress-proxy            （ingress）adapter/seat-agent → egress-tunnel:3128
 #
-# apiVersion: networking.k8s.io/v1
-# kind: NetworkPolicy
-# metadata:
-#   name: allow-egress-dns
-#   namespace: <NAMESPACE>
-#   labels:
-#     app.kubernetes.io/part-of: jupiter
-# spec:
-#   podSelector: {}
-#   policyTypes: ["Egress"]
-#   egress:
-#     - to:
-#         - namespaceSelector:
-#             matchLabels:
-#               kubernetes.io/metadata.name: kube-system
-#           podSelector:
-#             matchLabels:
-#               k8s-app: kube-dns
-#       ports:
-#         - port: 53
-#           protocol: UDP
-#         - port: 53
-#           protocol: TCP
+# 明确不放行（设计判断，见 design D6）：PG/Redis 无任何 egress 规则，对已建立
+# 入站连接的回包由 CNI conntrack 放行；Harbor 不放行（镜像拉取是节点 containerd
+# 经节点网络，源不是 Pod）；云元数据 169.254.169.254 由默认拒绝覆盖；moldex-maas-new
+# 等其他命名空间不在本文件策略选中范围（本 change 只管 <NAMESPACE> 命名空间）。
+---
+# 出站默认拒绝：空 podSelector 选中命名空间全部 Pod（含 PG/Redis/egress-tunnel），
+# egress 节缺省即全拒；允许项由下方逐条策略叠加（多策略选中同一 Pod 时规则取并集）。
+# 应用顺序：最后 apply——必须等全部 allow 规则与隧道/切换验证就位（见上文说明）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+---
+# DNS 最小放行：仅六个需要名称解析的工作负载（matchExpressions In 六标签）。
+# egress-tunnel 用固定 IP 直连 SSH，不需要也不授予 DNS（spec「DNS 最小放行」）；
+# PG/Redis 不主动外发，同样不放。MUST NOT 向任意外部 DNS 放行 53——默认拒绝即覆盖。
+# ⚠️ tasks 2.1 核对 DNS 架构：若为 NodeLocal DNSCache（resolv.conf 指向
+# 169.254.x），把下方 to 换成实际地址的 /32 ipBlock（UDP/TCP 53 不变）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - web-console
+          - seat-router
+          - seat-ledger
+          - assistant-adapter
+          - seat-router-migrate
+          - seat-agent
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+# web-console 出站：只到三个反代上游（nginx 解析上游域名需 DNS，已由
+# allow-egress-dns 覆盖；本策略给 HTTP 流量放行目标端口）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-console-egress-upstreams
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: web-console
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: assistant-adapter
+      ports:
+        - port: 3000
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-router
+      ports:
+        - port: 3000
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-ledger
+      ports:
+        - port: 3100
+          protocol: TCP
+---
+# seat-router 出站：PG、Redis、seat-agent 派发，三条依赖一次放全（只 apply 单条
+# 依赖会把 router 立即掐进白名单制的断网状态）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-seat-router-egress-deps
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-router
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-incluster
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis-incluster
+      ports:
+        - port: 6379
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-agent
+      ports:
+        - port: 8790
+          protocol: TCP
+---
+# seat-ledger 出站：只有 PG。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-seat-ledger-egress-postgres
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-ledger
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-incluster
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+# 迁移 Job 出站：只有 PG。Job Pod 标签是 seat-router-migrate（不带 seat-router），
+# 与 ingress 侧 allow-apps-to-postgres 的按 Pod 标签口径一致。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-migrate-egress-postgres
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-router-migrate
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-incluster
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+# assistant-adapter 出站：PG 准入、Redis 限流，加 egress-tunnel:3128（切换后的
+# 集群内代理面，harden-egress-network design D7）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-assistant-adapter-egress-deps
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: assistant-adapter
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-incluster
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis-incluster
+      ports:
+        - port: 6379
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: egress-tunnel
+      ports:
+        - port: 3128
+          protocol: TCP
+---
+# ⚠️ 观察期临时规则（harden-egress-network design D6/D8）：adapter 直连旧代理
+# 43.163.112.48:1087 的回滚保险。切换 egress-proxy 后稳定观察窗口（建议 ≥1 天）
+# 结束即删除本对象（tasks 3.6，另需用户批准），同时清理旧 Secret 键。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-adapter-egress-direct-proxy-rollback
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: assistant-adapter
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 43.163.112.48/32
+      ports:
+        - port: 1087
+          protocol: TCP
+---
+# seat-agent 出站：只有 egress-tunnel:3128（agy 对外访问 GE 端点全部经集群内
+# 代理面走隧道；seat-agent→PG/Redis 无依赖）。agy 实际是否按代理惯例走这条路
+# 归 E1 真机验证（tasks 4.3）；默认拒绝下的安全失败方向不变。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-seat-agent-egress-proxy
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-agent
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: egress-tunnel
+      ports:
+        - port: 3128
+          protocol: TCP
+---
+# egress-tunnel 出站：唯一公网出口——SSH 到出海服务器 43.163.112.48/32 的 TCP 22。
+# 不授予 DNS（固定 IP 直连）、PG/Redis、元数据地址（design D6）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-tunnel-to-ssh
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: egress-tunnel
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 43.163.112.48/32
+      ports:
+        - port: 22
+          protocol: TCP
+---
+# egress-tunnel 的 ingress 授权（与 default-deny-ingress 叠加）：只有
+# assistant-adapter 与 seat-agent 两类 Pod 能连 3128；其他命名空间与同命名空间
+# 未授权 Pod（含无标签临时 debug Pod）连不上集群内代理面（spec「集群内代理不承载
+# 明文上游凭证」）。kubelet tcpSocket 探针走节点侧链路，不受本策略影响。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-authorized-to-egress-proxy
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: egress-tunnel
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: assistant-adapter
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-agent
+      ports:
+        - port: 3128
+          protocol: TCP
