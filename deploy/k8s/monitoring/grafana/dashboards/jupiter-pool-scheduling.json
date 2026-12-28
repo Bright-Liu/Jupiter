@@ -1,0 +1,242 @@
+{
+  "__inputs": [],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "坐席池七态、粘滞、冷却与调度观测。当前全部为待埋点占位（指标零构造），承接 add-seat-pool-scheduling 与 complete-capacity-runtime。",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "看板口径",
+      "id": 1,
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "**本看板当前没有 ready 面板。** 坐席池与调度指标（七态身份数、身份级 403/429、粘滞率、冷却、租约）属 `SchedulingMetrics` / 调度侧，代码中 counter/gauge 已写但零构造，且 seat-agent 尚无 `/metrics` 端点。全部位置为文本面板「待埋点」，承接 change 见各面板；指标上线后此处补曲线面板，不用其他指标顶替、不放 mock 数据。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：七态身份数",
+      "id": 2,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：按七态枚举统计的身份数曲线（ready / busy / cooldown / disabled 等）。\n\n指标：`jupiter_identity_state_count{state}`（已登记 catalog，labels=[state]）。\n承接：add-seat-pool-scheduling 6.2（SchedulingMetrics 构造与 /metrics 暴露）。\n\n当前 `/metrics` 不输出该序列，本面板待指标上线后补曲线。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：身份 403/429 次数",
+      "id": 3,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：按身份统计的 403（认证/条款）与 429（限流）拒绝次数。\n\n指标：`jupiter_identity_rejections_total{identity_id,reason}`（已登记 catalog）。\n承接：add-seat-pool-scheduling 6.2（同上，counter 零构造）。\n\n关联告警：JupiterIdentity429TwiceIn10m、JupiterTermsClause403Frozen（均 blocked，随指标上线自动生效）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：粘滞率",
+      "id": 4,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：会话粘滞保持率（绑定会话未被重绑定的比例），目标 ≥99.5%（Virgo §12.3 原值，**初始值·待校准**，校准来源 E7）。\n\n指标：`jupiter_stickiness_ratio`（提案名，未登记，不得私造曲线）。\n承接：add-seat-pool-scheduling 6.2 与 E7 验收。\n\n关联告警：JupiterStickinessBelowTarget（blocked）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：重绑定与会话重建",
+      "id": 5,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：会话重绑定次数与会话重建次数（粘滞失效的直接症状）。\n\n指标：无已登记或已上线指标（提案名未定）。\n承接：add-seat-pool-scheduling E3/E8（重绑定语义与会话重建口径）。\n\n关联 runbook：JupiterStickinessBelowTarget.md、JupiterCacheHitRatioDrop.md。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：冷却身份数",
+      "id": 6,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：处于冷却态（429 触发熔断）的身份数随时间曲线。\n\n指标：无已登记指标；冷却动作由调度熔断执行（告警 JupiterIdentity429TwiceIn10m 只负责通知）。\n承接：add-seat-pool-scheduling 6.2（与七态计数一并暴露，或以 state=cooldown 序列覆盖）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：租约与活跃会话",
+      "id": 7,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：并发租约数量（DEFAULT_LEASE_TTL_MS=120000）与活跃会话数。\n\n指标：无已登记指标（提案 `jupiter_dispatch_active_leases` 归调度/capacity change）。\n承接：complete-capacity-runtime（租约指标化）。\n\n关联告警：JupiterOverload503Surge（对外症状已 ready，租约本身无指标）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：日池耗尽",
+      "id": 8,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：日池（daily_cap）耗尽占比与持续 429 情况，对比 7 日同时段基线。\n\n指标：`daily_cap`/日池状态无指标；身份 429 counter （`jupiter_identity_rejections_total`）本身零构造；`pool` 标签为提案。\n承接：add-seat-pool-scheduling policy 组（E8）。\n\n关联告警：JupiterDailyPoolExhaustionAnomaly（blocked，阈值偏差 20pp 为**初始值·待校准**，来源 E8）。",
+        "mode": "markdown"
+      }
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "jupiter",
+    "observability"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m",
+      "15m",
+      "30m",
+      "1h",
+      "2h",
+      "1d"
+    ]
+  },
+  "timezone": "browser",
+  "title": "Jupiter 坐席池与调度",
+  "uid": "jupiter-pool-scheduling",
+  "version": 1,
+  "weekStart": ""
+}

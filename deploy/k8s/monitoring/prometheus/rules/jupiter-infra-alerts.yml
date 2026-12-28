@@ -1,0 +1,175 @@
+---
+# jupiter-infra-alerts.yml —— 补充基础设施与点名规则（add-observability-stack，design D7）
+#
+# 与 jupiter-virgo-alerts.yml 分 group（jupiter-infra），避免声称出自 Virgo §12.3。
+# 状态约定：ready = 所需序列由本栈（blackbox/kube-state-metrics/node-exporter/Prometheus 自身）或
+# 已上线端点输出；blocked = 依赖未立项/未暴露的序列，规则先加载、空转不触发。
+# <NAMESPACE> 为部署占位符，apply 前替换为业务命名空间（同 deploy/k8s/00-namespace.yaml 约定）。
+groups:
+  - name: jupiter-infra
+    interval: 30s
+    rules:
+      # ready：本栈自监控。无 endpoints 的未部署 job 没有 up 序列，本规则不会误报。
+      - alert: JupiterScrapeTargetDown
+        expr: 'up{job!~"prometheus"} == 0'
+        for: 5m
+        labels:
+          severity: critical
+          domain: infra
+        annotations:
+          summary: "Prometheus 抓取目标持续不可达"
+          description: "任一抓取目标的 up 持续 5 分钟为 0。未部署的 job（无 endpoints）不产生 up 序列，不会误报。处置：查目标 Pod 与 Service endpoints，结合 JupiterDependencyProbeFailed 定位。"
+          runbook: runbooks/JupiterScrapeTargetDown.md
+      # ready：恒触发看门狗，验证 规则求值 -> Alertmanager -> UI 全链路；按 design D9 路由到
+      # 无外部集成的 default-log-only receiver，不产生真实通知。本告警消失才是故障。
+      - alert: JupiterWatchdog
+        expr: 'vector(1)'
+        for: 1m
+        labels:
+          severity: info
+          domain: infra
+        annotations:
+          summary: "看门狗心跳（恒触发），消失说明规则求值或通知链路故障"
+          description: "vector(1) 恒触发，用于验证规则求值到 Alertmanager 再到 UI 的链路。路由到 default-log-only，无外部集成。若看门狗告警从 UI 消失，说明规则文件未加载或求值出错。"
+          runbook: runbooks/JupiterWatchdog.md
+      # ready：Prometheus 与 Alertmanager 自身配置热加载失败即报，防止「规则改了没生效」。
+      - alert: JupiterMonitoringReloadFailed
+        expr: 'prometheus_config_last_reload_successful == 0 or alertmanager_config_last_reload_successful == 0'
+        for: 5m
+        labels:
+          severity: critical
+          domain: infra
+        annotations:
+          summary: "Prometheus 或 Alertmanager 配置热加载失败"
+          description: "prometheus_config_last_reload_successful 或 alertmanager_config_last_reload_successful 持续 5 分钟为 0，说明最近一次配置重载失败，规则或路由改动未生效。处置：查容器日志中的 YAML 解析错误并回滚最近改动。"
+          runbook: runbooks/JupiterMonitoringReloadFailed.md
+      # ready：kube-state-metrics。阈值 3 次（15 分钟）为初始值·待校准。
+      # labels.namespace 与 expr 里的 namespace 过滤对应，供 Alertmanager inhibit_rules 的 equal 对齐。
+      - alert: JupiterPodRestartSpike
+        expr: 'increase(kube_pod_container_status_restarts_total{namespace="<NAMESPACE>"}[15m]) > 3'
+        for: 0m
+        labels:
+          severity: warning
+          domain: infra
+          namespace: "<NAMESPACE>"
+        annotations:
+          summary: "业务命名空间内容器 15 分钟内重启超过 3 次"
+          description: "namespace 为 <NAMESPACE> 的容器 15 分钟重启计数增量超过 3（初始值·待校准）。持续重启常见于镜像拉取失败、探针误杀或 OOM。处置：kubectl describe pod 看 lastState 与 events。"
+          runbook: runbooks/JupiterPodRestartSpike.md
+      # ready：副本可用数低于期望副本数即报，与路由/适配器不可达症状互补。
+      - alert: JupiterWorkloadUnavailable
+        expr: 'kube_deployment_status_replicas_available{namespace="<NAMESPACE>"} < kube_deployment_spec_replicas{namespace="<NAMESPACE>"}'
+        for: 5m
+        labels:
+          severity: critical
+          domain: infra
+          namespace: "<NAMESPACE>"
+        annotations:
+          summary: "Deployment 可用副本数低于期望值，持续 5 分钟"
+          description: "namespace 为 <NAMESPACE> 的 Deployment status.replicas_available 低于 spec.replicas 持续 5 分钟。处置：查 Pod 事件与就绪探针，结合 JupiterPodReadyFailing 与 JupiterDependencyProbeFailed 定位依赖故障。"
+          runbook: runbooks/JupiterWorkloadUnavailable.md
+      # ready：Pod 长期不就绪。通过 unless 排除 Job 类 Pod（kube_pod_owner 的 owner_kind=Job，
+      # 以及 kube_pod_labels 的 label_job_name 兜底），避免批处理任务完成态造成误报；
+      # 现场若 kube-state-metrics 版本标签不同，按 owner 标签校准过滤条件。
+      - alert: JupiterPodReadyFailing
+        expr: 'kube_pod_status_ready{namespace="<NAMESPACE>",condition="false"} == 1 unless on(pod) (kube_pod_owner{namespace="<NAMESPACE>",owner_kind="Job"} or kube_pod_labels{namespace="<NAMESPACE>",label_job_name!=""})'
+        for: 10m
+        labels:
+          severity: critical
+          domain: infra
+          namespace: "<NAMESPACE>"
+        annotations:
+          summary: "Pod 持续 10 分钟处于不就绪状态（已排除 Job 类 Pod）"
+          description: "namespace 为 <NAMESPACE> 的 Pod condition=false 持续 10 分钟，经 unless on(pod) 排除 owner_kind=Job 与 label_job_name 非空的 Pod。router/adapter 不就绪常由 PG/Redis 依赖引起，与依赖探针告警互补。处置：kubectl describe pod 查 events，并核对探针配置。"
+          runbook: runbooks/JupiterPodReadyFailing.md
+      # ready：blackbox 对 PG/Redis 的 TCP 探针与 router readiness HTTP 探针。
+      # 注意：TCP 探针只验证端口可达，不验证密码与查询能力，深度探测待未来 exporter。
+      - alert: JupiterDependencyProbeFailed
+        expr: 'probe_success{job=~"blackbox-pg-tcp|blackbox-redis-tcp|blackbox-router-ready"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+          domain: infra
+        annotations:
+          summary: "依赖探针失败：PG/Redis 端口不可达或 router readiness 返回非 2xx"
+          description: "blackbox-pg-tcp、blackbox-redis-tcp、blackbox-router-ready 任一探针 probe_success 为 0 持续 2 分钟。TCP 探针不验证密码与查询能力，通过端口但查询失败不在此告警范围。处置：按 runbook 检查对应 Service 与 Pod。"
+          runbook: runbooks/JupiterDependencyProbeFailed.md
+      # ready：router 已暴露 reason=503 计数，覆盖租约/并发耗尽的对外症状。
+      # 阈值 10（5 分钟）为初始值·待校准（E4/长跑）。租约数本身无指标：提案
+      # jupiter_dispatch_active_leases 归调度/capacity change，届时补 JupiterLeaseAnomaly 规则。
+      - alert: JupiterOverload503Surge
+        expr: 'sum(increase(jupiter_request_rejections_total{reason="503"}[5m])) > 10'
+        for: 2m
+        labels:
+          severity: warning
+          domain: infra
+        annotations:
+          summary: "5 分钟内 503 过载拒绝超过 10 次"
+          description: "jupiter_request_rejections_total{reason=503} 5 分钟增量超过 10（初始值·待校准，E4/长跑），代表租约或并发耗尽的对外症状。租约数无指标，jupiter_dispatch_active_leases 为提案（归调度/capacity change），届时补 JupiterLeaseAnomaly。处置：确认容量水位并按扩容顺序处置。"
+          runbook: runbooks/JupiterOverload503Surge.md
+      # ready：adapter 指标含 channel/status 标签。5% 为初始值·待校准（E6/长跑）。
+      # 无流量时分母为空、表达式为空，不触发。New API 侧渠道错误率归 Virgo #12（两侧偏差）。
+      - alert: JupiterChannel1ErrorRateHigh
+        expr: 'sum(rate(jupiter_model_requests_total{channel="channel1",status=~"5.."}[5m])) / sum(rate(jupiter_model_requests_total{channel="channel1"}[5m])) > 0.05'
+        for: 10m
+        labels:
+          severity: warning
+          domain: channel1
+        annotations:
+          summary: "通道一 5xx 错误率超过 5%，持续 10 分钟"
+          description: "channel=channel1 且 status 命中 5.. 的请求速率占比超过 0.05（初始值·待校准，E6/长跑）持续 10 分钟；无流量时除法结果为空、不触发。New API 侧渠道错误率不在本规则范围（归 Virgo #12）。处置：查 adapter 日志中该渠道的 5xx 分布。"
+          runbook: runbooks/JupiterChannel1ErrorRateHigh.md
+      # blocked_by: add-ge-credential-refresh（GE 凭据刷新 change，指标名以该 change 契约登记为准）
+      # 提案指标：jupiter_ge_token_refresh_failures_total（刷新失败计数）、
+      # jupiter_ge_token_expires_in_seconds（token 剩余有效期）。
+      # 剩余 600 秒（10 分钟）为初始阈值：按 1h 有效期、50 分钟刷新点推算。
+      - alert: JupiterGeTokenRefreshFailing
+        expr: 'increase(jupiter_ge_token_refresh_failures_total[15m]) > 0 or jupiter_ge_token_expires_in_seconds < 600'
+        for: 5m
+        labels:
+          severity: critical
+          domain: channel1
+          blocked: "true"
+        annotations:
+          summary: "GE token 刷新失败或剩余有效期临近耗尽"
+          description: "15 分钟窗口内刷新失败次数大于 0，或 token 剩余有效期低于 600 秒（初始值·待校准，按 1h 有效期与 50 分钟刷新点推算）持续 5 分钟。两个序列均为提案名（add-ge-credential-refresh），指标上线前空转。处置：按 runbook 检查凭据与刷新任务。"
+          runbook: runbooks/JupiterGeTokenRefreshFailing.md
+      # blocked_by: TLS/Ingress change（尚未立项）：当前集群无 HTTPS 探针目标，
+      # probe_ssl_earliest_cert_expiry 无序列，规则空转；不做假证书监控。
+      # critical 3 天分支以注释模板保留（同规则拆两条的备选）：
+      #   - alert: JupiterCertificateExpiringCritical   # 模板，TLS/Ingress change 落地后按需启用
+      #     expr: 'probe_ssl_earliest_cert_expiry - time() < 3*86400'
+      #     for: 10m
+      - alert: JupiterCertificateExpiringSoon
+        expr: 'probe_ssl_earliest_cert_expiry - time() < 14*86400'
+        for: 10m
+        labels:
+          severity: warning
+          domain: infra
+          blocked: "true"
+        annotations:
+          summary: "HTTPS 证书剩余有效期不足 14 天"
+          description: "probe_ssl_earliest_cert_expiry 与 time() 之差低于 14*86400 秒持续 10 分钟。当前集群无 HTTPS 探针目标（TLS/Ingress change 未落地），无序列、规则空转；critical 3 天分支见注释模板。处置：证书到期前完成续期并验证探针恢复。"
+          runbook: runbooks/JupiterCertificateExpiringSoon.md
+      # ready：node-exporter。local-path PVC 落在节点文件系统，本规则同时覆盖 TSDB 与业务 PVC 所在盘。
+      # 15% 为初始值·待校准（压测后按 TSDB 增速修正）。
+      - alert: JupiterMonitoringStorageNearFull
+        expr: 'min(node_filesystem_avail_bytes{mountpoint=~"/|/data"} / node_filesystem_size_bytes{mountpoint=~"/|/data"}) < 0.15'
+        for: 10m
+        labels:
+          severity: warning
+          domain: infra
+        annotations:
+          summary: "节点根分区或 /data 分区剩余空间低于 15%"
+          description: "mountpoint 命中 / 或 /data 的文件系统可用占比最低值低于 0.15（初始值·待校准，压测后修正）持续 10 分钟。local-path PVC 落节点盘，Prometheus TSDB 与业务 PVC 都受影响。处置：清理或扩盘，防止 TSDB 写满。"
+          runbook: runbooks/JupiterMonitoringStorageNearFull.md
+# ---------------------------------------------------------------------------
+# 占位（不写成活动规则）：JupiterPgBackupMissing
+#
+# 意图表达式：time() - max(jupiter_pg_backup_last_success_timestamp_seconds) > 86400，for: 1h，
+#   severity: warning，domain: infra。
+# 现状：试点 in-cluster PG/Redis（deploy/k8s/postgres-redis-incluster.yaml）无备份机制，
+#   也没有备份成功时间戳指标；不造假序列，故本规则不落成活动规则。
+# 生产前必须由部署 change 引入备份任务与备份指标，届时把上面意图落成活动规则并核对本注释。
+# 对应 runbooks/JupiterPgBackupMissing.md 由并行任务建立，写明「试点无备份、生产前必须补齐」。
+# ---------------------------------------------------------------------------

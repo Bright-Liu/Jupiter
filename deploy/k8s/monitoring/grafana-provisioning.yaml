@@ -1,0 +1,43 @@
+# Grafana provisioning 配置（add-observability-stack，design D10）。
+# 两个 ConfigMap 分别挂载到 Grafana 的 /etc/grafana/provisioning/datasources/
+# 与 /etc/grafana/provisioning/dashboards/；看板 JSON 本体由 grafana-dashboards
+# ConfigMap 挂载到 /var/lib/grafana/dashboards。
+# 数据源 uid 固定为 prometheus，与六个看板 JSON 内的 datasource uid 逐字一致。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: jupiter-observability
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        uid: prometheus
+        url: http://prometheus:9090
+        access: proxy
+        isDefault: true
+---
+# 看板 provider：从文件目录加载，folder 统一为 Jupiter。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-provider
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: jupiter-observability
+data:
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: jupiter-dashboards
+        orgId: 1
+        folder: Jupiter
+        type: file
+        options:
+          path: /var/lib/grafana/dashboards
