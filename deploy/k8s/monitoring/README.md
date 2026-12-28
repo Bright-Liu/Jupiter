@@ -404,16 +404,23 @@ promtool check config <prometheus.yml> && promtool check rules deploy/k8s/monito
   正常情况无需导出；人工在 UI 里改过看板则先导出）。
 - 网络增量：删除 networkpolicy-scrape.yaml 建的策略（monitoring ns 的
   default-deny 与栈内互抓条目、业务 ns 的 allow-monitoring-* 抓取放行），
-  业务侧恢复 default-deny 原状态。networkpolicy-scrape.yaml 的策略须带
-  `app.kubernetes.io/part-of: jupiter-observability` 标签（该清单文件的
-  交付约定），整组删除即回滚：
+  业务侧恢复 default-deny 原状态。业务 ns 的 7 条策略带 `part-of: jupiter`
+  标签（对齐既有 network-policies.yaml，该标签不能用作删除选择器——会把
+  业务既有策略一并删掉），按名称逐条删；monitoring ns 的 7 条带
+  `app.kubernetes.io/part-of: jupiter-observability` 标签，整组删除：
 
 ```bash
-kubectl -n <NAMESPACE> delete networkpolicy -l app.kubernetes.io/part-of=jupiter-observability
+kubectl -n <NAMESPACE> delete networkpolicy \
+  allow-monitoring-prometheus-to-seat-router-metrics \
+  allow-monitoring-prometheus-to-assistant-adapter-metrics \
+  allow-monitoring-prometheus-to-seat-ledger-metrics \
+  allow-monitoring-prometheus-to-seat-agent-metrics \
+  allow-monitoring-probes-to-postgres-incluster \
+  allow-monitoring-probes-to-redis-incluster \
+  allow-monitoring-probes-to-seat-router
 kubectl -n <MONITORING_NAMESPACE> delete networkpolicy -l app.kubernetes.io/part-of=jupiter-observability
 # 期望：每条输出 networkpolicy.networking.k8s.io/... deleted
-# 若现场策略用了别的标签，先 kubectl get networkpolicy -n <ns> 列出，
-# 再按 allow-monitoring-*/allow-grafana-* 等名称逐条 delete
+# 若现场策略名/标签有调整，先 kubectl get networkpolicy -n <ns> 列出再删
 ```
 
 - 规则热回滚：规则 ConfigMap 随 Git 回退后
