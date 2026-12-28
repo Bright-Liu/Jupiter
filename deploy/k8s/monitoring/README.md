@@ -390,11 +390,14 @@ promtool check config <prometheus.yml> && promtool check rules deploy/k8s/monito
 
 | 检查项 | 命令 | 结果 | 备注 |
 | :--- | :--- | :--- | :--- |
-| YAML 语法 | yamllint | 待回填 | |
-| 资源 schema | kubeconform | 待回填 | |
-| Prometheus 配置 | promtool check config | 待回填 | |
-| 告警规则 | promtool check rules | 待回填 | |
-| 看板 JSON | `python3 -m json.tool` 逐个 | 待回填 | 六个看板文件 |
+| YAML 语法 | yamllint | ✅ 通过（2026-12-28） | exit 0 无 error；仅各文件 1 条 document-start warning，对齐仓内「注释开头无 ---」既有风格 |
+| 资源 schema | kubeconform | ✅ 通过（2026-12-28） | `-strict -ignore-missing-schemas -summary`：44 resources Valid / Invalid 0 / Errors 0（本机无 kubeconfig，kubectl client dry-run 不可用，以 kubeconform 替代） |
+| Prometheus 配置 | promtool check config | ✅ 通过（2026-12-28） | 离线副本执行：rule_files 重写为本仓相对路径、credentials_file 指向桩文件（两条路径字符串本身已单独核对与挂载点一致）；结果 SUCCESS: 2 rule files found；promtool 3.17.0 与 Prometheus 镜像 v3.17.0 同版 |
+| 告警规则 | promtool check rules | ✅ 通过（2026-12-28） | Virgo 组 SUCCESS: 15 rules found；infra 组 SUCCESS: 12 rules found；无 duplicate alertname |
+| 看板 JSON | `python3 -m json.tool` 逐个 | ✅ 通过（2026-12-28） | 六个看板 jq empty 全过；ConfigMap 内嵌与文件逐字节一致断言过 |
+| Alertmanager 配置 | amtool check-config | ✅ 通过（2026-12-28） | amtool 0.35.1 SUCCESS；`amtool config routes test` critical/info 均路由 default-log-only |
+| 凭证扫描 | grep 全目录 | ✅ 通过（2026-12-28） | 无真实 webhook/SMTP/令牌，仅 `<WEBHOOK_URL_PLACEHOLDER>`、`<LEDGER_OPS_TOKEN>` 等占位符 |
+| OpenSpec | `openspec validate add-observability-stack --strict` | ✅ 通过（2026-12-28） | Change 'add-observability-stack' is valid |
 
 ## 回滚
 
