@@ -146,6 +146,59 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     description: '槽位利用率',
     source: '生产设计篇 §12.2 容量行',
   },
+  // agy 运行时指标（harden-agy-runtime tasks 2.1 登记）：agy-shell /internal/metrics 与
+  // seat-agent /metrics 聚合面共同消费。回合耗时信号复用上方已登记的
+  // jupiter_request_duration_ms（agy-shell 按 caller_id/channel 口径写入，聚合层不改名，
+  // 以避免同一事实出现两个稳定名——apply 时记录的定名决策，见 change 台账）。
+  {
+    name: 'jupiter_agy_process_start_failures_total',
+    type: 'counter',
+    labels: ['reason'],
+    description: 'agy 进程启动失败计数（reason：sha_mismatch=发布物摘要校验未通过；config_missing=收据与期望摘要均未配置）',
+    source: 'harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「进程启动失败」指标）',
+  },
+  {
+    name: 'jupiter_agy_health_failures_total',
+    type: 'counter',
+    labels: ['identity_id'],
+    description: '实例健康失败计数：agy-shell 进程意外退出或启动失败时 +1',
+    source: 'harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「健康失败」指标）',
+  },
+  {
+    name: 'jupiter_agy_round_cancels_total',
+    type: 'counter',
+    labels: [],
+    description: 'agy-shell 显式取消路由生效计数',
+    source: 'harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「取消」指标）',
+  },
+  {
+    name: 'jupiter_agy_mcp_timeouts_total',
+    type: 'counter',
+    labels: [],
+    description: 'MCP 工具调用超时计数：挂起工具回合 TTL 到期强制取消时 +1',
+    source: 'harden-agy-runtime tasks 1.7/2.1（挂起工具回合独立 TTL）',
+  },
+  {
+    name: 'jupiter_agy_usage_missing_total',
+    type: 'counter',
+    labels: [],
+    description: '成功回合缺可解析用量计数（不填零冒充计量的缺失标记）',
+    source: 'harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「用量缺失」指标）',
+  },
+  {
+    name: 'jupiter_agy_process_rss_bytes',
+    type: 'gauge',
+    labels: ['identity_id'],
+    description: '实例进程 RSS 采集（reaper 每 tick 用 ps -o rss= 采样，KB×1024）',
+    source: 'harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「RSS」指标）',
+  },
+  {
+    name: 'jupiter_agy_trajectory_files_deleted_total',
+    type: 'counter',
+    labels: [],
+    description: '轨迹会话文件保留清理删除计数（按保留期与 mtime 清理 conversations/ 过期文件）',
+    source: 'harden-agy-runtime tasks 1.8/2.1（轨迹会话文件保留清理）',
+  },
 ];
 
 const registeredMetricNames: ReadonlySet<string> = new Set(METRIC_CATALOG.map((m) => m.name));

@@ -107,6 +107,61 @@
       "name": "jupiter_slot_utilization",
       "source": "生产设计篇 §12.2 容量行",
       "type": "gauge"
+    },
+    {
+      "description": "agy 进程启动失败计数（reason：sha_mismatch=发布物摘要校验未通过；config_missing=收据与期望摘要均未配置）",
+      "labels": [
+        "reason"
+      ],
+      "name": "jupiter_agy_process_start_failures_total",
+      "source": "harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「进程启动失败」指标）",
+      "type": "counter"
+    },
+    {
+      "description": "实例健康失败计数：agy-shell 进程意外退出或启动失败时 +1",
+      "labels": [
+        "identity_id"
+      ],
+      "name": "jupiter_agy_health_failures_total",
+      "source": "harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「健康失败」指标）",
+      "type": "counter"
+    },
+    {
+      "description": "agy-shell 显式取消路由生效计数",
+      "labels": [],
+      "name": "jupiter_agy_round_cancels_total",
+      "source": "harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「取消」指标）",
+      "type": "counter"
+    },
+    {
+      "description": "MCP 工具调用超时计数：挂起工具回合 TTL 到期强制取消时 +1",
+      "labels": [],
+      "name": "jupiter_agy_mcp_timeouts_total",
+      "source": "harden-agy-runtime tasks 1.7/2.1（挂起工具回合独立 TTL）",
+      "type": "counter"
+    },
+    {
+      "description": "成功回合缺可解析用量计数（不填零冒充计量的缺失标记）",
+      "labels": [],
+      "name": "jupiter_agy_usage_missing_total",
+      "source": "harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「用量缺失」指标）",
+      "type": "counter"
+    },
+    {
+      "description": "实例进程 RSS 采集（reaper 每 tick 用 ps -o rss= 采样，KB×1024）",
+      "labels": [
+        "identity_id"
+      ],
+      "name": "jupiter_agy_process_rss_bytes",
+      "source": "harden-agy-runtime tasks 2.1（agy-runtime 归档 spec「RSS」指标）",
+      "type": "gauge"
+    },
+    {
+      "description": "轨迹会话文件保留清理删除计数（按保留期与 mtime 清理 conversations/ 过期文件）",
+      "labels": [],
+      "name": "jupiter_agy_trajectory_files_deleted_total",
+      "source": "harden-agy-runtime tasks 1.8/2.1（轨迹会话文件保留清理）",
+      "type": "counter"
     }
   ]
 }

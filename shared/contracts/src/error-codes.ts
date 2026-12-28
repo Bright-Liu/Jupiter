@@ -143,6 +143,15 @@ export const ERROR_CODE_CATALOG: readonly ErrorCodeEntry[] = [
     description: '上游回合执行超出时限被终止，本次派发失败',
   },
   {
+    code: 'image_input_unsupported',
+    httpStatus: 400,
+    retry: 'none',
+    channel: 'channel2',
+    draft: false,
+    description:
+      '图像输入不是白名单 data URI 形态（远程 http(s) URL、MIME 不在 png/jpeg/webp/gif 白名单或 data 段无法解码）；远程抓取与 SSRF 防护由 add-multimodal-image-input 后续承接',
+  },
+  {
     code: 'internal_error',
     httpStatus: 500,
     retry: 'none',
