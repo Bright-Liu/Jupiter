@@ -10,8 +10,13 @@
 # 启动不等待依赖就绪：准入依赖故障时请求 503 fail closed，依赖恢复同进程自愈。
 # 副本数 2 安全：服务无本地状态（台账草稿只落 stdout，限流/租约事实源在 PG/Redis）。
 #
-# 安全基线：Pod 禁用 ServiceAccount token 注入 + RuntimeDefault seccomp；容器禁提权、
-# drop ALL capabilities、只读根文件系统（/tmp 用 emptyDir）。
+# GE OAuth 凭据刷新（ge-credential-lifecycle）：adapter 内 provider 主动刷新 access
+# token，凭据只读挂载 Secret 卷 /etc/jupiter/ge-oauth。本清单新增对象：Secret
+# assistant-adapter-ge-oauth（client_id / client_secret / refresh_token 三键）、
+# ServiceAccount assistant-adapter、Role 与 RoleBinding assistant-adapter-ge-oauth-writer
+# （轮换后的 refresh_token 回写用）。
+# 安全基线：ServiceAccount token 注入开启，RBAC 限定单个 Secret + RuntimeDefault
+# seccomp；容器禁提权、drop ALL capabilities、只读根文件系统（/tmp 用 emptyDir）。
 # NetworkPolicy 归 deploy/k8s/network-policies.yaml 统一管理（另一分支产出），
 # 本清单不含。README 增补（镜像与占位符替换清单）由协调者合并后统一做。
 apiVersion: v1
@@ -30,6 +35,24 @@ data:
   # 以下两项有代码缺省值，现场按实际 GE 环境改。
   GE_LOCATION: "global"
   GE_ASSISTANT_ID: "default_assistant"
+  # GE OAuth 凭据目录（ge-credential-lifecycle）：值与 Deployment 只读卷挂载路径一致。
+  # 目录不存在时视为未配置，provider 回退静态 GE_BEARER_TOKEN（见 Secret 注释）。
+  GE_OAUTH_CREDENTIALS_DIR: "/etc/jupiter/ge-oauth"
+  # refresh_token 轮换回写开关：依赖 ServiceAccount assistant-adapter 与 Role（仅
+  # 本服务 OAuth Secret 的 get/update/patch）。无 RBAC 或真机确认所选客户端不轮换
+  # refresh_token 时改 false 并省略 Role。
+  GE_OAUTH_ROTATION_WRITEBACK_ENABLED: "true"
+  # 以下可调参数有代码缺省，现场按需再占键（键名 = 缺省值）：
+  # GE_OAUTH_REFRESH_SKEW_SECONDS = 300（临期提前量）
+  # GE_OAUTH_REFRESH_TIMEOUT_MS = 10000
+  # GE_OAUTH_FILE_CACHE_TTL_MS = 30000
+  # GE_OAUTH_BACKOFF_BASE_MS = 1000
+  # GE_OAUTH_BACKOFF_MAX_MS = 300000
+  # GE_OAUTH_INVALID_GRANT_RETRY_MS = 600000
+  # GE_OAUTH_REFRESH_LOCK_TTL_MS = 30000（Redis 跨副本刷新锁）
+  # GE_OAUTH_TOKEN_URL = https://oauth2.googleapis.com/token（测试用 mock 覆盖）
+  # token 端点流量复用既有 HTTPS_PROXY（集群内 egress-proxy 隧道），不需要改
+  # NO_PROXY，也不需要改 network-policies.yaml。
   # 反向代理链路上，nginx/ingress 会追加 X-Forwarded-For；把代理网段填进来
   # adapter 才信任该头。New API 与本服务同集群直连（不经过反代）时留空。
   ADAPTER_TRUSTED_PROXY_CIDRS: ""
@@ -93,6 +116,82 @@ stringData:
   # 3.6（另需用户批准），本 change 不删集群实值。见 README「egress 加固 runbook」。
   HTTPS_PROXY: "http://<PROXY_USER>:<PROXY_PASSWORD>@<PROXY_HOST>:<PROXY_PORT>"
 ---
+# GE OAuth 客户端凭据（ge-credential-lifecycle），与 assistant-adapter-secret 分离：
+# 轮换回写器的写权限（Role resourceNames）只落在本 Secret，缩小影响面。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: assistant-adapter-ge-oauth
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: assistant-adapter
+    app.kubernetes.io/part-of: jupiter
+  # 非密标签/注解样例（演示，现场按渠道与轮换状态维护；只存时间戳与状态，
+  # 不存任何令牌值）：
+  #   labels:
+  #     jupiter/channel: channel1
+  #   annotations:
+  #     jupiter/credential-status: active
+  #     jupiter/rotated-at: "2026-12-29T00:00:00Z"（轮换回写器维护）
+type: Opaque
+stringData:
+  # 三键全占位，禁止提交真实值。真实值灌入用 kubectl create secret generic
+  # assistant-adapter-ge-oauth --from-file=<三份 0600 文件>，不经 --literal、不经
+  # 命令行明文参数，文件用后删除。
+  # 注意：三键仍是占位符时不要把本段 apply 到已灌真实值的集群，apply 会用占位符
+  # 覆盖真实值。
+  # OAuth 客户端 ID（非密级，随 Secret 统一管理）。
+  client_id: "<GE_OAUTH_CLIENT_ID>"
+  # OAuth 客户端密钥（路线 A/B 必需）。
+  client_secret: "<GE_OAUTH_CLIENT_SECRET>"
+  # 长期刷新令牌（最高敏感级，轮换后由回写器 patch 本键）。
+  refresh_token: "<GE_OAUTH_REFRESH_TOKEN>"
+---
+# 仅 refresh_token 轮换回写需要调 Kubernetes API：对指定 Secret 做 get/update/patch。
+# 真机确认所选客户端不轮换 refresh_token 时，可省略下面的 Role 与 RoleBinding，并把
+# GE_OAUTH_ROTATION_WRITEBACK_ENABLED 置 false 关闭回写。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: assistant-adapter
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: assistant-adapter
+    app.kubernetes.io/part-of: jupiter
+---
+# 权限最小化：只授 Secret assistant-adapter-ge-oauth 的 get/update/patch；
+# 不授 list/watch，不授全量 Secret 读。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: assistant-adapter-ge-oauth-writer
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: assistant-adapter
+    app.kubernetes.io/part-of: jupiter
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "update", "patch"]
+    resourceNames: ["assistant-adapter-ge-oauth"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: assistant-adapter-ge-oauth-writer
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: assistant-adapter
+    app.kubernetes.io/part-of: jupiter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: assistant-adapter-ge-oauth-writer
+subjects:
+  - kind: ServiceAccount
+    name: assistant-adapter
+    namespace: <NAMESPACE>
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -117,8 +216,10 @@ spec:
         app.kubernetes.io/name: assistant-adapter
         app.kubernetes.io/part-of: jupiter
     spec:
-      # 不挂载 ServiceAccount token：本服务不调 Kubernetes API。
-      automountServiceAccountToken: false
+      serviceAccountName: assistant-adapter
+      # token 仅用于 refresh_token 轮换回写调 Kubernetes API（get/update/patch），
+      # Role resourceNames 限定单个 Secret assistant-adapter-ge-oauth，无全量权限。
+      automountServiceAccountToken: true
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -126,6 +227,13 @@ spec:
         # 只读根文件系统下，Fastify/Node 临时文件唯一落点是 /tmp。
         - name: tmp
           emptyDir: {}
+        # GE OAuth 凭据卷。optional 原因：迁移期先部署新镜像后建 Secret，缺失时
+        # 不阻塞启动，provider 回退静态 GE_BEARER_TOKEN；Secret 就位后 kubelet
+        # 周期同步把键文件补进挂载点，无需重启。
+        - name: ge-oauth-credentials
+          secret:
+            secretName: assistant-adapter-ge-oauth
+            optional: true
       containers:
         - name: assistant-adapter
           image: <REGISTRY>/<PROJECT>/assistant-adapter:<GIT_SHA>
@@ -158,6 +266,18 @@ spec:
                 configMapKeyRef:
                   name: assistant-adapter-config
                   key: GE_ASSISTANT_ID
+            # GE OAuth 凭据刷新（ge-credential-lifecycle）：目录与轮换回写开关，
+            # 取值含义见 ConfigMap 注释。
+            - name: GE_OAUTH_CREDENTIALS_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: GE_OAUTH_CREDENTIALS_DIR
+            - name: GE_OAUTH_ROTATION_WRITEBACK_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: GE_OAUTH_ROTATION_WRITEBACK_ENABLED
             - name: ADAPTER_TRUSTED_PROXY_CIDRS
               valueFrom:
                 configMapKeyRef:
@@ -206,6 +326,8 @@ spec:
                 secretKeyRef:
                   name: assistant-adapter-secret
                   key: ADAPTER_REDIS_URL
+            # 迁移回退保留：OAuth 凭据目录缺位时 provider 回退本静态令牌。续期与
+            # 回退步骤见 README「GE OAuth 凭据自动续期（ge-credential-lifecycle）」。
             - name: GE_BEARER_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -250,6 +372,10 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            # GE OAuth 凭据只读挂载；路径与 GE_OAUTH_CREDENTIALS_DIR 缺省一致。
+            - name: ge-oauth-credentials
+              mountPath: /etc/jupiter/ge-oauth
+              readOnly: true
 ---
 apiVersion: v1
 kind: Service
