@@ -306,7 +306,9 @@ describe('POST /ledger/v1/reconciliation/run quota_diff', () => {
     expect(row.report_type).toBe('quota_diff');
     expect(row.identity_id).toBe('agy-pool-001');
     expect(row.ledger_kind).toBe('weekly');
-    expect(row.model).toBe('agy-gemini-4-carbon');
+    // 身份级收敛（tasks 3.2）：model 列为 NULL，模型明细进 note
+    expect(row.model).toBeNull();
+    expect(row.note).toContain('models=agy-gemini-4-carbon:10000');
     // bigint 列以字符串往返，无精度损失
     expect(row.platform_value).toBe('10000');
     expect(row.official_value).toBe('12500');

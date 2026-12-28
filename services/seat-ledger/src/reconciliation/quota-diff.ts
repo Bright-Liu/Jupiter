@@ -1,16 +1,21 @@
 /**
- * 额度差异对账（task 12）。
+ * 额度差异对账（tasks 3.2 重写，#40 / design.md D9；原 task 12 实现按
+ * (identity_id, model) 分组比较，同身份多模型会把身份总量拆成多行，与
+ * 按身份发放的官方快照比较时产生虚高差额——已废弃该形态）。
  *
- * 对窗口内每个 (identity_id, ledger_kind, model) 分组，把平台侧聚合与官方
- * usage_snapshots 的同窗口最新快照比较：
- * - 平台侧：直查 attempts，计数语义与 shared/ledger-client 聚合（task 7）一致——
- *   daily 只统计 channel1、weekly 只统计 channel2、functional 为保留维度不过滤
- *   通道；时间归属用 coalesce(finished_at, started_at, received_at) 的半开区间
- *   [window_start, window_end)。
+ * 现语义：平台侧先按 (identity_id, model) 取明细（保留模型粒度做报告 note），
+ * 再由纯函数 convergeIdentityTotals 收敛为身份级总量（等价于 SQL 先
+ * GROUP BY identity_id 求和）；对窗口内每个 (identity_id, ledger_kind, metric)
+ * 产一行报告，model 列为 NULL，多模型明细写进 note（models=a:q1,b:q2）。
+ *
+ * - 平台侧：直查 attempts，计数语义与 shared/ledger-client 聚合一致——
+ *   daily 只统计 channel1 的 query_count、weekly 只统计 channel2 的
+ *   total_tokens、functional 两者；时间归属用 coalesce(finished_at,
+ *   started_at, received_at) 的半开区间 [window_start, window_end)。
  * - 官方侧：同 (identity_id, ledger_kind, window_start) 下 collected_at 最大的
  *   快照；daily 取 used_queries、weekly 取 used_tokens、functional 各取一行。
  * - official 缺失（无快照或所需列为 NULL）→ 不产出行，防止把「拿不到官方数」
- *   误报成差异。
+ *   误报成差异（防误报红线不变）。
  * - |diff| / max(official, 1) * 100 > threshold → flagged，否则 ok。
  *
  * 红线：本模块对 attempts 只读，不写任何身份状态数据，也不建立任何到 New API
@@ -75,39 +80,74 @@ export interface QuotaDiffParams {
   thresholdPct: number;
 }
 
-/** attempts 的时间归属表达式，与 task 7 聚合与 task 9 查询窗口一致。 */
+/** attempts 的时间归属表达式，与聚合（tasks 3.1）与查询窗口一致。 */
 const EFFECTIVE_TIME_SQL = 'coalesce(finished_at, started_at, received_at)';
 
-/** 账种 → attempts 的通道过滤：与 task 7 两张聚合表的口径一致。 */
+/** 账种 → attempts 的通道过滤：与两张聚合表的口径一致。 */
 const CHANNEL_BY_KIND: Partial<Record<LedgerKind, string>> = {
   daily: 'channel1',
   weekly: 'channel2',
   // functional 是保留维度：不过滤通道，两个通道的用量都参与比较
 };
 
-/** 平台侧聚合输出列（query_count 按次计量、total_tokens 通道二口径求和）。 */
-const PLATFORM_AGGREGATE_SQL =
+/**
+ * 平台侧按 (identity_id, model) 的明细聚合（身份级收敛的输入）。
+ * 先取模型粒度是为了把「每个模型各贡献多少」写进报告 note，总量在
+ * convergeIdentityTotals 收敛；查询_count 按次计量、total_tokens 通道二口径求和。
+ */
+const PLATFORM_MODEL_DETAIL_SQL =
   `SELECT identity_id, model, ` +
   `count(*) FILTER (WHERE channel = 'channel1' AND status <> 'started')::bigint AS query_count, ` +
   `COALESCE(sum(total_tokens), 0)::text AS total_tokens ` +
   `FROM attempts ` +
   `WHERE ${EFFECTIVE_TIME_SQL} >= $1 AND ${EFFECTIVE_TIME_SQL} < $2`;
 
-interface PlatformAggregateRow {
+/** PLATFORM_MODEL_DETAIL_SQL 的一行（pg bigint 列以字符串返回）。 */
+export interface PlatformModelDetailRow {
   identity_id: string;
   model: string;
   query_count: string;
   total_tokens: string;
 }
 
-interface OfficialSnapshotRow {
+/** 身份级收敛结果：总量（比较用）与按模型明细（报告 note 用）。 */
+export interface IdentityConvergence {
   identity_id: string;
-  used_queries: string | null;
-  used_tokens: string | null;
+  query_count: number;
+  total_tokens: number;
+  /** 按模型明细，model 升序。 */
+  models: Array<{ model: string; query_count: number; total_tokens: number }>;
+}
+
+/**
+ * 把按 (identity_id, model) 的明细收敛为身份级总量（D9 纯函数）。
+ * 等价于 SQL 先 GROUP BY identity_id 求和；identity_id 升序、models 升序，
+ * 保证报告行序确定性。
+ */
+export function convergeIdentityTotals(rows: PlatformModelDetailRow[]): IdentityConvergence[] {
+  const byIdentity = new Map<string, IdentityConvergence>();
+  for (const row of rows) {
+    let entry = byIdentity.get(row.identity_id);
+    if (entry === undefined) {
+      entry = { identity_id: row.identity_id, query_count: 0, total_tokens: 0, models: [] };
+      byIdentity.set(row.identity_id, entry);
+    }
+    const queryCount = Number(row.query_count);
+    const totalTokens = Number(row.total_tokens);
+    entry.query_count += queryCount;
+    entry.total_tokens += totalTokens;
+    entry.models.push({ model: row.model, query_count: queryCount, total_tokens: totalTokens });
+  }
+  for (const entry of byIdentity.values()) {
+    entry.models.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
+  }
+  return [...byIdentity.values()].sort((a, b) =>
+    a.identity_id < b.identity_id ? -1 : a.identity_id > b.identity_id ? 1 : 0,
+  );
 }
 
 /** 差额是否超阈值：|diff| / max(official, 1) * 100 > threshold。 */
-function exceedsThreshold(diff: number, official: number, thresholdPct: number): boolean {
+export function exceedsThreshold(diff: number, official: number, thresholdPct: number): boolean {
   return (Math.abs(diff) / Math.max(official, 1)) * 100 > thresholdPct;
 }
 
@@ -116,9 +156,23 @@ function toNumberOrNull(value: string | null): number | null {
   return value === null ? null : Number(value);
 }
 
+/** 该 metric 的按模型明细串：models=a:12,b:34（值取该 metric 对应口径）。 */
+function modelDetailNote(convergence: IdentityConvergence, metric: string): string {
+  const valueFor = (detail: IdentityConvergence['models'][number]): number =>
+    metric === 'query_count' ? detail.query_count : detail.total_tokens;
+  return `models=${convergence.models.map((detail) => `${detail.model}:${valueFor(detail)}`).join(',')}`;
+}
+
+interface OfficialSnapshotRow {
+  identity_id: string;
+  used_queries: string | null;
+  used_tokens: string | null;
+}
+
 /**
  * 执行额度差异对账：产出并持久化 quota_diff 报告行，返回插入的行。
  * 只读 attempts 与 usage_snapshots；写仅限 reconciliation_reports。
+ * 报告粒度为每 (identity_id, ledger_kind, metric) 一行；多模型明细进 note。
  */
 export async function runQuotaDiff(
   runner: TransactionRunner,
@@ -132,10 +186,12 @@ export async function runQuotaDiff(
       ? [params.windowStart, params.windowEnd, channel]
       : [params.windowStart, params.windowEnd];
   const platformResult = await runner.query(
-    `${PLATFORM_AGGREGATE_SQL}${channelCondition} GROUP BY identity_id, model ORDER BY identity_id, model`,
+    `${PLATFORM_MODEL_DETAIL_SQL}${channelCondition} ORDER BY identity_id, model`,
     platformParams
   );
-  const platformRows = platformResult.rows as PlatformAggregateRow[];
+  const convergences = convergeIdentityTotals(
+    platformResult.rows as unknown as PlatformModelDetailRow[]
+  );
 
   // 官方侧：同 (identity, ledger_kind, window_start) 取 collected_at 最大的一条
   const officialResult = await runner.query(
@@ -149,22 +205,20 @@ export async function runQuotaDiff(
   );
 
   const rows: ReconciliationReportRow[] = [];
-  for (const platform of platformRows) {
-    const official = officialByIdentity.get(platform.identity_id);
+  for (const convergence of convergences) {
+    const official = officialByIdentity.get(convergence.identity_id);
     if (official === undefined) continue; // 官方缺失不产出行（防误报）
 
-    const queryCount = Number(platform.query_count);
-    const totalTokens = Number(platform.total_tokens);
-    // 每个分组比较的 (metric 名, 平台值, 官方值)：daily 只比 query_count、
+    // 每个身份比较的 (metric 名, 平台值, 官方值)：daily 只比 query_count、
     // weekly 只比 total_tokens、functional 两者各产一行
     const comparisons: Array<{ metric: string; platform: number; official: number | null }> =
       params.ledgerKind === 'daily'
-        ? [{ metric: 'query_count', platform: queryCount, official: toNumberOrNull(official.used_queries) }]
+        ? [{ metric: 'query_count', platform: convergence.query_count, official: toNumberOrNull(official.used_queries) }]
         : params.ledgerKind === 'weekly'
-          ? [{ metric: 'total_tokens', platform: totalTokens, official: toNumberOrNull(official.used_tokens) }]
+          ? [{ metric: 'total_tokens', platform: convergence.total_tokens, official: toNumberOrNull(official.used_tokens) }]
           : [
-              { metric: 'query_count', platform: queryCount, official: toNumberOrNull(official.used_queries) },
-              { metric: 'total_tokens', platform: totalTokens, official: toNumberOrNull(official.used_tokens) },
+              { metric: 'query_count', platform: convergence.query_count, official: toNumberOrNull(official.used_queries) },
+              { metric: 'total_tokens', platform: convergence.total_tokens, official: toNumberOrNull(official.used_tokens) },
             ];
 
     for (const comparison of comparisons) {
@@ -179,12 +233,11 @@ export async function runQuotaDiff(
         `INSERT INTO reconciliation_reports
            (report_type, identity_id, ledger_kind, channel, model, window_start, window_end,
             platform_value, official_value, diff_value, threshold_pct, status, note)
-         VALUES ('quota_diff', $1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         VALUES ('quota_diff', $1, $2, NULL, NULL, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING ${REPORT_PROJECTION_SQL}`,
         [
-          platform.identity_id,
+          convergence.identity_id,
           params.ledgerKind,
-          platform.model,
           params.windowStart,
           params.windowEnd,
           comparison.platform,
@@ -193,7 +246,7 @@ export async function runQuotaDiff(
           params.thresholdPct,
           status,
           `额度差异对账（${comparison.metric}）：平台聚合 vs 同窗口最新官方快照，` +
-            `差额百分比阈值 ${params.thresholdPct}%`,
+            `差额百分比阈值 ${params.thresholdPct}%；${modelDetailNote(convergence, comparison.metric)}`,
         ]
       );
       const row = (inserted.rows as ReconciliationReportRow[])[0];
