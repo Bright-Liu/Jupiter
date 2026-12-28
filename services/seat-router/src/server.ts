@@ -367,7 +367,6 @@ function assembleDispatchStack(deps: {
    * 用结构类型而非具体类：装配层只依赖 recordExcluded 一个方法。
    */
   capacityMetrics?: { recordExcluded(count: number): void };
->>>>>>> bfca8a5 (feat(seat-router): 排空选择器接入派发链与 CAPACITY_DRAIN_GATE_ENABLED 开关（#32 组2b）)
 }): {
   chat: InferenceRouteDeps['dispatch'];
   messages: InferenceRouteDeps['anthropicDispatch'];
