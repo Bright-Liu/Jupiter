@@ -292,7 +292,9 @@ rl.on('line', async (line) => {
       .filter((p) => p.type === 'text')
       .map((p) => p.text)
       .join('\n');
-    const imagePart = prompt.find((p) => p.type === 'image');
+    // add-multimodal-image-input tasks 2.7：收集全部 image parts（数量/MIME/顺序索引）。
+    const imageParts = prompt.filter((p) => p.type === 'image');
+    const imagePart = imageParts[0];
 
     // 慢流场景不吃默认前导（usage_update + thought）：首个可见分片必须推迟到 300ms，
     // 让 agy-shell 的「内容前 200/超时/取消」窗口可测。
@@ -855,7 +857,10 @@ rl.on('line', async (line) => {
       return;
     } else {
       appendFakeDbStep(sessionId, 14, 3, Buffer.from(textJoined, 'utf8'));
-      const imgTag = imagePart ? ` [img:${imagePart.mimeType}:${imagePart.data.length}]` : '';
+      const imgTags = imageParts
+        .map((p, i) => `[img:${i}:${p.mimeType}:${p.data.length}]`)
+        .join(' ');
+      const imgTag = imgTags === '' ? '' : ` ${imgTags}`;
       const dbText = (sess.dbSteps ?? [])
         .map((r) => (r.step_payload ? Buffer.from(r.step_payload).toString('utf8') : ''))
         .join('\n');

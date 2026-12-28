@@ -318,7 +318,10 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       }
     }
     // modality_counts（tasks 2.6）：校验全过后按请求构造一次，end 事件与指标共用。
-    const requestModalityCounts = buildRequestModalityCounts(parsed);
+    // 台账只吃聚合桶（契约 ModalityCounts），perImage 仅供指标逐张计数。
+    const stats = buildRequestModalityCounts(parsed);
+    const requestModalityCounts =
+      stats === undefined ? undefined : { images: stats.images, image_format_buckets: stats.image_format_buckets, image_size_buckets: stats.image_size_buckets };
 
     try {
       breaker.check();
@@ -420,8 +423,8 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       // 多模态逐张计数（add-multimodal-image-input tasks 2.6，design D7）：
       // label 全部来自有界枚举（channel/format/size_bucket/result/reason），
       // 拒绝路径的计数由校验分支自行以 result=rejected + reason 记录。
-      if (requestModalityCounts !== undefined) {
-        for (const image of requestModalityCounts.perImage) {
+      if (stats !== undefined) {
+        for (const image of stats.perImage) {
           metrics.counter('jupiter_multimodal_images_total', {
             channel: 'channel2',
             format: image.format,

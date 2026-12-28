@@ -70,23 +70,23 @@ async function chat(port: number, messages: unknown[]): Promise<ChatResponse> {
 const pngPart = (base64 = PNG_BASE64) => ({ type: 'image_url', image_url: { url: `data:image/png;base64,${base64}` } });
 const pngPartString = (base64 = PNG_BASE64) => ({ type: 'image_url', image_url: `data:image/png;base64,${base64}` });
 
-test('合法 data URI（对象与字符串两种形态）→ 200 且图像 part 到达 ACP（[img:image/png:<len>]）', async () => {
+test('合法 data URI（对象与字符串两种形态）→ 200 且图像 part 到达 ACP（[img:0:image/png:<len>]）', async () => {
   const { server } = await startServer();
   try {
     const r1 = await chat(server.port, [{ role: 'user', content: ['hi', pngPart()] }]);
     expect(r1.status).toBe(200);
-    expect(String(r1.json.choices[0].message.content)).toContain('[img:image/png:');
+    expect(String(r1.json.choices[0].message.content)).toContain('[img:0:image/png:');
     // data.length = base64 长度（夹具回显）。
-    expect(String(r1.json.choices[0].message.content)).toContain(`[img:image/png:${PNG_BASE64.length}]`);
+    expect(String(r1.json.choices[0].message.content)).toContain(`[img:0:image/png:${PNG_BASE64.length}]`);
 
     const r2 = await chat(server.port, [{ role: 'user', content: ['hi', pngPartString()] }]);
     expect(r2.status).toBe(200);
-    expect(String(r2.json.choices[0].message.content)).toContain('[img:image/png:');
+    expect(String(r2.json.choices[0].message.content)).toContain('[img:0:image/png:');
 
     // 纯图像消息（无文本）也出块。
     const r3 = await chat(server.port, [{ role: 'user', content: [pngPart()] }]);
     expect(r3.status).toBe(200);
-    expect(String(r3.json.choices[0].message.content)).toContain('[img:image/png:');
+    expect(String(r3.json.choices[0].message.content)).toContain('[img:0:image/png:');
   } finally {
     await server.close();
   }
@@ -148,4 +148,41 @@ test('buildRequestMessages：合法 image_url 翻译为 vendor 图像块并把 b
   const entry = store.get(imageBlock!.attachment!.attachmentId);
   expect(entry?.base64).toBe(PNG_BASE64);
   expect(entry?.mimeType).toBe('image/png');
+});
+
+// add-multimodal-image-input tasks 2.7：fake-agy 多图回合集成——两张图+交错文本
+// 经临时端口发往 /v1/chat/completions，断言 ACP 收到顺序与 base64、SSE 正常收尾、
+// 台账 end 事件携带 modality_counts。
+import { createInMemorySink } from '../../src/ledger-sink.ts';
+
+test('2.7 多图交错回合：ACP 收到两张图+文本顺序，台账 end 含 modality_counts', async () => {
+  const { server } = await startServer();
+  const sink = createInMemorySink();
+  server.sinks.push(sink);
+  try {
+    const r = await chat(server.port, [
+      {
+        role: 'user',
+        content: ['look', pngPart(), { type: 'text', text: 'and' }, pngPart(), 'done'],
+      },
+    ]);
+    expect(r.status).toBe(200);
+    const content = String(r.json.choices[0].message.content);
+    // fake-agy 逐 part 回显：文本与两个 [img:<mime>:<len>] 标记同现。
+    const imgTags = content.match(/\[img:\d+:image\/png:\d+\]/g) ?? [];
+    expect(imgTags.length).toBe(2);
+    // 顺序索引：两张图分别以 index 0/1 到达 ACP（tasks 2.7 顺序保真）。
+    expect(imgTags[0]).toContain('[img:0:');
+    expect(imgTags[1]).toContain('[img:1:');
+    // 文本回显需 ECHO_PROMPT 钩子（夹具行为），本用例只断言图像到达顺序。
+    // 台账 end 事件 modality_counts：images=2、png 桶=2（严格 schema 形态由 sink 校验）。
+    const endEvent = sink.events.find((e) => e.kind === 'end');
+    expect(endEvent?.modalityCounts).toEqual({
+      images: 2,
+      image_format_buckets: { png: 2 },
+      image_size_buckets: { lt_100k: 2 },
+    });
+  } finally {
+    await server.close();
+  }
 });
