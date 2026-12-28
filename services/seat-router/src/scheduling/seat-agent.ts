@@ -1,11 +1,18 @@
 /**
- * seat-agent 客户端端口与 fake 实现（tasks.md 2.3 前半）。
+ * seat-agent 客户端端口与 fake 实现（tasks.md 2.3 前半；内容面扩展归 add-seat-dispatch 1.1）。
  *
  * 端口（SeatAgentClient）把「把一个回合派发到上游坐席」抽象成两个动作：
  * - dispatch：发起一次派发，返回结果 union——成功带 attemptRef 与 upstreamSessionId；
  *   失败带三选一 outcome（client_cancelled / timeout / upstream_error）与 retryable。
  * - cancel：对仍在挂起中的派发放弃等待并让它以 client_cancelled 结束；对已结束的
  *   引用是 no-op（尽力而为的清理动作，不抛错）。
+ *
+ * 内容面（add-seat-dispatch）：dispatch 语义保持「回合终态才 resolve」——上游内容字节
+ * 经 req.sink 在回合进行中逐段写出（响应头先经 onHeaders），dispatch 的 resolve/reject
+ * 仍只表达回合终态。这样 DispatchService 的超时竞速、租约释放与粘滞落库时序完全不变：
+ * 流式中途的取消/超时同样走既有 client_cancelled / timeout 收尾。成功分支的
+ * upstreamSessionId 允许 null：上游未回传会话标识时以 null 落粘滞绑定（会话连续性由
+ * 调度侧 session_key 确定性派生保证，不依赖上游回传）。
  *
  * 本文件零 Redis/PG 依赖，只有端口类型与 FakeSeatAgent；DispatchService（Task 6）
  * 与双副本测试（Task 12）把 FakeSeatAgent 作为注入桩，用脚本表达每次 dispatch 的
@@ -20,18 +27,54 @@ export interface SeatDispatchRequest {
   attemptId: string;
   /** 粘滞重绑定时携带的原上游会话标识；新会话为 null/undefined。 */
   upstreamSessionId?: string | null;
+  /**
+   * 调度侧会话摘要（SchedulingSessionKey.sessionDigest）：上游未回传会话标识时的
+   * session_key 兜底值。同一会话两次传入恒等（SHA-256 摘要），上游据它派生稳定会话。
+   */
+  sessionKey?: string;
   /** 取消信号：已 abort 时 dispatch 不再发起派发，立即返回 client_cancelled。 */
   signal?: AbortSignal;
+  /** OpenAI 请求面消息（chat completions messages 数组），转发给 seat-agent。 */
+  messages?: unknown;
+  /** OpenAI 流式开关：true 时上游按 SSE 回程；缺省按非流式。 */
+  stream?: boolean;
+  /**
+   * 内容回程 sink：上游响应头与内容字节的唯一出口。真实客户端在收到上游响应头时调
+   * onHeaders（恰一次），随后逐段 write、终态时 end；非 2xx 响应不进 sink（走失败
+   * 分支，调用方组装结构化错误）。调度侧（DispatchService/FakeSeatAgent）不感知 sink。
+   */
+  sink?: RoundContentSink;
+}
+
+/** 上游响应头信息：onHeaders 的载荷。status 恒为 2xx（非 2xx 不进 sink）。 */
+export interface RoundContentHeaders {
+  status: number;
+  /** 上游 content-type（SSE 为 text/event-stream）；缺失时调用方按响应体性质兜底。 */
+  contentType: string | null;
+  /** 上游会话标识（如 x-agy-session 响应头）；上游未回传为 null。 */
+  upstreamSessionId: string | null;
+}
+
+/** 内容回程 sink：调度派发把上游内容字节回传调用方的最小通道。 */
+export interface RoundContentSink {
+  /** 上游响应头到达（每回合恰一次，仅 2xx）；调用方此刻完成回程响应头写出发。 */
+  onHeaders(info: RoundContentHeaders): void;
+  /** 逐段写出上游内容字节（顺序与上游一致）。 */
+  write(chunk: Uint8Array): void;
+  /** 上游内容自然结束。取消/超时/流中断的截断收尾由调用方按终态处理。 */
+  end(): void;
 }
 
 /** 派发结果 union：成功带 attemptRef 与上游会话标识；失败按 outcome 三分类并给出可否重试。 */
 export type SeatDispatchResult =
-  | { ok: true; attemptRef: string; upstreamSessionId: string }
+  | { ok: true; attemptRef: string; upstreamSessionId: string | null }
   | {
       ok: false;
       outcome: 'client_cancelled' | 'timeout' | 'upstream_error';
       errorClass?: string;
       httpStatus?: number;
+      /** 上游错误文本（截断后），供错误分类器做模式匹配；不进调用方响应体。 */
+      message?: string;
       retryable: boolean;
     };
 
@@ -42,7 +85,7 @@ export interface SeatAgentClient {
 }
 
 /** client_cancelled 结果的唯一定义处：cancel 与 signal 两条取消路径共用同一逐字值。 */
-const CLIENT_CANCELLED_RESULT: SeatDispatchResult = Object.freeze({
+export const CLIENT_CANCELLED_RESULT: SeatDispatchResult = Object.freeze({
   ok: false,
   outcome: 'client_cancelled',
   retryable: false,

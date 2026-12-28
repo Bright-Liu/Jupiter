@@ -13,6 +13,21 @@ export interface AppConfig {
   slotCapacityPods: Record<string, number>;
   port: number;
   nodeEnv?: string;
+  /**
+   * seat-agent 服务基址（SEAT_AGENT_URL）。与 seatAgentToken 同时配置时启用
+   * `/v1/chat/completions` 真实分发；任一缺省该路由按 501 占位运行（部署/回滚开关在装配层）。
+   */
+  seatAgentUrl?: string;
+  /** seat-agent 服务间 Bearer 令牌（SEAT_AGENT_SERVICE_TOKEN，Secret 注入）。 */
+  seatAgentToken?: string;
+  /** 本地回合超时（DISPATCH_ROUND_TIMEOUT_MS）；缺省 90 秒，须小于并发租约 TTL。 */
+  dispatchRoundTimeoutMs: number;
+  /**
+   * 本副本标识（POD_ID，缺省 HOSTNAME）：DispatchService 写身份状态 busy 时的 pod 值，
+   * 与 SLOT_CAPACITY_PODS 的 pod 名段同口径。缺省（两者都无）时派发栈不装配，
+   * `/v1/chat/completions` 维持 501 占位。
+   */
+  podId?: string;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -84,7 +99,14 @@ const EnvSchema = z.object({
   SLOT_CAPACITY_PODS: z.string().optional(),
   PORT: z.coerce.number().int().positive().optional(),
   NODE_ENV: z.string().optional(),
+  SEAT_AGENT_URL: z.string().trim().min(1).optional(),
+  SEAT_AGENT_SERVICE_TOKEN: z.string().trim().min(1).optional(),
+  DISPATCH_ROUND_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  POD_ID: z.string().trim().min(1).optional(),
 });
+
+/** 本地回合超时缺省值（毫秒）：须小于 DEFAULT_LEASE_TTL_MS（并发租约 TTL 120 秒）。 */
+export const DEFAULT_DISPATCH_ROUND_TIMEOUT_MS = 90_000;
 
 /**
  * 从进程环境加载并校验配置。
@@ -124,5 +146,16 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     slotCapacityPods: parseSlotCapacityPods(values.SLOT_CAPACITY_PODS),
     port: values.PORT ?? 3000,
     nodeEnv: values.NODE_ENV,
+    seatAgentUrl: values.SEAT_AGENT_URL,
+    seatAgentToken: values.SEAT_AGENT_SERVICE_TOKEN,
+    dispatchRoundTimeoutMs: values.DISPATCH_ROUND_TIMEOUT_MS ?? DEFAULT_DISPATCH_ROUND_TIMEOUT_MS,
+    podId: values.POD_ID ?? normalizeHostnamePodId(env.HOSTNAME),
   };
+}
+
+/** HOSTNAME → podId 兜底：空白串视为未配置（k8s 下 HOSTNAME 即 Pod 名）。 */
+function normalizeHostnamePodId(hostname: string | undefined): string | undefined {
+  if (typeof hostname !== 'string') return undefined;
+  const trimmed = hostname.trim();
+  return trimmed === '' ? undefined : trimmed;
 }

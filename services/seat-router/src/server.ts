@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 
 import type { FastifyInstance } from 'fastify';
+import { type Redis } from 'ioredis';
 import type { Pool } from 'pg';
 
 import { createAdmissionRedis } from './admission/redis.js';
@@ -10,7 +11,7 @@ import { RpmLimiter } from './admission/rpm-limiter.js';
 import { registerAdminRoutes } from './admin/routes.js';
 import { registerSchedulingAdminRoutes } from './admin/scheduling-routes.js';
 import { AuditRepository } from './audit/audit-repository.js';
-import { registerInferenceRoutes, buildApp } from './app.js';
+import { registerInferenceRoutes, buildApp, type InferenceRouteDeps } from './app.js';
 import { createCallerAuthHook } from './auth/caller-auth.js';
 import { registerCapacityAdminRoutes } from './capacity/capacity-routes.js';
 import { CallerRepository } from './callers/caller-repository.js';
@@ -21,7 +22,22 @@ import { closeDb, createDb } from './db/client.js';
 import type { HealthCheckers } from './health/routes.js';
 import { ServiceMetrics } from './observability/metrics.js';
 import { createPinoLogger } from './observability/redact.js';
+import {
+  createChatCompletionsHandler,
+  createUpstreamFaultDisposition,
+} from './routes/chat-dispatch.js';
 import { registerModelsRoutes } from './routes/models.js';
+import { CandidateSelector } from './scheduling/candidate-selector.js';
+import { DispatchService } from './scheduling/dispatch-service.js';
+import { IdentityFaultRepository, SchedulingBreakerStore } from './scheduling/breaker-store.js';
+import { FaultHandler } from './scheduling/fault-handler.js';
+import { IdentityRepository } from './scheduling/identity-repository.js';
+import { IdentityStateStore } from './scheduling/identity-state-store.js';
+import { ModelBlockStore } from './scheduling/model-block-store.js';
+import { PolicyRepository } from './scheduling/policy-repository.js';
+import { SchedulingEventRepository } from './scheduling/scheduling-event-repository.js';
+import { HttpSeatAgent } from './scheduling/seat-agent-http.js';
+import { StickyManager } from './scheduling/sticky-manager.js';
 
 /**
  * 服务入口：启动即校验配置，缺配置直接拒绝启动（配置错误消息不含任何变量值）。
@@ -55,6 +71,8 @@ export interface ShutdownComponents {
   admissionRedis: ShutdownRedis;
   /** 容量管理面专用 Redis（一 store 一连接装配约定的第二条连接）。 */
   capacityRedis: ShutdownRedis;
+  /** 通道二派发栈专属 Redis（IdentityStateStore 独占，add-seat-dispatch）；未装配派发时缺省。 */
+  schedulingRedis?: ShutdownRedis;
   pool: Pool;
   logger: ShutdownLogger;
 }
@@ -80,6 +98,9 @@ export function createShutdownRunner(components: ShutdownComponents): () => Prom
     await components.app.close();
     await closeRedisGracefully(components.admissionRedis, components.logger);
     await closeRedisGracefully(components.capacityRedis, components.logger);
+    if (components.schedulingRedis !== undefined) {
+      await closeRedisGracefully(components.schedulingRedis, components.logger);
+    }
     await closeDb(components.pool);
   };
   return runShutdown;
@@ -178,9 +199,26 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
   // 并在同一释放路径维护 caller 并发仪表（jupiter_caller_concurrent_rounds）。
   attachLeaseReleaseHooks(app, concurrency, metrics);
   registerModelsRoutes(app, { callerAuth, rpmLimiter });
-  // 推理路由：完整准入链（caller auth → model auth → RPM → 并发租约），准入后 501 占位。
+  // 通道二派发栈（add-seat-dispatch）：SEAT_AGENT_URL / SEAT_AGENT_SERVICE_TOKEN / POD_ID
+  // 三者齐备才装配；任一缺省 `/v1/chat/completions` 维持 501 占位（部署顺序与回滚开关落在装配层）。
+  let dispatchHandler: InferenceRouteDeps['dispatch'] | undefined;
+  let schedulingRedis: ShutdownRedis | undefined;
+  if (config.seatAgentUrl !== undefined && config.seatAgentToken !== undefined && config.podId !== undefined) {
+    const dispatchRedis = createAdmissionRedis(config.redisUrl, logger);
+    schedulingRedis = dispatchRedis;
+    dispatchHandler = assembleDispatchStack({
+      pool,
+      redis: dispatchRedis,
+      seatAgentUrl: config.seatAgentUrl,
+      seatAgentToken: config.seatAgentToken,
+      podId: config.podId,
+      roundTimeoutMs: config.dispatchRoundTimeoutMs,
+    });
+  }
+  // 推理路由：完整准入链（caller auth → model auth → RPM → 并发租约），准入后按装配走真实分发或 501 占位。
   registerInferenceRoutes(app, {
     admission: createAdmissionHook({ callerAuth, rpmLimiter, concurrency, metrics }),
+    dispatch: dispatchHandler,
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
 
@@ -188,10 +226,90 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
     app,
     admissionRedis: redis,
     capacityRedis,
+    schedulingRedis,
     pool,
     logger,
   });
   registerShutdownSignals(runShutdown);
+}
+
+/**
+ * 通道二派发栈装配（add-seat-dispatch）：调度侧 DispatchService 全依赖 + FaultHandler
+ * 故障处置 + HTTP 真实客户端，产出 chat completions 处理器。
+ *
+ * 连接纪律：IdentityStateStore 独占本栈专属 Redis 连接（一 store 一连接装配约定，与
+ * capacity 的第三条连接同款）；PG 仓库共享连接池。健康 Pod 集合 v1 由身份状态扫描派生
+ * （warm_idle/busy 上的 distinct pod）：单池节点试点下冷池自然可用（无状态即规则 9 不触发）；
+ * 死节点残留 busy 的误判窗口由上游失败处置兜住，权威健康判定归 E4/E7 容量波扩展。
+ */
+function assembleDispatchStack(deps: {
+  pool: Pool;
+  /** 本栈专属 ioredis 连接（IdentityStateStore 独占）；关停由调用方纳入序列。 */
+  redis: Redis;
+  seatAgentUrl: string;
+  seatAgentToken: string;
+  podId: string;
+  roundTimeoutMs: number;
+}): InferenceRouteDeps['dispatch'] {
+  const identityRepository = new IdentityRepository(deps.pool);
+  const dispatchStore = new IdentityStateStore({ redis: deps.redis });
+  const schedulingEvents = new SchedulingEventRepository(deps.pool);
+  const breakerStore = new SchedulingBreakerStore(deps.pool);
+  const faultRepository = new IdentityFaultRepository(deps.pool);
+  const modelBlockStore = new ModelBlockStore(deps.pool);
+  const policyRepository = new PolicyRepository(deps.pool);
+
+  const faultHandler = new FaultHandler({
+    identities: identityRepository,
+    store: dispatchStore,
+    events: schedulingEvents,
+    faults: faultRepository,
+    breakers: breakerStore,
+    modelBlocks: modelBlockStore,
+  });
+
+  const deriveHealthyPods = async (): Promise<ReadonlySet<string>> => {
+    const records = await identityRepository.list();
+    const pods = new Set<string>();
+    for (const record of records) {
+      const entry = await dispatchStore.getState(record.identityId);
+      if (
+        entry !== null &&
+        (entry.state === 'warm_idle' || entry.state === 'busy') &&
+        entry.pod !== null
+      ) {
+        pods.add(entry.pod);
+      }
+    }
+    return pods;
+  };
+
+  const selector = new CandidateSelector({
+    identities: identityRepository,
+    store: dispatchStore,
+    breakers: breakerStore,
+    modelBlocks: modelBlockStore,
+    healthyPods: deriveHealthyPods,
+  });
+  const sticky = new StickyManager({ store: dispatchStore, events: schedulingEvents });
+  const agent = new HttpSeatAgent({
+    baseUrl: deps.seatAgentUrl,
+    token: deps.seatAgentToken,
+  });
+  const dispatchService = new DispatchService({
+    sticky,
+    selector,
+    store: dispatchStore,
+    identities: identityRepository,
+    events: schedulingEvents,
+    agent,
+    podId: deps.podId,
+    onUpstreamError: createUpstreamFaultDisposition({ handler: faultHandler, policy: policyRepository }),
+  });
+  return createChatCompletionsHandler({
+    dispatch: dispatchService,
+    roundTimeoutMs: deps.roundTimeoutMs,
+  });
 }
 
 // 入口守卫：只有 node dist/server.js 直接运行本文件时才启动服务；被单测 import 时

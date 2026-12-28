@@ -15,6 +15,9 @@ const EXPECTED_STATUS_BY_CODE: Readonly<Record<AppErrorCode, number>> = {
   caller_concurrency_limit_exceeded: 429,
   admission_store_unavailable: 503,
   model_dispatch_not_implemented: 501,
+  model_dispatch_unavailable: 503,
+  model_dispatch_upstream_error: 502,
+  model_dispatch_timeout: 504,
   internal_error: 500,
 };
 

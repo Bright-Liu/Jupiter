@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 
-import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
+import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { errorHandler } from '@jupiter/admission';
 import type { AdmissionHook } from './admission/pipeline.js';
@@ -56,7 +56,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   return app;
 }
 
-/** 一期承接的推理路由（design §4：生产 handler 由后续 change 提供）。 */
+/** 一期承接的推理路由（design §4）。chat completions 由 add-seat-dispatch 接真实分发。 */
 export const INFERENCE_ROUTE_PATHS: readonly string[] = [
   '/v1/chat/completions',
   '/v1/responses',
@@ -66,21 +66,33 @@ export const INFERENCE_ROUTE_PATHS: readonly string[] = [
 export interface InferenceRouteDeps {
   /** 完整准入 preHandler（pipeline.ts：caller auth → model auth → RPM → 并发租约）。 */
   admission: AdmissionHook;
+  /**
+   * chat completions 真实分发处理器（routes/chat-dispatch.ts 工厂产物）。
+   * 缺省时该路径维持 501 占位——seat-agent 连接配置（SEAT_AGENT_URL/TOKEN）未装配的
+   * 部署态按占位运行，回滚开关与灰度顺序都落在装配层（server.ts）。
+   * `/v1/responses`、`/v1/messages` 恒为 501 占位（本 change 不接线）。
+   */
+  dispatch?: (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply | void>;
+}
+
+/** 501 占位 handler（brief Task 7 Step 4）：通过完整准入链后明确拒绝，绝不伪造成功。 */
+function placeholderHandler(): () => Promise<never> {
+  return async () => {
+    throw new AppError('model dispatch is not implemented yet', {
+      code: 'model_dispatch_not_implemented',
+    });
+  };
 }
 
 /**
- * 注册推理路由的 501 占位 handler（brief Task 7 Step 4）。
- *
- * 通过完整准入链（含并发租约建立）后，明确返回 501 `model_dispatch_not_implemented`，
- * 绝不伪造模型成功响应；租约由生命周期钩子在响应结束时释放（onResponse/onError）。
- * 501 错误码已在 errors.ts 注册表（Task 1），非 429/503 故不携带 Retry-After。
+ * 注册推理路由：chat completions 装配了分发处理器时走真实分发，否则 501 占位；
+ * 其余两个推理入口恒为占位。租约由生命周期钩子在响应结束时释放（onResponse/onError）。
  */
 export function registerInferenceRoutes(app: FastifyInstance, deps: InferenceRouteDeps): void {
+  const placeholder = placeholderHandler();
   for (const path of INFERENCE_ROUTE_PATHS) {
-    app.post(path, { preHandler: deps.admission }, async () => {
-      throw new AppError('model dispatch is not implemented yet', {
-        code: 'model_dispatch_not_implemented',
-      });
-    });
+    const isChatCompletions = path === '/v1/chat/completions';
+    const handler = isChatCompletions && deps.dispatch !== undefined ? deps.dispatch : placeholder;
+    app.post(path, { preHandler: deps.admission }, handler);
   }
 }

@@ -19,6 +19,9 @@ const EXPECTED_STATUS_BY_CODE: Readonly<Record<AppErrorCode, number>> = {
   caller_concurrency_limit_exceeded: 429,
   admission_store_unavailable: 503,
   model_dispatch_not_implemented: 501,
+  model_dispatch_unavailable: 503,
+  model_dispatch_upstream_error: 502,
+  model_dispatch_timeout: 504,
   internal_error: 500,
 };
 
@@ -27,6 +30,7 @@ const CODES_REQUIRING_RETRY_AFTER: ReadonlySet<AppErrorCode> = new Set([
   'caller_rpm_limit_exceeded',
   'caller_concurrency_limit_exceeded',
   'admission_store_unavailable',
+  'model_dispatch_unavailable',
 ] satisfies AppErrorCode[]);
 
 describe('AppError', () => {

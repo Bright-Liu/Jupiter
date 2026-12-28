@@ -8,7 +8,7 @@ import type { IdentityState } from '@jupiter/contracts';
 import { CANDIDATE_EXCLUSION_REASONS } from './candidate-selector.js';
 import type { CandidateSelector, CandidateExclusion } from './candidate-selector.js';
 import type { SchedulingEventRepository } from './scheduling-event-repository.js';
-import type { SeatAgentClient, SeatDispatchResult } from './seat-agent.js';
+import type { RoundContentSink, SeatAgentClient, SeatDispatchResult } from './seat-agent.js';
 import type { SchedulingSessionKey } from './session-resolver.js';
 import type { StickyManager } from './sticky-manager.js';
 import { SchedulingUnavailableError } from './scheduling-errors.js';
@@ -85,6 +85,11 @@ export interface DispatchOutcome {
   retryAfterSeconds?: number;
   /** 本回合发生了粘滞重绑定时为绑定身份的排除原因（CANDIDATE_EXCLUSION_REASONS 词汇）。 */
   rebindReason?: string;
+  /** upstream_error 时 agent 结果携带的错误分类与 HTTP 状态（故障处置与排障用）。 */
+  errorClass?: string;
+  httpStatus?: number;
+  /** upstream_error 时上游错误文本（截断后）；供错误分类器匹配，不进调用方响应体。 */
+  upstreamMessage?: string;
 }
 
 /** dispatchRound 的输入：会话键恒为 resolveSessionKey 产物，attemptId 作 agent attemptRef。 */
@@ -98,7 +103,31 @@ export interface DispatchRoundRequest {
   signal?: AbortSignal;
   /** 本地回合超时（毫秒）：超时即放弃等待并 cancel agent，不等 agent 自行结论。 */
   timeoutMs: number;
+  /** OpenAI 请求面消息（chat completions messages 数组）；经 agent 转发到上游。 */
+  messages?: unknown;
+  /** OpenAI 流式开关；缺省按非流式。 */
+  stream?: boolean;
+  /**
+   * 内容回程 sink：上游内容字节在回合进行中经它逐段回传调用方（add-seat-dispatch）。
+   * dispatch 仍在回合终态才 resolve；sink 未提供时调度行为与旧版完全一致（无内容回程）。
+   */
+  sink?: RoundContentSink;
 }
+
+/**
+ * 上游故障处置回调（tasks.md 3.x FaultHandler 接线点，add-seat-dispatch 2.2 装配）：
+ * upstream_error 终态收尾（租约已释放、dispatch_finished 已记）之后调用。实现侧做
+ * classifyUpstreamError 分类并按需走 FaultHandler.handle429/handle403；抛错向上传播
+ * （接线/基础设施错误显式暴露，不静默降级）。缺省（未装配）时维持旧行为：只释放不处置。
+ */
+export type UpstreamFaultDisposition = (input: {
+  identityId: string;
+  httpStatus?: number;
+  errorClass?: string;
+  message?: string;
+  model: string;
+  correlationId: string;
+}) => Promise<void>;
 
 /** 首次派发成功后的绑定 reason（无既有绑定时 StickyManager.bind 不记事件）。 */
 const FIRST_DISPATCH_BIND_REASON = 'first_dispatch';
@@ -160,6 +189,7 @@ export class DispatchService {
   /** 本副本标识：CAS busy 时写入 entry.pod，供健康判定与排查归属。 */
   private readonly podId: string;
   private readonly leaseTtlMs: number;
+  private readonly onUpstreamError?: UpstreamFaultDisposition;
 
   constructor(deps: {
     sticky: StickyManager;
@@ -172,6 +202,8 @@ export class DispatchService {
     podId: string;
     /** 并发租约 TTL（毫秒），默认 DEFAULT_LEASE_TTL_MS；同一身份宜保持统一 TTL。 */
     leaseTtlMs?: number;
+    /** 上游故障处置回调（FaultHandler 接线点）；缺省时 upstream_error 只释放不处置。 */
+    onUpstreamError?: UpstreamFaultDisposition;
   }) {
     this.sticky = deps.sticky;
     this.selector = deps.selector;
@@ -181,6 +213,7 @@ export class DispatchService {
     this.agent = deps.agent;
     this.podId = deps.podId;
     this.leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    this.onUpstreamError = deps.onUpstreamError;
   }
 
   /** 跑一回合：选身份 → 占用 → CAS busy → 派发 → 释放/迁移/记事件。 */
@@ -289,7 +322,11 @@ export class DispatchService {
       correlationId: req.correlationId,
       attemptId: req.attemptId,
       upstreamSessionId,
+      sessionKey: req.session.sessionDigest,
       signal: req.signal,
+      messages: req.messages,
+      stream: req.stream,
+      sink: req.sink,
     });
     let timedOut = false;
     let timer: NodeJS.Timeout | undefined;
@@ -353,7 +390,8 @@ export class DispatchService {
       const finalOutcome: DispatchOutcome = {
         status: 'completed',
         identityId,
-        upstreamSessionId: result.upstreamSessionId,
+        // 上游未回传会话标识（null）时该字段缺省：粘滞绑定以 null 落库，连续性靠 session_key 确定性派生。
+        ...(result.upstreamSessionId !== null ? { upstreamSessionId: result.upstreamSessionId } : {}),
       };
       if (binding === null) {
         await this.sticky.bind(req.session, identityId, result.upstreamSessionId, {
@@ -382,14 +420,32 @@ export class DispatchService {
       return this.finishCancelledOrTimeout(req, identityId, leaseId, 'timeout');
     }
 
-    // upstream_error：只释放租约 + 记事件，不换号、不迁移状态（故障处置接线归 Task 9）。
+    // upstream_error：释放租约 + 记事件，不换号、不迁移状态；身份级故障处置（429/403
+    // 分类）经装配的 onUpstreamError 回调（FaultHandler 接线点）在此之后执行——租约与
+    // 台账收尾不因处置抛错而缺页。缺省（未装配回调）维持旧行为：只释放不处置。
     await this.store.releaseInflightLease(identityId, leaseId);
     await this.appendFinished(req, identityId, 'upstream_error', {
       leaseId,
       errorClass: result.errorClass,
       httpStatus: result.httpStatus,
     });
-    return { status: 'upstream_error', identityId };
+    if (this.onUpstreamError !== undefined) {
+      await this.onUpstreamError({
+        identityId,
+        httpStatus: result.httpStatus,
+        errorClass: result.errorClass,
+        message: result.message,
+        model: req.model,
+        correlationId: req.correlationId,
+      });
+    }
+    return {
+      status: 'upstream_error',
+      identityId,
+      ...(result.errorClass !== undefined ? { errorClass: result.errorClass } : {}),
+      ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+      ...(result.message !== undefined ? { upstreamMessage: result.message } : {}),
+    };
   }
 
   /** 取消/超时共同收尾：cancel 已在调用方做过，这里释放租约、CAS 回 warm_idle、记事件。 */

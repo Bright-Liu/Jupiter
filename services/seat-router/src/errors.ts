@@ -21,6 +21,9 @@ export type AppErrorCode =
   | 'caller_concurrency_limit_exceeded'
   | 'admission_store_unavailable'
   | 'model_dispatch_not_implemented'
+  | 'model_dispatch_unavailable'
+  | 'model_dispatch_upstream_error'
+  | 'model_dispatch_timeout'
   | 'internal_error';
 
 const STATUS_BY_CODE: Record<AppErrorCode, number> = {
@@ -33,6 +36,9 @@ const STATUS_BY_CODE: Record<AppErrorCode, number> = {
   caller_concurrency_limit_exceeded: 429,
   admission_store_unavailable: 503,
   model_dispatch_not_implemented: 501,
+  model_dispatch_unavailable: 503,
+  model_dispatch_upstream_error: 502,
+  model_dispatch_timeout: 504,
   internal_error: 500,
 };
 
@@ -41,6 +47,7 @@ const RETRYABLE_CODES: ReadonlySet<AppErrorCode> = new Set<AppErrorCode>([
   'caller_rpm_limit_exceeded',
   'caller_concurrency_limit_exceeded',
   'admission_store_unavailable',
+  'model_dispatch_unavailable',
 ]);
 
 /** 保守的默认重试间隔（秒）。调用方应按真实窗口余量显式传入覆盖值。 */
