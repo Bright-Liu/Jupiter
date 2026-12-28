@@ -296,27 +296,40 @@ describe('recomputeAggregates 经 LedgerClient 默认注入', () => {
     await client.flush();
     client.close();
 
-    const rows = await queryIdentityUsage(pool, {
+    const page = await queryIdentityUsage(pool, {
       identity_id: 'ast-pool-001',
       kinds: ['daily', 'weekly'],
     });
-    expect(rows).toHaveLength(2);
-    expect(rows.map((r) => r.ledger_kind)).toEqual(['daily', 'weekly']);
-    expect(rows.map((r) => (r.window_start as Date).toISOString())).toEqual([
+    expect(page.total).toBe(2);
+    expect(page.rows).toHaveLength(2);
+    expect(page.rows.map((r) => r.ledger_kind)).toEqual(['daily', 'weekly']);
+    expect(page.rows.map((r) => (r.window_start as Date).toISOString())).toEqual([
       '2026-12-22T00:00:00.000Z',
       '2026-12-21T00:00:00.000Z',
     ]);
-    expect(rows[0]?.query_count).toBe(1);
-    expect(rows[1]?.prompt_tokens).toBe('7');
+    expect(page.rows[0]?.query_count).toBe(1);
+    expect(page.rows[1]?.prompt_tokens).toBe('7');
 
     // since 过滤：只保留 window_start >= 2026-12-22 的行（weekly 行被排除）
-    const sinceRows = await queryIdentityUsage(pool, {
+    const sincePage = await queryIdentityUsage(pool, {
       identity_id: 'ast-pool-001',
       kinds: ['daily', 'weekly'],
       since: '2026-12-22T00:00:00Z',
     });
-    expect(sinceRows).toHaveLength(1);
-    expect(sinceRows[0]?.ledger_kind).toBe('daily');
+    expect(sincePage.total).toBe(1);
+    expect(sincePage.rows).toHaveLength(1);
+    expect(sincePage.rows[0]?.ledger_kind).toBe('daily');
+
+    // 分页（tasks 3.3）：limit=1 取第一行（window_start 最新），total 仍为全量
+    const limitedPage = await queryIdentityUsage(pool, {
+      identity_id: 'ast-pool-001',
+      kinds: ['daily', 'weekly'],
+      limit: 1,
+      offset: 0,
+    });
+    expect(limitedPage.total).toBe(2);
+    expect(limitedPage.rows).toHaveLength(1);
+    expect(limitedPage.rows[0]?.ledger_kind).toBe('daily');
   });
 
   it('用例 6：只 start 未结束的行计入 attempts_count 但不计 query_count/token', async () => {

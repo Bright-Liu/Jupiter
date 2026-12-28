@@ -50,13 +50,24 @@ export function windowStartFor(kind: Extract<LedgerKind, 'daily' | 'weekly'>, at
   return dayStart;
 }
 
-/** 用量查询过滤条件。kinds 缺省查两表；since/until 按窗口起点比较。 */
+/** 用量查询过滤条件。kinds 缺省查两表；since/until 按窗口起点比较；
+ *  limit/offset 服务端分页（tasks 3.3），limit 缺省时返回全部行。 */
 export interface IdentityUsageFilter {
   identity_id?: string;
   kinds?: ('daily' | 'weekly')[];
   models?: string[];
   since?: string;
   until?: string;
+  /** 本页行数上限（SQL LIMIT）；缺省不分页。 */
+  limit?: number;
+  /** SQL OFFSET，与 limit 配套。 */
+  offset?: number;
+}
+
+/** queryIdentityUsage 的结果：本页行 + 满足过滤条件的总行数（不受分页影响）。 */
+export interface IdentityUsagePage {
+  rows: IdentityUsageRow[];
+  total: number;
 }
 
 /**
@@ -153,7 +164,8 @@ export async function recomputeAggregates(
 }
 
 /**
- * 用量查询：daily+weekly 两表 UNION ALL，window_start 降序。
+ * 用量查询（tasks 3.3）：daily+weekly 两表 UNION ALL，window_start 降序，
+ * 返回本页行与 total 计数（total 用不含 ORDER BY/LIMIT 的同谓词子查询独立计数）。
  *
  * kinds 只映射两表选取（只选 daily 表 / 只选 weekly 表 / 两者；缺省两者，
  * 空数组两表都不选返回空）；过滤条件全部参数化，since/until 按 window_start
@@ -162,11 +174,11 @@ export async function recomputeAggregates(
 export async function queryIdentityUsage(
   runner: TransactionRunner,
   filter: IdentityUsageFilter,
-): Promise<IdentityUsageRow[]> {
+): Promise<IdentityUsagePage> {
   const kinds = filter.kinds;
   const wantDaily = kinds === undefined || kinds.includes('daily');
   const wantWeekly = kinds === undefined || kinds.includes('weekly');
-  if (!wantDaily && !wantWeekly) return [];
+  if (!wantDaily && !wantWeekly) return { rows: [], total: 0 };
 
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -196,28 +208,46 @@ export async function queryIdentityUsage(
   if (wantDaily) branches.push(branch('identity_usage_daily'));
   if (wantWeekly) branches.push(branch('identity_usage_weekly'));
 
-  const sql = `${branches.join(' UNION ALL ')} ORDER BY window_start DESC`;
-  const result = await runner.query(sql, params);
-  return result.rows.map((raw) => {
-    const row = raw as Record<string, unknown>;
-    return {
-      identity_id: row.identity_id as string,
-      ledger_kind: row.ledger_kind as string,
-      window_start: row.window_start as Date,
-      model: row.model as string,
-      attempts_count: row.attempts_count as number,
-      success_count: row.success_count as number,
-      failed_count: row.failed_count as number,
-      query_count: row.query_count as number,
-      status_429_count: row.status_429_count as number,
-      status_403_count: row.status_403_count as number,
-      prompt_tokens: row.prompt_tokens as string,
-      candidates_tokens: row.candidates_tokens as string,
-      thoughts_tokens: row.thoughts_tokens as string,
-      cached_tokens: row.cached_tokens as string,
-      total_tokens: row.total_tokens as string,
-      last_used_at: (row.last_used_at as Date | null) ?? null,
-    };
-  });
+  const unionSql = branches.join(' UNION ALL ');
+
+  // total 用同谓词子查询独立计数（::bigint 防 int4 溢出），不受分页影响
+  const totalResult = await runner.query(
+    `SELECT count(*)::bigint AS total FROM (${unionSql}) AS usage_union`,
+    params
+  );
+  const total = Number((totalResult.rows[0] as { total?: string } | undefined)?.total ?? 0);
+
+  // limit 缺省不分页（保持全量语义）；提供时占位符接在过滤参数之后
+  let rowsSql = `${unionSql} ORDER BY window_start DESC`;
+  const pageParams = [...params];
+  if (filter.limit !== undefined) {
+    pageParams.push(filter.limit, filter.offset ?? 0);
+    rowsSql += ` LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`;
+  }
+  const result = await runner.query(rowsSql, pageParams);
+  return {
+    rows: result.rows.map((raw) => {
+      const row = raw as Record<string, unknown>;
+      return {
+        identity_id: row.identity_id as string,
+        ledger_kind: row.ledger_kind as string,
+        window_start: row.window_start as Date,
+        model: row.model as string,
+        attempts_count: row.attempts_count as number,
+        success_count: row.success_count as number,
+        failed_count: row.failed_count as number,
+        query_count: row.query_count as number,
+        status_429_count: row.status_429_count as number,
+        status_403_count: row.status_403_count as number,
+        prompt_tokens: row.prompt_tokens as string,
+        candidates_tokens: row.candidates_tokens as string,
+        thoughts_tokens: row.thoughts_tokens as string,
+        cached_tokens: row.cached_tokens as string,
+        total_tokens: row.total_tokens as string,
+        last_used_at: (row.last_used_at as Date | null) ?? null,
+      };
+    }),
+    total,
+  };
 }
 

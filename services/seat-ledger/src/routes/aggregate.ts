@@ -10,7 +10,8 @@
  *   与 shared/ledger-client 的 recomputeAggregates 共用同一导出，禁止字面量）
  * - token 五列 = sum(...)，空组 COALESCE 成 0
  * /aggregate/identities：透传 shared/ledger-client 的 queryIdentityUsage，
- * 本模块不重写聚合 SQL。
+ * 本模块不重写聚合 SQL；tasks 3.3 起接 parsePagination，响应为
+ * {items, total, page, page_size}（total 为满足过滤条件的行数，不受分页影响）。
  */
 
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -134,12 +135,14 @@ export function registerAggregateRoutes(
 
   app.get('/ledger/v1/aggregate/identities', { preHandler }, async (request: FastifyRequest) => {
     const query = request.query as Record<string, unknown>;
+    const pagination = parsePagination(query);
     const identityId = optionalString(query, 'identity_id');
     const kinds = parseKinds(query);
     const sinceRaw = optionalString(query, 'since');
     const untilRaw = optionalString(query, 'until');
     // 缺省查近 7 天的窗口；调用方显式给定 until 时不再套默认 since，
     // 否则历史回看（until 早于 7 天前）会被默认下界静默清空。
+    // （tasks 3.4 起由 resolveTimeRange 统一接管并加 maxDays 上限。）
     const since =
       sinceRaw !== undefined
         ? parseTimestamp(sinceRaw, 'since')
@@ -147,12 +150,19 @@ export function registerAggregateRoutes(
           ? undefined
           : new Date(Date.now() - 7 * 24 * 3600 * 1000);
 
-    const rows = await queryIdentityUsage(deps.pool, {
+    const { rows, total } = await queryIdentityUsage(deps.pool, {
       identity_id: identityId,
       kinds,
       since: since !== undefined ? since.toISOString() : undefined,
       until: untilRaw !== undefined ? parseTimestamp(untilRaw, 'until').toISOString() : undefined,
+      limit: pagination.limit,
+      offset: pagination.offset,
     });
-    return { items: rows };
+    return {
+      items: rows,
+      total,
+      page: pagination.page,
+      page_size: pagination.pageSize,
+    };
   });
 }

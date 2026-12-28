@@ -560,9 +560,12 @@ describe('GET /ledger/v1/aggregate/identities', () => {
     const direct = await queryIdentityUsage(pool, {
       identity_id: 'agg-id',
       since: new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString(),
+      limit: 20,
+      offset: 0,
     });
+    expect(response.json().total).toBe(direct.total);
     expect(response.json().items).toEqual(
-      direct.map((row) => ({
+      direct.rows.map((row) => ({
         ...row,
         window_start: row.window_start.toISOString(),
         last_used_at: null,

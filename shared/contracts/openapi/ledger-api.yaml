@@ -51,8 +51,10 @@ info:
 
     ## 列表分页
 
-    attempts、aggregate/models、snapshots、reconciliation 四个列表操作共用分页规则：
-    `page` 缺省 1，`page_size` 缺省 20、上限 100。aggregate/identities 不分页。
+    attempts、aggregate/models、aggregate/identities、snapshots、reconciliation
+    五个列表操作共用分页规则：`page` 缺省 1，`page_size` 缺省 20、上限 100。
+    响应壳统一为 `{items, total, page, page_size}`，total 为满足过滤条件的总行数
+    （不受分页影响）。
 tags:
   - name: attempts
     description: 坐席尝试明细查询
@@ -204,7 +206,9 @@ paths:
       summary: 按身份聚合
       description: |
         透传 shared/ledger-client 的 queryIdentityUsage：identity_usage_daily 与
-        identity_usage_weekly 两表 UNION ALL，window_start 降序，不分页。
+        identity_usage_weekly 两表 UNION ALL，window_start 降序；服务端分页
+        （tasks 3.3），响应壳 {items, total, page, page_size}，total 为满足过滤
+        条件的行数、不受分页影响。
         kinds 缺省查两表；since/until 按窗口起点 window_start 比较（均含）；
         since 与 until 都未提供时 since 取调用时刻减 7 天，仅提供 until 时不再套
         默认下界（避免历史回看被默认窗口静默清空）。admin 与 ops 均可调用。
@@ -212,6 +216,8 @@ paths:
       security: [{ ledgerBearerAuth: [] }]
       x-allowed-roles: [admin, ops]
       parameters:
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/PageSizeQuery'
         - $ref: '#/components/parameters/IdentityIdFilter'
         - name: kinds
           in: query
@@ -236,7 +242,7 @@ paths:
           schema: { type: string, format: date-time }
       responses:
         '200':
-          description: 按身份用量聚合列表（不分页，仅 items）
+          description: 按身份用量聚合分页列表
           content:
             application/json:
               schema: { $ref: '#/components/schemas/IdentityUsageList' }
@@ -830,8 +836,8 @@ components:
         attempts_count: { type: integer, description: 该模型全部尝试数 count(*) }
         success_count: { type: integer, description: status='success' 的尝试数 }
         query_count: { type: integer, description: 通道一按次计量计数（channel='channel1' 且 status<>'started'） }
-        status_429_count: { type: integer, description: error_class='429' 的尝试数 }
-        status_403_count: { type: integer, description: error_class='403' 的尝试数 }
+        status_429_count: { type: integer, description: error_class 落 rate_limited 桶（contracts RATE_LIMITED_ERROR_CLASSES）的尝试数 }
+        status_403_count: { type: integer, description: error_class 落 forbidden 桶（contracts FORBIDDEN_ERROR_CLASSES）的尝试数 }
         prompt_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
         candidates_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
         thoughts_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
@@ -866,8 +872,8 @@ components:
         success_count: { type: integer, description: status='success' 的尝试数 }
         failed_count: { type: integer, description: status='failed' 的尝试数 }
         query_count: { type: integer, description: 通道一按次计量计数（不含 started） }
-        status_429_count: { type: integer, description: error_class='429' 的尝试数 }
-        status_403_count: { type: integer, description: error_class='403' 的尝试数 }
+        status_429_count: { type: integer, description: error_class 落 rate_limited 桶（contracts RATE_LIMITED_ERROR_CLASSES）的尝试数 }
+        status_403_count: { type: integer, description: error_class 落 forbidden 桶（contracts FORBIDDEN_ERROR_CLASSES）的尝试数 }
         prompt_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
         candidates_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
         thoughts_tokens: { type: string, description: bigint 求和，十进制字符串；空组为 0 }
@@ -876,12 +882,15 @@ components:
         last_used_at: { type: [string, 'null'], format: date-time, description: 窗口内最后一次使用时刻（max(coalesce(finished_at, received_at))）；无使用为 null }
     IdentityUsageList:
       type: object
-      description: 身份用量聚合列表（不分页，仅 items；window_start 降序）
-      required: [items]
+      description: 身份用量聚合分页列表（window_start 降序；tasks 3.3）
+      required: [items, total, page, page_size]
       properties:
         items:
           type: array
           items: { $ref: '#/components/schemas/IdentityUsageRow' }
+        total: { type: integer, description: 满足过滤条件的总行数（不受分页影响） }
+        page: { type: integer, description: 当前页码，从 1 开始 }
+        page_size: { type: integer, description: 本页条数（1-100） }
     SnapshotRow:
       type: object
       description: |
