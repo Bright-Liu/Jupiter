@@ -23,6 +23,11 @@ data:
   # 反向代理链路上，nginx/ingress 会追加 X-Forwarded-For；把代理网段填进来
   # router 才信任该头。现场未过代理时可留空（环境变量缺省即不启用）。
   TRUSTED_PROXY_CIDRS: "<PROXY_CIDRS_E_G_10_42_0_0_16>"
+  # 通道二派发（add-seat-dispatch）：seat-agent 服务地址（deploy/k8s/seat-agent.yaml
+  # 的 Service）。未填（连同 Secret 令牌）时 /v1/chat/completions 维持 501 占位。
+  SEAT_AGENT_URL: "http://seat-agent.<NAMESPACE>.svc.cluster.local:8790"
+  # 本地回合超时（毫秒）；须小于并发租约 TTL（源码 DEFAULT_LEASE_TTL_MS=120000）。
+  DISPATCH_ROUND_TIMEOUT_MS: "90000"
 ---
 apiVersion: v1
 kind: Secret
@@ -44,6 +49,9 @@ stringData:
   # 管理面/运维面令牌，逗号分隔至少一组；调用方凭令牌走 /admin/v1。
   ADMIN_TOKENS: "<ADMIN_TOKENS_COMMA_SEPARATED>"
   OPS_TOKENS: "<OPS_TOKENS_COMMA_SEPARATED>"
+  # seat-agent 服务间 Bearer 令牌；与 seat-agent-secret 的 agent-service-token 同值。
+  # 禁止提交真实值。
+  SEAT_AGENT_SERVICE_TOKEN: "<SEAT_AGENT_SERVICE_TOKEN>"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -113,6 +121,26 @@ spec:
                 configMapKeyRef:
                   name: seat-router-config
                   key: TRUSTED_PROXY_CIDRS
+            - name: SEAT_AGENT_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: SEAT_AGENT_URL
+            - name: SEAT_AGENT_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: seat-router-secret
+                  key: SEAT_AGENT_SERVICE_TOKEN
+            - name: DISPATCH_ROUND_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: DISPATCH_ROUND_TIMEOUT_MS
+            # 本副本标识（Downward API Pod 名）：DispatchService 写身份状态 busy 的 pod 值。
+            - name: POD_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
           # Node 进程的临时文件写 emptyDir 挂载的 /tmp（emptyDir 目录对非 root uid 可写）。
           securityContext:

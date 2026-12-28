@@ -4,20 +4,20 @@
 
 ## 1. 真实 SeatAgentClient
 
-- [ ] 1.1 端口扩展：`SeatDispatchRequest` 增加 `messages`、`stream`、`sessionKey`，`SeatDispatchResult` 成功分支增加内容回程（流式句柄或 JSON 体），FakeSeatAgent 同步适配；预期单测全绿。
-- [ ] 1.2 实现 HTTP 客户端（undici）：`POST /v1/identities/:identityId/rounds`（体按 design D2 白名单映射）、Bearer 服务令牌、cancel 调 `POST /v1/rounds/:roundId/cancel`、回合超时上限与 AbortSignal 透传；预期 mock fetch 单测覆盖成功/上游 5xx/401/超时/取消五类结果。
+- [x] 1.1 端口扩展：`SeatDispatchRequest` 增加 `messages`、`stream`、`sessionKey`，`SeatDispatchResult` 成功分支增加内容回程（流式句柄或 JSON 体），FakeSeatAgent 同步适配；预期单测全绿。
+- [x] 1.2 实现 HTTP 客户端（undici）：`POST /v1/identities/:identityId/rounds`（体按 design D2 白名单映射）、Bearer 服务令牌、cancel 调 `POST /v1/rounds/:roundId/cancel`、回合超时上限与 AbortSignal 透传；预期 mock fetch 单测覆盖成功/上游 5xx/401/超时/取消五类结果。
 
 ## 2. 推理路由接线与错误映射
 
-- [ ] 2.1 `/v1/chat/completions` 替换 501 占位：准入 → DispatchService → 真实客户端 → 内容回程（流式 SSE 直通与非流式 JSON 分叉），`X-Request-Id` 关联头保持；`/v1/responses`、`/v1/messages` 维持 501。预期 fastify inject + FakeSeatAgent 集成测试覆盖流式/非流式/占位三路径。
-- [ ] 2.2 FaultHandler/classifier 接入运行链路：outcome → 错误码/状态映射（无候选 503 `identity_unavailable`、上游 5xx/超时/不可达对应 5xx、401 令牌错误为不可重试），断言上游失败不改写粘滞绑定。预期单测与集成测试通过。
-- [ ] 2.3 `config.ts` 新增 `SEAT_AGENT_URL`（默认 Service DNS）与 `SEAT_AGENT_SERVICE_TOKEN`（Secret 注入）并接入装配；预期 config 校验单测通过，令牌不落日志。
+- [x] 2.1 `/v1/chat/completions` 替换 501 占位：准入 → DispatchService → 真实客户端 → 内容回程（流式 SSE 直通与非流式 JSON 分叉），`X-Request-Id` 关联头保持；`/v1/responses`、`/v1/messages` 维持 501。预期 fastify inject + FakeSeatAgent 集成测试覆盖流式/非流式/占位三路径。
+- [x] 2.2 FaultHandler/classifier 接入运行链路：outcome → 错误码/状态映射（无候选 503 `identity_unavailable`、上游 5xx/超时/不可达对应 5xx、401 令牌错误为不可重试），断言上游失败不改写粘滞绑定。预期单测与集成测试通过。
+- [x] 2.3 `config.ts` 新增 `SEAT_AGENT_URL`（默认 Service DNS）与 `SEAT_AGENT_SERVICE_TOKEN`（Secret 注入）并接入装配；预期 config 校验单测通过，令牌不落日志。
 
 ## 3. 部署物更新
 
-- [ ] 3.1 `deploy/k8s/seat-agent.yaml` 补 ClusterIP Service（8790，标签选择器对齐 Deployment）；预期 YAML 语法校验通过且 README 冒烟节改用 Service DNS。
-- [ ] 3.2 `deploy/k8s/seat-router.yaml` 增加 `SEAT_AGENT_URL` 与 `SEAT_AGENT_SERVICE_TOKEN`（Secret keyRef）；README 占位符清单补两字段及取值来源。预期逐项对照模板无遗漏。
-- [ ] 3.3 README 补 seat-agent 上线章节：池节点主机前置（`/data/identities` uid 1000 0700、`/opt/agy` 发布物与收据）、身份目录 agy 授权态灌入步骤、部署顺序插位、通道二真实回合冒烟步骤。预期按章节空走字段替换无缺漏。
+- [x] 3.1 `deploy/k8s/seat-agent.yaml` 补 ClusterIP Service（8790，标签选择器对齐 Deployment）；预期 YAML 语法校验通过且 README 冒烟节改用 Service DNS。
+- [x] 3.2 `deploy/k8s/seat-router.yaml` 增加 `SEAT_AGENT_URL` 与 `SEAT_AGENT_SERVICE_TOKEN`（Secret keyRef）；README 占位符清单补两字段及取值来源。预期逐项对照模板无遗漏。
+- [x] 3.3 README 补 seat-agent 上线章节：池节点主机前置（`/data/identities` uid 1000 0700、`/opt/agy` 发布物与收据）、身份目录 agy 授权态灌入步骤、部署顺序插位、通道二真实回合冒烟步骤。预期按章节空走字段替换无缺漏。
 
 ## 4. 镜像与集群上线（外部依赖：九江现场）
 

@@ -60,8 +60,12 @@ deploy/scripts/buildx-push.sh assistant-adapter
    `REDIS_URL` 的密码段（`redis://:<REDIS_PASSWORD>@...`）必须是同一个值；
    Redis 用该密码开 requirepass，对不上则 seat-router 连不上 Redis
    （/health/ready 一直 503）。
-5. `kubectl apply -f network-policies.yaml`（可与其他文件一起 apply；
-   放行关系与 New API/adapter 的待补规则见文件头注释）。
+5. 服务间令牌一致性：seat-router Secret 的 `SEAT_AGENT_SERVICE_TOKEN` 与
+   seat-agent Secret 的 `agent-service-token` 必须同值；不一致时通道二派发
+   被 seat-agent 401 拒绝（对外表现为 502 model_dispatch_upstream_error）。
+6. `kubectl apply -f network-policies.yaml`（可与其他文件一起 apply；
+   放行关系与 New API/adapter 的待补规则见文件头注释；seat-router →
+   seat-agent:8790 的放行规则已在模板内）。
 
 `--validate=false` 说明：本目录模板未经 schema 校验器（APIServer dry-run）
 验证过的字段以源码事实核对过；现场 apply 前建议先
@@ -131,9 +135,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin/v1/callers 
 # 页面期望 200；反代无令牌期望 401，有令牌期望 200
 
 # seat-agent 探针面（/healthz 无认证；healthy:0 是刚启动无身份，属正常）
-kubectl -n <NAMESPACE> port-forward svc/…  # agent 无 Service，直接打 Pod IP：
-kubectl -n <NAMESPACE> get pod -l app.kubernetes.io/name=seat-agent -o wide
-curl -s http://<AGENT_POD_IP>:8790/healthz
+kubectl -n <NAMESPACE> port-forward svc/seat-agent 8790:8790 &
+curl -s http://127.0.0.1:8790/healthz
 # 期望 200 JSON
 
 # agy-shell（127.0.0.1 监听，无独立 Service；进 agent 容器探测运行树）
@@ -141,6 +144,62 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
   node -e "fetch('http://127.0.0.1:8787/healthz').then(r=>r.text()).then(t=>console.log(r.status,t))"
 # 期望 200 与 JSON（这同时验证 emptyDir 运行树灌入成功）
 ```
+
+### 第 6 步：通道二真实回合冒烟（add-seat-dispatch）
+
+前置：第 0–5 步全绿、身份池已按「seat-agent 上线前置与身份准备」节注册 ≥1 身份、
+seat-router 配置了 SEAT_AGENT_URL 与 SEAT_AGENT_SERVICE_TOKEN（缺任一时
+`/v1/chat/completions` 维持 501 占位，属装配态而非故障）。
+
+```bash
+# 非流式一回合：集群内直调（caller key 与准入数据须已建，见 seat-router README 管理面）
+kubectl -n <NAMESPACE> port-forward svc/seat-router 3000:3000 &
+curl -s http://127.0.0.1:3000/v1/chat/completions \
+  -H "Authorization: Bearer <CALLER_APIKEY>" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"agy-gemini-4-carbon","messages":[{"role":"user","content":"冒烟：回答OK"}]}'
+# 期望 200 与真实模型内容；501=派发栈未装配；503 model_dispatch_unavailable=身份池无可用身份
+# （响应头 retry-after 给出建议等待秒数）；502=上游失败，查 seat-router 与 seat-agent 日志的
+# correlation_id 串联排障。
+
+# 流式一回合：同请求体加 "stream": true，期望 text/event-stream 分片顺序透传。
+# 中断抽验（可选）：流式途中 Ctrl-C，期望 seat-agent 侧回合终止、并发计数回落。
+
+# New API 渠道验证（烧额度前先经用户确认）：渠道「璇坐席」页点「测试」，
+# 期望测试通过（不再是 501）；New API 侧 request_id 与 seat-router 日志 correlation_id
+# 逐字一致（X-Request-Id 透传链）。
+```
+
+## seat-agent 上线前置与身份准备（通道二派发，add-seat-dispatch）
+
+### 池节点主机前置（runbook §4 同源，节点上手工执行一次）
+
+1. `/data/identities` 存在、属主 uid 1000、权限 0700：hostPath 不受 fsGroup 管，
+   k8s 不代为 chown；`sudo install -d -o 1000 -g 1000 -m 0700 /data/identities`。
+2. `/opt/agy` 放 agy 发布物（二进制 + 安装收据）：`AGY_AGENT_AGY_BIN` 默认指向
+   `/opt/agy/agy`，收据文件名填入模板 `<RECEIPT_FILE_NAME>`；期望 sha 校验与
+   version-pin 行为见 services/seat-agent 源码（收据与 sha 至少配其一）。
+
+### 身份目录与凭据灌入（用户所有权步骤，Agent 不经手凭据明文）
+
+1. 每个池身份在 `/data/identities/<identityId>/` 下准备 agy 授权态目录（identityId
+   与 `POST /admin/v1/identities` 登记的 `identity_id` 一致）。
+2. 凭据来源与灌入方式由用户提供（GE ADC 已在 seat-agent-secret 的 adc.json，身份级
+   agy 授权态按 E8 结论核对键名后灌入）；目录属主保持 uid 1000。
+3. `POST /admin/v1/identities` 登记身份（channel=channel2、allowed_models 含
+   `agy-gemini-4-carbon`、凭据卷引用 credential_ref 指向目录名），再
+   `POST /v1/identities/:identityId/start`（seat-agent 面）或由管理面触发启动。
+4. 验证：seat-agent `/healthz` 的 healthy 数 ≥1；`GET /admin/v1/identities` 看到该身份
+   状态 ready。
+
+### seat-router → seat-agent 连接字段（已在模板内，核对取值即可）
+
+- seat-router.yaml ConfigMap `SEAT_AGENT_URL`：默认
+  `http://seat-agent.<NAMESPACE>.svc.cluster.local:8790`，换命名空间时同步改。
+- seat-router.yaml Secret `SEAT_AGENT_SERVICE_TOKEN`：与 seat-agent-secret 的
+  `agent-service-token` 必须同值（不一致时派发调用被 401 拒绝，表现为 502）。
+- 本地回合超时 `DISPATCH_ROUND_TIMEOUT_MS` 默认 90000，必须小于并发租约 TTL
+  （源码 DEFAULT_LEASE_TTL_MS=120000）。
 
 ## 占位符替换清单
 
@@ -157,7 +216,8 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 | `<REDIS_PASSWORD>` | postgres-redis-incluster.yaml、seat-router.yaml | Redis 口令；in-cluster 试点时两处必须同值（redis-incluster-secret 与 REDIS_URL 密码段），见第 1 步第 4 项 |
 | `<ADMIN_TOKENS_COMMA_SEPARATED>` / `<OPS_TOKENS_COMMA_SEPARATED>` | seat-router.yaml、seat-ledger.yaml | 管理/运维令牌，逗号分隔，至少一组；生成方式现场定（如 `openssl rand -hex 24`） |
 | `<PROXY_CIDRS_E_G_10_42_0_0_16>` | seat-router.yaml | 信任的代理网段（nginx/ingress 侧）；无代理链路时留空字符串 |
-| `<AGENT_SERVICE_TOKEN>` | seat-agent.yaml | router → agent 服务间令牌；不设则 agent 强制 127.0.0.1 监听、探针全挂 |
+| `<AGENT_SERVICE_TOKEN>` | seat-agent.yaml | router → agent 服务间令牌；不设则 agent 强制 127.0.0.1 监听、探针全挂。必须与 seat-router.yaml 的 `<SEAT_AGENT_SERVICE_TOKEN>` 同值 |
+| `<SEAT_AGENT_SERVICE_TOKEN>` | seat-router.yaml | router 侧服务间 Bearer 令牌，取值与 seat-agent.yaml 的 `<AGENT_SERVICE_TOKEN>` 完全一致；不一致时通道二派发被 401 拒绝（对外 502）。生成方式同管理令牌 |
 | `<ADC_JSON_CONTENT_PLACEHOLDER>` | seat-agent.yaml | GE ADC 凭证 JSON 全文（服务账号密钥），来自 GE 准备流程（Virgo 号池设计 B 册）；禁止入库 |
 | `<GEMINI_API_KEY_IF_USED>` 等 4 个授权键 | seat-agent.yaml | agy 授权占位；agy CLI 实际消费点在 vendor 内，现场接线前按 E8 设计核对 |
 | `<POOL_NODE_LABEL_KEY>` / `<POOL_NODE_LABEL_VALUE>` | seat-agent.yaml | 池节点标签（如 `kubernetes.io/hostname: jiujiang-pool-01`） |

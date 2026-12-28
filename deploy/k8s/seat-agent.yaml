@@ -40,6 +40,27 @@ stringData:
   agy-adc-auth: "<AGY_ADC_AUTH_IF_USED>"
   dsh-agy-local-key: "<DSH_AGY_LOCAL_KEY_IF_USED>"
 ---
+# ClusterIP Service：seat-router 派发栈经它访问本服务（add-seat-dispatch tasks.md 3.1
+# 补齐——k8s-deployment 规格本就要求 Deployment 与 Service 模板成对，本文件此前缺失）。
+# /healthz 探针面不走 Service（kubectl 探 Pod 即可）；8790 路由面由网络策略
+# allow-seat-router-to-seat-agent 按 podSelector 放行。
+apiVersion: v1
+kind: Service
+metadata:
+  name: seat-agent
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-agent
+    app.kubernetes.io/part-of: jupiter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: seat-agent
+  ports:
+    - name: http
+      port: 8790
+      targetPort: http
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
