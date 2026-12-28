@@ -42,7 +42,6 @@ function effectiveTime(row: AttemptRow): string {
  * 用量是 query_count；contracts 事件没有 started 状态（finished_at 必填）。
  */
 export function eventToAttemptRow(e: LedgerEvent): AttemptRow {
-  const isChannel2 = e.channel === 'channel2';
   return {
     attemptId: `${e.correlation.correlation_id}-${e.result.attempt_no}`,
     correlationId: e.correlation.correlation_id,
@@ -59,13 +58,16 @@ export function eventToAttemptRow(e: LedgerEvent): AttemptRow {
     switchedIdentity: e.result.switched_identity,
     status: e.result.status,
     errorClass: e.result.error_class,
-    queryCount: isChannel2 ? null : e.usage.query_count,
-    promptTokens: isChannel2 ? String(e.usage.prompt_tokens) : null,
-    candidatesTokens: isChannel2 ? String(e.usage.candidates_tokens) : null,
-    thoughtsTokens: isChannel2 ? String(e.usage.thoughts_tokens) : null,
-    cachedTokens: isChannel2 ? String(e.usage.cached_tokens) : null,
-    totalTokens: isChannel2 ? String(e.usage.total_tokens) : null,
-    quotatype: isChannel2 ? e.usage.quotatype : null,
+    // 通道二用量联合收窄（contracts ledger-event D7）：缺失形态
+    // （cancelled/intermediate_suppressed/timeout/upstream_error/usage_unavailable）
+    // 按「不伪造」口径投影为 null（表格显示 —），MUST NOT 写全零冒充真实用量。
+    queryCount: 'query_count' in e.usage ? e.usage.query_count : null,
+    promptTokens: 'prompt_tokens' in e.usage ? String(e.usage.prompt_tokens) : null,
+    candidatesTokens: 'prompt_tokens' in e.usage ? String(e.usage.candidates_tokens) : null,
+    thoughtsTokens: 'prompt_tokens' in e.usage ? String(e.usage.thoughts_tokens) : null,
+    cachedTokens: 'prompt_tokens' in e.usage ? String(e.usage.cached_tokens) : null,
+    totalTokens: 'prompt_tokens' in e.usage ? String(e.usage.total_tokens) : null,
+    quotatype: 'prompt_tokens' in e.usage ? e.usage.quotatype : null,
     firstChunkMs: e.result.first_chunk_ms,
     totalMs: e.result.total_ms,
     receivedAt: e.time.received_at,
