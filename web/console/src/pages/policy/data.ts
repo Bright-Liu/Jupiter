@@ -1,103 +1,44 @@
-import type { PolicyData } from '../../api/index.js';
+import type { PolicyData, SchedulingEventRow } from '../../api/index.js';
 import { registerMock } from '../../api/index.js';
+import {
+  CHANNEL1_PARAMS,
+  COOLDOWN_RULES,
+  E3_DECISIONS,
+  RATE429_ROWS,
+  RESIDENT_PARAMS,
+  ROTATION_PARAMS,
+  SIGNALS,
+  UNIFIED_PARAMS,
+} from './policyReference.js';
+
+/**
+ * 调度策略页 fixtures 与 mock 模拟器（complete-console-operations task 2.3.5）。
+ *
+ * 页面改数据集取数后，本文件登记两个数据集键的模拟器（api/console-data.ts
+ * 的 loadPolicyRecord / loadPolicyEvents 在 mock 模式走到这里）：
+ * - policy:record：自造最小策略对象（classification/dispatch 已消费键形状），
+ *   语义与派单理由 fixtures 一致，让 mock 的策略卡能渲染结构化视图；
+ * - policy:events：在 POLICY.dispatchReasons 上实现与服务端相同的
+ *   kind/identity_id 过滤、limit/offset 切片、total 与空结果，行投影成
+ *   SchedulingEventRow（details 形状与 testing/fakeAdminApi.ts 的
+ *   dispatch_finished 种子一致，保证 mock/live 同构渲染）。
+ *
+ * POLICY 本身保留为整页 mock 组合根（api/types.ts 的 PolicyData 类型不变）：
+ * 方法论文案字段引用 policyReference.ts 的页内常量，避免两份文案漂移；
+ * dispatchReasons 数值原样保留，是 mock 派单理由表的唯一数据源。
+ */
 
 /** 调度策略页 fixtures：固定参照表 + 派单理由记录列表。 */
 export const POLICY: PolicyData = {
   mode: 'rotation',
-  rotationParams: [
-    ['目标', '全部坐席的额度用满'],
-    ['在岗身份数', '36 = 槽位数，固定'],
-    ['选身份打分', '① 已在岗者优先 ② 余量多的先用到完 ③ 周窗口将重置者优先'],
-    ['换票时机', '用完才换'],
-    ['储备队列', '必需'],
-    ['登入频次', '每个坐席每周期一次，约 4000 次/周'],
-  ],
-  residentParams: [
-    ['目标', '少量身份撑住吞吐'],
-    ['在岗身份数', '等于登记的池身份数'],
-    ['选身份打分', '① 剩余额度多者优先 ② 在途并发少者优先 ③ 周窗口将重置者优先'],
-    ['换票时机', '几乎不换，用完进限速冷却等窗口重置'],
-    ['储备队列', '不需要'],
-    ['登入频次', '少，登一次用长期'],
-  ],
-  channel1Params: [
-    ['额度窗口', '每天 200 次/席，次日清零'],
-    ['单身份日上限', 'daily_cap = 120（均衡目标，可切上游硬限 200）'],
-    ['耗尽处理', '停派新会话，已开始会话跑完；次日自动恢复，无冷却态'],
-    ['活跃集合', '≥ 需求 ÷（daily_cap × 目标使用率 r），随需求伸缩'],
-    ['占用槽位', '不占，官方 HTTP 接口无本地进程'],
-  ],
-  unifiedParams: [
-    ['储备队列', '两通道共享一个储备队列'],
-    ['出票顺序', '近 7 天跨账使用率（日池次数 + 周池美元）百分位最低者优先'],
-    ['打分归属', '均衡分只定「下一个新身份是谁」；通道内在岗打分不变'],
-    ['缺口预测', '储备可撑天数按两账合计判断'],
-  ],
-  signals: [
-    {
-      key: 'A',
-      title: '信号 A · 官方余量',
-      badge: '主判据',
-      items: [
-        ['来源', 'agy -p /usage'],
-        ['精度', '官方口径，最准'],
-        ['时效', '按轮询周期，默认 60 分钟'],
-        ['可用性', '取决于 E3'],
-      ],
-      action: '余量 ≤ 阈值 → 判用完，身份直接退出',
-      cardTone: 'warn',
-    },
-    {
-      key: 'B',
-      title: '信号 B · 平台自算',
-      badge: '预警',
-      items: [
-        ['来源', '台账累计'],
-        ['精度', '估算，有偏差'],
-        ['时效', '实时'],
-        ['可用性', '始终可用'],
-      ],
-      action: '累计 ≥ 周上限 × 预警比 → 停派新会话，在途回合跑完，等 A 或 C 确认',
-      cardTone: 'ok',
-    },
-    {
-      key: 'C',
-      title: '信号 C · 配额类 429',
-      badge: '兜底',
-      items: [
-        ['来源', '上游响应'],
-        ['精度', '确定'],
-        ['时效', '滞后，事发才知道'],
-        ['可用性', '始终可用'],
-      ],
-      action: '收到一次 → 判用完，身份直接退出',
-      cardTone: 'bad',
-    },
-  ],
-  rate429Rows: [
-    {
-      type: '配额类',
-      identify: 'RESOURCE_EXHAUSTED / QuotaFailure',
-      handling: '一次即判用完，身份退出进冷却中',
-      relation: '走信号 C',
-    },
-    {
-      type: '限速类',
-      identify: 'RATE_LIMIT_EXCEEDED 或其他速率超限',
-      handling: '10 分钟内两次进限速冷却，身份留在槽位',
-      relation: '不走三叠加，走状态机的限速冷却态',
-    },
-  ],
-  cooldownRules: [
-    ['取值优先级', '① 官方 reset_time（agy -p /usage 输出）。② 兜底：退出时刻 + 7 天。'],
-    ['冷却截止后', '不直接回在岗。先经一次 agy -p 预热请求验证额度确已恢复，再回储备队列。'],
-    ['为什么要预热', '防止官方重置时刻与实际有偏差，导致刚登入就撞 429。'],
-  ],
-  e3Decisions: [
-    { conclusion: '重置窗口按身份算，登入速度够', strategy: '轮换可推广', strategyTone: 'warm', signal: '各身份 CD 截止时刻分散' },
-    { conclusion: '重置窗口按项目算', strategy: '转常驻', strategyTone: 'cool', signal: '当前观察到：118 个 CD 全在周二 09:14' },
-    { conclusion: '登入速度不够', strategy: '轮换只用于批量任务，日常用常驻', strategyTone: 'cold', signal: '储备预测第 7 天起有缺口' },
-  ],
+  rotationParams: [...ROTATION_PARAMS],
+  residentParams: [...RESIDENT_PARAMS],
+  channel1Params: [...CHANNEL1_PARAMS],
+  unifiedParams: [...UNIFIED_PARAMS],
+  signals: [...SIGNALS],
+  rate429Rows: [...RATE429_ROWS],
+  cooldownRules: [...COOLDOWN_RULES],
+  e3Decisions: [...E3_DECISIONS],
   dispatchReasons: [
     { time: '14:02:11', session: 'sess-8f3a…', identity: 'seat-0211', score: '已在岗 +50 · 余量 32% +8 · 并发 2/2 −5', rejected: 'seat-0187：预警 B 停派 · seat-0203：用完 A' },
     { time: '14:01:47', session: 'sess-2c91…', identity: 'seat-0240', score: '已在岗 +50 · 余量 100% +20 · 并发 0/2 +5 · 周窗口将重置 +15', rejected: 'seat-0234：限速冷却 · seat-0219：并发满' },
@@ -109,4 +50,126 @@ export const POLICY: PolicyData = {
   ],
 };
 
-registerMock('policy', async () => POLICY);
+// ---------- mock：policy:record（当前策略卡） ----------
+
+/**
+ * 自造最小策略对象：只造服务端已消费的 classification/dispatch 两键。
+ * 打分键与派单理由 fixtures 的语义一致（已在岗 50、余量、并发、周窗口将重置）。
+ */
+const MOCK_POLICY_RECORD = {
+  policyData: {
+    classification: { strategy: 'rotation', windowReset: 'weekly', rotationTrigger: 'quota_exhausted' },
+    dispatch: {
+      scoreWeights: { alreadyActive: 50, headroom: 20, concurrency: 5, weekWindowReset: 15 },
+      rejectedReasonsTop: 2,
+    },
+  },
+  version: 3,
+  updatedBy: 'admin:0a1b2c3d',
+  updatedAt: '2026-12-27T13:40:00.000Z',
+};
+
+registerMock('policy:record', async () => MOCK_POLICY_RECORD);
+
+// ---------- mock：policy:events（派单理由表） ----------
+
+/** mock 派单事件的统一 kind；与 live 候选一致（fakeAdminApi dispatch_finished 种子）。 */
+const DISPATCH_EVENT_KIND = 'dispatch_finished';
+
+/** 派单事件 details 的打分对象（键与 fakeAdminApi 种子一致，缺列由页面显示「—」）。 */
+type MockScore = { alreadyActive: number; headroom: number; concurrency: number; weekWindowReset?: number };
+
+/** fixtures 行的打分/落选结构化转录：数值从 POLICY.dispatchReasons 的展示串抄写。 */
+const MOCK_DISPATCH_DETAILS: { score: MockScore; rejected: { identityId: string; reason: string }[] }[] = [
+  {
+    score: { alreadyActive: 50, headroom: 8, concurrency: -5 },
+    rejected: [
+      { identityId: 'seat-0187', reason: '预警 B 停派' },
+      { identityId: 'seat-0203', reason: '用完 A' },
+    ],
+  },
+  {
+    score: { alreadyActive: 50, headroom: 20, concurrency: 5, weekWindowReset: 15 },
+    rejected: [
+      { identityId: 'seat-0234', reason: '限速冷却' },
+      { identityId: 'seat-0219', reason: '并发满' },
+    ],
+  },
+  {
+    score: { alreadyActive: 50, headroom: 2, concurrency: 0 },
+    rejected: [
+      { identityId: 'seat-0234', reason: '限速冷却' },
+      { identityId: 'seat-0240', reason: '模型不可用' },
+    ],
+  },
+  {
+    score: { alreadyActive: 50, headroom: 20, concurrency: 5 },
+    rejected: [
+      { identityId: 'seat-0187', reason: '余量不足' },
+      { identityId: 'seat-0211', reason: '并发满' },
+    ],
+  },
+  {
+    score: { alreadyActive: 50, headroom: 18, concurrency: 2 },
+    rejected: [
+      { identityId: 'seat-0219', reason: '在岗时长不足' },
+      { identityId: 'seat-0240', reason: '限速冷却' },
+    ],
+  },
+  {
+    score: { alreadyActive: 50, headroom: 12, concurrency: 5 },
+    rejected: [
+      { identityId: 'seat-0187', reason: '预警 B 停派' },
+      { identityId: 'seat-0203', reason: '用完 A' },
+    ],
+  },
+  {
+    score: { alreadyActive: 50, headroom: 16, concurrency: -5 },
+    rejected: [
+      { identityId: 'seat-0234', reason: '限速冷却' },
+      { identityId: 'seat-0219', reason: '模型不可用' },
+    ],
+  },
+];
+
+/**
+ * dispatchReasons → SchedulingEventRow：fixtures 新事件在前，event_id 升序
+ * 与之相反（服务端 ORDER BY event_id）；ts 用当日 UTC 时刻合成（仅 mock 展示）。
+ * 行集按 event_id 升序排列后再参与分页，与 fakeAdminApi/真实服务的顺序一致。
+ */
+const MOCK_DISPATCH_EVENTS: SchedulingEventRow[] = POLICY.dispatchReasons
+  .map((row, index) => ({
+    eventId: POLICY.dispatchReasons.length - index,
+    ts: `2026-12-27T${row.time}.000Z`,
+    identityId: row.identity,
+    callerId: 'caller-alpha',
+    kind: DISPATCH_EVENT_KIND,
+    reason: `会话 ${row.session} 派单完成`,
+    correlationId: `req_mock_disp_${index + 1}`,
+    actor: null,
+    sourceIp: null,
+    beforeState: 'warm_idle',
+    afterState: 'busy',
+    details: { session: row.session, ...MOCK_DISPATCH_DETAILS[index] },
+  }))
+  .sort((a, b) => a.eventId - b.eventId);
+
+/** mock 模拟器查询（api/console-data.ts 的 SchedulingEventsQuery 子集）。 */
+interface MockEventsQuery {
+  limit?: number;
+  offset?: number;
+  identityId?: string;
+  kind?: string;
+}
+
+registerMock('policy:events', async (rawQuery) => {
+  const query = (rawQuery ?? {}) as MockEventsQuery;
+  const limit = Math.min(Math.max(1, Math.trunc(query.limit ?? 50)), 200);
+  const offset = Math.max(0, Math.trunc(query.offset ?? 0));
+  const filtered = MOCK_DISPATCH_EVENTS.filter((row) => {
+    if (query.identityId !== undefined && row.identityId !== query.identityId) return false;
+    if (query.kind !== undefined && row.kind !== query.kind) return false;
+    return true;
+  });
+  return { events: filtered.slice(offset, offset + limit), total: filtered.length };
+});
