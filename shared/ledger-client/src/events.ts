@@ -38,6 +38,12 @@ export interface StartAttemptInput {
   received_at?: string;
   started_at?: string | null;
   window_reset_at?: string | null;
+  /**
+   * 调用方已为本尝试持有的标识（如 agy-shell 的 roundId=attempt-id 头）：显式
+   * 传入即复用，保证同一尝试的 start/finish 两行 attempt_id 一致（幂等键
+   * (correlation_id, attempt_no) 之外的身份锚点）。缺省由本模块生成。
+   */
+  attempt_id?: string;
 }
 
 /** 开始记录：入参字段加本模块生成的 attempt_id；received_at 缺省补当前时间。 */
@@ -95,9 +101,10 @@ export function generateAttemptId(): string {
 }
 
 /**
- * buildStartRecord 允许的入参键：StartAttemptInput 全字段，外加 attempt_id。
- * attempt_id 由本模块拥有：入参里带了不报错，但一律用新生成的值覆盖，
- * 避免调用方把上一次尝试的 attempt_id 带进来造成复用。
+ * buildStartRecord 允许的入参键：StartAttemptInput 全字段（含可选 attempt_id）。
+ * attempt_id 传入即复用（complete-ledger-pipeline 2.5：调用方持有本尝试标识时
+ * start/finish 同 id）；缺省由本模块生成。调用方纪律：只传本尝试的标识，
+ * 不跨尝试复用。
  */
 const START_RECORD_KEYS: ReadonlySet<string> = new Set([
   'channel',
@@ -122,8 +129,8 @@ const START_RECORD_KEYS: ReadonlySet<string> = new Set([
  * 构造开始记录。
  *
  * 用 contracts schema 校验 correlation_id 与 new_api_request_id，
- * 拒绝 attempt_id 之外的未知键；非法抛 LedgerValidationError。
- * attempt_id 总是新生成，received_at 缺省补当前时间。
+ * 拒绝未知键；非法抛 LedgerValidationError。
+ * attempt_id 显式传入即复用（缺省新生成），received_at 缺省补当前时间。
  */
 export function buildStartRecord(input: StartAttemptInput): StartRecord {
   const issues: string[] = [];
@@ -147,7 +154,7 @@ export function buildStartRecord(input: StartAttemptInput): StartRecord {
 
   return {
     ...input,
-    attempt_id: generateAttemptId(),
+    attempt_id: input.attempt_id ?? generateAttemptId(),
     received_at: input.received_at ?? new Date().toISOString(),
   };
 }

@@ -16,6 +16,7 @@
     "@deepseek-ai/dsh-attachment": "0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
     "@jupiter/contracts": "file:../../shared/contracts",
+    "@jupiter/ledger-client": "file:../../shared/ledger-client",
     "zod": "^4.6.7"
   },
   "devDependencies": {

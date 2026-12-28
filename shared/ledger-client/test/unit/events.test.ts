@@ -169,15 +169,21 @@ describe('buildStartRecord', () => {
     expect(error.issues).toContain('unknown_field');
   });
 
-  it('入参里的 attempt_id 不视为未知键：不抛错，且由模块重新生成覆盖', () => {
+  it('入参里的 attempt_id 显式传入即复用（complete-ledger-pipeline 2.5：start/finish 同 id）', () => {
+    const callerHeld = 'att_123e4567-e89b-42d3-a456-426614174000';
     const record = buildStartRecord({
       ...START_INPUT,
-      attempt_id: 'att_123e4567-e89b-42d3-a456-426614174000',
-    } as unknown as StartAttemptInput);
-    expect(record.attempt_id).toMatch(ATTEMPT_ID_PATTERN);
-    expect(record.attempt_id).not.toBe(
-      'att_123e4567-e89b-42d3-a456-426614174000',
-    );
+      attempt_id: callerHeld,
+    });
+    expect(record.attempt_id).toBe(callerHeld);
+  });
+
+  it('缺省 attempt_id 仍由模块新生成（不传不复用的语义不变）', () => {
+    const first = buildStartRecord(START_INPUT);
+    const second = buildStartRecord(START_INPUT);
+    expect(first.attempt_id).toMatch(ATTEMPT_ID_PATTERN);
+    expect(second.attempt_id).toMatch(ATTEMPT_ID_PATTERN);
+    expect(first.attempt_id).not.toBe(second.attempt_id);
   });
 });
 

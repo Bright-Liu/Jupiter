@@ -57,6 +57,9 @@ export const KNOWN_ENV_NAMES: readonly string[] = [
   'AGY_SHELL_TRAJECTORY_RETENTION_DAYS',
   'AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED',
   'AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN',
+  'LEDGER_URL',
+  'LEDGER_WRITER_TOKEN',
+  'LEDGER_ENABLED',
   'AGY_BIN',
   'AGY_STATE_DIR',
 ];
@@ -169,6 +172,12 @@ const envSchema = z
     }),
     AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED: booleanField('AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED', true),
     AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN: booleanField('AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN', false),
+    // 台账 HTTP 上报（complete-ledger-pipeline tasks 2.5）：URL 缺省不上报；
+    // LEDGER_WRITER_TOKEN 是服务间写令牌（redactEnv 只列名不列值）；enabled
+    // 缺省 true（URL 存在即上报），字面量 false 是部署回滚开关。
+    LEDGER_URL: optionalString('LEDGER_URL'),
+    LEDGER_WRITER_TOKEN: optionalString('LEDGER_WRITER_TOKEN'),
+    LEDGER_ENABLED: booleanField('LEDGER_ENABLED', true),
     AGY_BIN: optionalString('AGY_BIN'),
   })
   .superRefine((val, ctx) => {
@@ -232,6 +241,15 @@ export interface ProductionConfig {
   trajectoryCleanupEnabled: boolean;
   /** 轨迹清理 dry-run：true 时只记录待删清单不删除。 */
   trajectoryCleanupDryRun: boolean;
+  /** 台账 HTTP 上报配置（complete-ledger-pipeline tasks 2.5）：url null=不上报。 */
+  ledger: {
+    /** seat-ledger 基地址（LEDGER_URL）；null 为未配置（不上报）。 */
+    url: string | null;
+    /** 服务间写令牌（LEDGER_WRITER_TOKEN，与 seat-ledger LEDGER_WRITER_TOKENS 某项同值）。 */
+    token: string | null;
+    /** 显式开关（LEDGER_ENABLED，缺省 true；false 是部署回滚开关）。 */
+    enabled: boolean;
+  };
   breaker: {
     windowMs: number;
     rateLimitThreshold: number;
@@ -277,6 +295,11 @@ export function loadProductionConfig(env: NodeJS.ProcessEnv = process.env): Prod
     trajectoryRetentionDays: v.AGY_SHELL_TRAJECTORY_RETENTION_DAYS,
     trajectoryCleanupEnabled: v.AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED,
     trajectoryCleanupDryRun: v.AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN,
+    ledger: {
+      url: v.LEDGER_URL ?? null,
+      token: v.LEDGER_WRITER_TOKEN ?? null,
+      enabled: v.LEDGER_ENABLED,
+    },
     breaker: {
       windowMs: v.AGY_SHELL_WINDOW_MS,
       rateLimitThreshold: v.AGY_SHELL_429_THRESHOLD,

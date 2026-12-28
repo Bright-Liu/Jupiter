@@ -35,6 +35,12 @@ export interface ShellConfig {
   trajectoryRetentionDays: number;
   trajectoryCleanupEnabled: boolean;
   trajectoryCleanupDryRun: boolean;
+  /** 台账 HTTP 上报配置（complete-ledger-pipeline tasks 2.5）：server sink 装配消费。 */
+  ledger: {
+    url: string | null;
+    token: string | null;
+    enabled: boolean;
+  };
   breaker: {
     /** Rolling window (ms) for counting upstream 429s. Default 10 min per production design 6.2. */
     windowMs: number;
@@ -80,6 +86,7 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     trajectoryRetentionDays: cfg.trajectoryRetentionDays,
     trajectoryCleanupEnabled: cfg.trajectoryCleanupEnabled,
     trajectoryCleanupDryRun: cfg.trajectoryCleanupDryRun,
+    ledger: cfg.ledger,
     breaker: {
       windowMs: cfg.breaker.windowMs,
       rateLimitThreshold: cfg.breaker.rateLimitThreshold,
