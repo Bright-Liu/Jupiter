@@ -223,6 +223,25 @@ spec:
                 secretKeyRef:
                   name: seat-agent-secret
                   key: agent-service-token
+            # 出海代理预案（harden-egress-network design D7）：agy/agy-shell 的
+            # GE 端点流量全部走集群内隧道代理面（无认证，授权靠 egress-tunnel
+            # 的 ingress NetworkPolicy）。NO_PROXY 必须含回环与集群内地址：
+            # agy-shell 监听 127.0.0.1:8787，不进 NO_PROXY 时 seat-agent→agy-shell
+            # 的内部调用会被送进代理。
+            # 两跳 env 均为黑名单透传（2026-12-28 静态核对，tasks 3.3，无需改码）：
+            # seat-agent→agy-shell 经 sanitizeShellEnv 只剔 AGY_STATE_DIR
+            # （services/seat-agent/src/shell-process.ts:104-110，instance.ts:206
+            # 从 process.env 全量组装）；agy-shell→agy 经 createSanitizedAgyEnv
+            # 只剔四个授权键（services/agy-shell/src/vendor/binary.ts:15 与
+            # :109，acp-client.ts:197 spawn 时使用）。HTTP(S)_PROXY/NO_PROXY
+            # 两跳均可达。agy（Go 二进制）实际是否按代理惯例走这条路归 E1
+            # 真机验证（tasks 4.3），未验证前不得宣称 agy 出口已隔离。
+            - name: HTTP_PROXY
+              value: http://egress-proxy.<NAMESPACE>.svc.cluster.local:3128
+            - name: HTTPS_PROXY
+              value: http://egress-proxy.<NAMESPACE>.svc.cluster.local:3128
+            - name: NO_PROXY
+              value: localhost,127.0.0.1,::1,.svc,.cluster.local
             # agy-shell 运行树经 emptyDir 供给（initContainer 已灌入）。
             - name: AGY_AGENT_SHELL_ENTRY
               value: /srv/services/agy-shell/dist/main.js
