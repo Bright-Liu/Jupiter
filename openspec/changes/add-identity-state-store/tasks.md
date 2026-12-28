@@ -24,7 +24,8 @@
 
 ## 5. 九江真机上线（外部依赖：现场）
 
-- [ ] 5.1 BLOCKED-ON-现场与 add-seat-dispatch 4.2-4.5：现场经 minio-console 完成 bucket 创建与 jupiter 独立 AccessKey 申请、核对 `MINIO_SECURE` 取值；seat-agent 以新模板上线、用户完成初灌、身份注册。预期 Pod ready、初灌后身份授权态经拉取可用。
+- [ ] 5.1 BLOCKED-ON-add-seat-dispatch 4.2-4.5：seat-agent 以新模板上线、用户完成初灌、身份注册。预期 Pod ready、初灌后身份授权态经拉取可用。备份源接入已完成，见子项 5.1.1。
+  - [x] 5.1.1 备份源接入（2026-12-28 完成；用户确认照既有应用先例由 Agent 经集群代建）：bucket `jupiter-identities` 由用户在 minio-console 创建；MinIO 用户 `jupiter-sync` 与桶级策略 `jupiter-identities-rw`（仅该桶可见可读写；范围证据=受限账号列桶仅见此桶）经 minio-0 内置 mc 创建，密钥明文未打印、未落仓库；`MINIO_SECURE=false` 定案（对齐 new-pms 接线），端点 `http://minio.infra.svc.cluster.local:9000`；Secret `minio-credentials@jupiter` 已注入真值（sk 尾 4 位 dd35 供用户核对）；端到端验证 Pod（state-sync:15bc66f）四断言通过：jupiter→infra 跨命名空间空桶拉取、推探针桶内可见、删本地文件后 pull 恢复、清理探针后桶恢复空。验证 Pod 已删。
 - [ ] 5.2 漂移与恢复真机抽验：删 Pod 重建拉取恢复；条件允许时演练节点故障场景。预期授权态完整、身份无需重新初灌。验证结论回填本 change 并更新 README 验证状态节（未实测项不得冒充已验证）。
 
 ## Workflow follow-up
