@@ -1,6 +1,6 @@
 {
   "$comment": "黄金测试向量清单（add-contracts-neutral-artifacts design.md D5 / tasks 3.1）。每条向量对应 vectors/<id>.json，文件字段为 id、kind、target、input、expected。kind=schema 的向量由 test/golden-vectors.test.ts（Zod 正本）与 test/schema-cross-validation.test.ts（ajv）双消费，两侧判定必须一致。kind=policy 的向量走 TS 运行时（errorCodeSchema、buildStickyKey/parseStickyKey、buildPodHeartbeatKey/parsePodHeartbeatKey）与 data/error-codes.json 的 draft 标记判定，不进 ajv，未来 Go 直接读本清单与目录数据复现同样判定。明确排除且不得新增夹具的主题：usageSource: intermediate 防双计、usage.raw 日志剥离、*_local 后缀字段；它们是 agy-runtime 行为，不是 contracts 规则。本向量集也不声称覆盖 agy-shell 映射规则（design.md Risks 第四条）。",
-  "vector_count": 50,
+  "vector_count": 58,
   "vectors": [
     {
       "id": "channel1-ledger-event-valid",
@@ -351,6 +351,62 @@
       "target": "sessionKeyComponentsSchema",
       "file": "vectors/pod-heartbeat-key-components-valid.json",
       "expected": "accept"
+    },
+    {
+      "id": "channel3-ledger-event-valid",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-ledger-event-valid.json",
+      "expected": "accept"
+    },
+    {
+      "id": "channel3-usage-missing-valid",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-usage-missing-valid.json",
+      "expected": "accept"
+    },
+    {
+      "id": "channel3-fallback-false-rejected",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-fallback-false-rejected.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel3-unknown-family-rejected",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-unknown-family-rejected.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel3-forbidden-prompt-text",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-forbidden-prompt-text.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel3-forbidden-new-api-token",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-forbidden-new-api-token.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel3-forbidden-employee-email",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-forbidden-employee-email.json",
+      "expected": "reject"
+    },
+    {
+      "id": "channel3-forbidden-employee-amount",
+      "kind": "schema",
+      "target": "channel3LedgerEventSchema",
+      "file": "vectors/channel3-forbidden-employee-amount.json",
+      "expected": "reject"
     }
   ]
 }

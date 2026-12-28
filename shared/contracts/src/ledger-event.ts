@@ -17,9 +17,34 @@ import { z } from 'zod';
 
 import { correlationIdSchema, attemptIdSchema, newApiRequestIdSchema } from './correlation.js';
 
-/** 通道归属，取值与错误码目录的 channel1/channel2 同义（§6.3 两套调度形态）。 */
-export const LEDGER_CHANNEL_VALUES = ['channel1', 'channel2'] as const;
+/**
+ * 通道归属：channel1/channel2 与错误码目录同义（§6.3 两套调度形态）；
+ * channel3（add-payg-fallback-guard）是官方 API PAYG 兜底事件——它没有开始项、
+ * 没有 seat 字段组，只在终态项与事件 schema 的判别联合中出现。
+ */
+export const LEDGER_CHANNEL_VALUES = ['channel1', 'channel2', 'channel3'] as const;
 export type LedgerChannel = (typeof LEDGER_CHANNEL_VALUES)[number];
+
+/**
+ * 兜底家族枚举（add-payg-fallback-guard tasks 1.4）：caller 的
+ * allowed_fallback_families 与 channel3 台账 family 字段的合法值集合。
+ * 当前唯一合法值 official-api（族一 A：Gemini Developer API 与 Vertex AI 平台
+ * API 上的官方 generateContent）；新增家族走 OpenSpec 变更评审。
+ */
+export const FALLBACK_FAMILY_VALUES = ['official-api'] as const;
+export type FallbackFamily = (typeof FALLBACK_FAMILY_VALUES)[number];
+
+/**
+ * 官方 API PAYG 用量的 quotatype 固定值（add-payg-fallback-guard design 7.3）。
+ * quotatype 本身保持自由字符串（不破坏 channel2 现有取值），channel3 事件
+ * 固定写入该值并在 schema 用 literal 锁死；对账按 family=official-api 且
+ * quotatype=official-api-payg 筛选。
+ */
+export const PAYG_QUOTA_TYPE = 'official-api-payg';
+
+/** channel3 事件的官方 provider 枚举（payg_fallback_policies.provider 同词表）。 */
+export const PAYG_PROVIDER_VALUES = ['gemini-dev', 'vertex'] as const;
+export type PaygProvider = (typeof PAYG_PROVIDER_VALUES)[number];
 
 /** 尝试结果状态。 */
 export const LEDGER_RESULT_STATUS_VALUES = ['success', 'failed'] as const;
@@ -144,14 +169,88 @@ export const channel1LedgerEventSchema = z
   })
   .strict();
 
+/*
+ * channel3（官方 API PAYG 兜底事件，add-payg-fallback-guard design 7.3）。
+ *
+ * 一次受控付费兜底一条事件：family/fallback 是常量字段（strict 下常量即归属保证，
+ * 官方流量与通道一按次事件、通道二坐席池事件严格区分）。坐席字段组对官方流量
+ * 不适用，用 origin 组替代（provider/project_ref/credential_ref，绝不存凭据值）；
+ * 关联/时间字段组复用。attempt_no 固定 1（兜底是独立的一次付费尝试，不换号），
+ * switched_identity 固定 false，均在 schema 层用 literal 锁死。
+ */
+
+/** channel3 结果组：复用通道二字段名，attempt_no/switched_identity 收紧为常量。 */
+const channel3ResultGroup = z
+  .object({
+    status: z.enum(LEDGER_RESULT_STATUS_VALUES),
+    error_class: z.string().min(1).nullable(),
+    switched_identity: z.literal(false),
+    attempt_no: z.literal(1),
+    first_chunk_ms: z.number().nonnegative().nullable(),
+    total_ms: z.number().nonnegative().nullable(),
+  })
+  .strict();
+
+/** channel3 origin 组：官方流量的来源面（替代坐席字段组）。 */
+const channel3OriginGroup = z
+  .object({
+    /** 官方 provider（PAYG_PROVIDER_VALUES），与 policy.provider 同词表。 */
+    provider: z.enum(PAYG_PROVIDER_VALUES),
+    /**
+     * GCP 项目标识。非数字 project ID（如 my-project）；纯数字项目号按
+     * assistant-adapter 脱敏纪律不进台账（数字项目号等同资源标识，泄漏面大）。
+     */
+    project_ref: z
+      .string()
+      .min(1)
+      .refine((value) => !/^\d+$/.test(value), 'project_ref 必须是非数字项目 ID'),
+    /** 凭据引用名（如 secret:seat-router-secret/GEMINI_API_KEY），绝不含凭据值。 */
+    credential_ref: z.string().min(1),
+  })
+  .strict();
+
+/** channel3 官方用量组：usageMetadata 五字段如实映射，quotatype 固定 official-api-payg。 */
+const channel3Usage = z
+  .object({
+    prompt_tokens: z.number().int().nonnegative(),
+    candidates_tokens: z.number().int().nonnegative(),
+    thoughts_tokens: z.number().int().nonnegative(),
+    cached_tokens: z.number().int().nonnegative(),
+    total_tokens: z.number().int().nonnegative(),
+    quotatype: z.literal(PAYG_QUOTA_TYPE),
+  })
+  .strict();
+
+/**
+ * channel3 用量联合：完整五字段 | 缺失标记（复用通道二的缺失形态与 reason 词表）。
+ * 成功但上游缺 usageMetadata 时 MUST 用缺失标记（usage_unavailable），不写零值冒充。
+ */
+const channel3UsageUnion = z.union([channel3Usage, channel2UsageMissingSchema]);
+
+/** 官方 API PAYG 兜底台账事件。 */
+export const channel3LedgerEventSchema = z
+  .object({
+    channel: z.literal('channel3'),
+    family: z.enum(FALLBACK_FAMILY_VALUES),
+    fallback: z.literal(true),
+    correlation: correlationGroup,
+    origin: channel3OriginGroup,
+    result: channel3ResultGroup,
+    time: timeGroup,
+    usage: channel3UsageUnion,
+  })
+  .strict();
+
 /** 台账事件统一 schema，按 channel 判别。 */
 export const ledgerEventSchema = z.discriminatedUnion('channel', [
   channel2LedgerEventSchema,
   channel1LedgerEventSchema,
+  channel3LedgerEventSchema,
 ]);
 
 export type Channel2LedgerEvent = z.infer<typeof channel2LedgerEventSchema>;
 export type Channel1LedgerEvent = z.infer<typeof channel1LedgerEventSchema>;
+export type Channel3LedgerEvent = z.infer<typeof channel3LedgerEventSchema>;
 export type LedgerEvent = z.infer<typeof ledgerEventSchema>;
 
 /*
@@ -234,14 +333,35 @@ export type Channel1FinishItem = z.infer<typeof channel1FinishItemSchema>;
 export type Channel2FinishItem = z.infer<typeof channel2FinishItemSchema>;
 
 /**
- * ingest 条目：event_kind 判别的开始项 | 通道一终态项 | 通道二终态项。
- * 两个终态项的 event_kind 同为 attempt_finish，zod 判别联合不允许重复判别值，
- * 这里用普通三选一 union（按条校验，条数上限内性能足够）。
+ * 终态项（channel3，add-payg-fallback-guard）：origin 组替代 seat 组，
+ * family/fallback 常量字段与事件 schema 同构。PAYG 兜底不产生开始项
+ * （一次付费尝试只写终态事件），ingest 信封只放行其终态项。
+ */
+export const channel3FinishItemSchema = z
+  .object({
+    event_kind: z.literal('attempt_finish'),
+    channel: z.literal('channel3'),
+    family: z.enum(FALLBACK_FAMILY_VALUES),
+    fallback: z.literal(true),
+    correlation: correlationGroup,
+    origin: channel3OriginGroup,
+    result: channel3ResultGroup,
+    time: timeGroup,
+    usage: channel3UsageUnion,
+  })
+  .strict();
+export type Channel3FinishItem = z.infer<typeof channel3FinishItemSchema>;
+
+/**
+ * ingest 条目：event_kind 判别的开始项 | 通道一终态项 | 通道二终态项 |
+ * channel3 终态项。多个终态项的 event_kind 同为 attempt_finish，zod 判别联合
+ * 不允许重复判别值，这里用普通 union（按条校验，条数上限内性能足够）。
  */
 export const ledgerIngestItemSchema = z.union([
   attemptStartItemSchema,
   channel1FinishItemSchema,
   channel2FinishItemSchema,
+  channel3FinishItemSchema,
 ]);
 export type LedgerIngestItem = z.infer<typeof ledgerIngestItemSchema>;
 

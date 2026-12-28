@@ -22,6 +22,7 @@ const EXPECTED_STATUS_BY_CODE: Readonly<Record<AppErrorCode, number>> = {
   model_dispatch_unavailable: 503,
   model_dispatch_upstream_error: 502,
   model_dispatch_timeout: 504,
+  payg_budget_exceeded: 503,
   internal_error: 500,
 };
 

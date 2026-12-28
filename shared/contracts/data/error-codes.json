@@ -107,6 +107,14 @@
     },
     {
       "channel": "platform",
+      "code": "payg_budget_exceeded",
+      "description": "PAYG 付费兜底预算闸门拒绝：本次兜底将超出 fallback policy 的日/月 token 或请求上限，调用前硬停；窗口重置或管理员调额后可重试",
+      "draft": false,
+      "httpStatus": 503,
+      "retry": "none"
+    },
+    {
+      "channel": "platform",
       "code": "internal_error",
       "description": "未分类服务端错误",
       "draft": false,

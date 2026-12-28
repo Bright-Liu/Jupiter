@@ -24,6 +24,7 @@ export type AppErrorCode =
   | 'model_dispatch_unavailable'
   | 'model_dispatch_upstream_error'
   | 'model_dispatch_timeout'
+  | 'payg_budget_exceeded'
   | 'unsupported_content'
   | 'image_input_unsupported'
   | 'internal_error';
@@ -41,6 +42,7 @@ const STATUS_BY_CODE: Record<AppErrorCode, number> = {
   model_dispatch_unavailable: 503,
   model_dispatch_upstream_error: 502,
   model_dispatch_timeout: 504,
+  payg_budget_exceeded: 503,
   unsupported_content: 400,
   image_input_unsupported: 400,
   internal_error: 500,

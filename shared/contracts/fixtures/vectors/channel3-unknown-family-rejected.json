@@ -1,0 +1,39 @@
+{
+  "id": "channel3-unknown-family-rejected",
+  "kind": "schema",
+  "target": "channel3LedgerEventSchema",
+  "input": {
+    "channel": "channel3",
+    "family": "vertex-private",
+    "fallback": true,
+    "correlation": {
+      "caller_id": "newapi-jiujiang",
+      "correlation_id": "req_2f6a9c1e",
+      "model": "gemini-3.8-flash"
+    },
+    "origin": {
+      "provider": "gemini-dev",
+      "project_ref": "jupiter-payg",
+      "credential_ref": "secret:seat-router-secret/GEMINI_API_KEY"
+    },
+    "result": {
+      "status": "success",
+      "error_class": null,
+      "switched_identity": false,
+      "attempt_no": 1,
+      "first_chunk_ms": null,
+      "total_ms": 5210
+    },
+    "time": {
+      "received_at": "2026-12-28T08:00:00Z",
+      "started_at": "2026-12-28T08:00:00Z",
+      "finished_at": "2026-12-28T08:00:05Z",
+      "window_reset_at": null
+    },
+    "usage": {
+      "status": "missing",
+      "reason": "usage_unavailable"
+    }
+  },
+  "expected": "reject"
+}

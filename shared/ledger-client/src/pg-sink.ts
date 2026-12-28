@@ -57,6 +57,13 @@ export interface PersistEventBatchOptions {
   recomputeAggregates?: AggregateRecomputer;
 }
 
+/**
+ * channel3（官方 API PAYG 兜底）在 attempts 表身份列的稳定占位
+ * （add-payg-fallback-guard design 7.3：官方流量没有坐席身份，NOT NULL 身份列
+ * 写该占位；真身来源字段在 origin 组）。占位不参与 identity 维度聚合。
+ */
+export const PAYG_IDENTITY_PLACEHOLDER = 'payg-official-api';
+
 /** 已挂过 error 监听的借出连接（pg Pool 复用同一 client 对象，防监听累积）。 */
 const errorHookedClients = new WeakSet<object>();
 
@@ -198,6 +205,16 @@ export function buildEndInsert(events: LedgerEvent[]): { sql: string; params: un
     const base = index * columns.length;
     values.push(`(${columns.map((_, i) => `$${base + i + 1}`).join(', ')})`);
     const isChannel1 = event.channel === 'channel1';
+    // channel3（PAYG 兜底）没有坐席字段组：NOT NULL 身份列写稳定占位
+    // （design 7.3），scope 记官方 provider，来源真身在 origin 组。
+    const seat = {
+      identity_id: event.channel === 'channel3' ? PAYG_IDENTITY_PLACEHOLDER : event.seat.identity_id,
+      scope: event.channel === 'channel3' ? event.origin.provider : event.seat.scope,
+      pod: event.channel === 'channel3' ? null : event.seat.pod,
+      slot: event.channel === 'channel3' ? null : event.seat.slot,
+      internal_session_id:
+        event.channel === 'channel3' ? PAYG_IDENTITY_PLACEHOLDER : event.seat.internal_session_id,
+    };
     // usage 是「完整用量 | 缺失标记」联合（contracts ledger-event）：缺失形态
     // 不落任何 token/quotatype 数值（NULL，不写零值冒充），通道一只有 query_count=1。
     const usageFull = !isChannel1 && 'prompt_tokens' in event.usage ? event.usage : undefined;
@@ -208,11 +225,11 @@ export function buildEndInsert(events: LedgerEvent[]): { sql: string; params: un
       event.correlation.caller_id,
       event.correlation.model,
       event.channel,
-      event.seat.identity_id,
-      event.seat.scope,
-      event.seat.pod,
-      event.seat.slot,
-      event.seat.internal_session_id,
+      seat.identity_id,
+      seat.scope,
+      seat.pod,
+      seat.slot,
+      seat.internal_session_id,
       event.result.status,
       event.result.error_class,
       event.result.switched_identity,
@@ -263,6 +280,8 @@ export function deriveAffectedKeys(batch: QueueItem[]): AffectedKey[] {
   for (const item of batch) {
     if (item.kind === 'start') {
       const record = item.record as StartRecord;
+      // channel3 没有开始项（PAYG 只写终态事件）；防御性跳过，不进 identity 聚合。
+      if (record.channel === 'channel3') continue;
       const kind = deriveLedgerKind(record.channel, record.model);
       const windowAt = record.started_at ?? record.received_at;
       addKey(keys, {
@@ -274,6 +293,9 @@ export function deriveAffectedKeys(batch: QueueItem[]): AffectedKey[] {
       continue;
     }
     const event = item.record as LedgerEvent;
+    // channel3（PAYG 兜底）不进 identity 维度聚合：身份列是占位，按 policy 维度
+    // 的聚合与对账归 complete-ledger-pipeline 对齐（design 7.3 跨 change 点）。
+    if (event.channel === 'channel3') continue;
     const kind = deriveLedgerKind(event.channel, event.correlation.model);
     addKey(keys, {
       identity_id: event.seat.identity_id,

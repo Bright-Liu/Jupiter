@@ -250,6 +250,7 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     description: '粘滞绑定命中续期结果计数，result 白名单 renewed/failed',
     source: 'harden-dispatch-state-machine design.md D7',
   },
+
   // 台账服务端指标（complete-ledger-pipeline tasks 4.4 登记，原名由 add-seat-ledger
   // task 10 与 tasks 3.6 先行产出）：seat-ledger /metrics 暴露，命名与
   // services/seat-ledger/src/metrics.ts 的 LEDGER_METRIC_NAMES 一一对应。
@@ -348,6 +349,68 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     labels: [],
     description: '入库终态事件 error_class 非空但未登记分类词表的计数（词表漂移信号）',
     source: 'complete-ledger-pipeline tasks 1.1/4.4',
+  },
+  // PAYG 付费兜底指标（add-payg-fallback-guard design 7.2）：官方 API 兜底的
+  // 尝试/耗时/预算/开关与告警信号。标签值纪律：只用 caller_id、policy_id、
+  // 授权 model pattern（非客户端原始模型串）与有界枚举；绝不含密钥、项目
+  // 数字 ID 或提示词。告警规则需求（PAYGSwitchEnabled 等 4 条）交付
+  // add-observability-stack 合并，规则阈值与本组指标名一致。
+  {
+    name: 'jupiter_payg_fallback_total',
+    type: 'counter',
+    labels: [CALLER_LABEL, 'model', 'policy_id', 'result'],
+    description:
+      'PAYG 兜底尝试计数，result 白名单 success/budget_denied/kill_switch/unauthorized/provider_auth_error/provider_rate_limited/provider_error/provider_timeout/invalid_request',
+    source: 'add-payg-fallback-guard design 7.2',
+  },
+  {
+    name: 'jupiter_payg_fallback_duration_ms',
+    type: 'histogram',
+    labels: [CALLER_LABEL, 'model', 'result'],
+    description: 'PAYG 付费上游调用耗时（毫秒），按 result 区分成败',
+    source: 'add-payg-fallback-guard design 7.2',
+  },
+  {
+    name: 'jupiter_payg_budget_usage_ratio',
+    type: 'gauge',
+    labels: ['policy_id', 'period'],
+    description: 'PAYG 预算用量比（已用+预留 / 上限），period 取 day/month，预算告警主指标',
+    source: 'add-payg-fallback-guard design 7.2',
+  },
+  {
+    name: 'jupiter_payg_budget_tokens_used',
+    type: 'gauge',
+    labels: ['policy_id', 'period', 'kind'],
+    description: 'PAYG 预算窗口 token 计数，period 取 day/month，kind 取 used/reserved',
+    source: 'add-payg-fallback-guard design 7.2',
+  },
+  {
+    name: 'jupiter_payg_spend_micro_usd',
+    type: 'gauge',
+    labels: ['policy_id', 'period'],
+    description: 'PAYG 平台估算花费（微美元，静态单价表估算；非 GCP 官方账单数字）',
+    source: 'add-payg-fallback-guard design 7.2',
+  },
+  {
+    name: 'jupiter_payg_enabled',
+    type: 'gauge',
+    labels: [],
+    description: 'PAYG 兜底全局开关状态（0=关 1=开）；开关规则需求交 add-observability-stack',
+    source: 'add-payg-fallback-guard design 7.2',
+  },
+  {
+    name: 'jupiter_payg_kill_switch',
+    type: 'gauge',
+    labels: [],
+    description: 'PAYG kill switch 状态（0=正常 1=全停）；kill 告警规则需求交 add-observability-stack',
+    source: 'add-payg-fallback-guard design 7.2',
+  },
+  {
+    name: 'jupiter_payg_alerts_total',
+    type: 'counter',
+    labels: ['type'],
+    description: 'PAYG 告警事件计数，type 白名单 near_limit/hard_stop/config_enabled',
+    source: 'add-payg-fallback-guard design 7.2',
   },
 ];
 

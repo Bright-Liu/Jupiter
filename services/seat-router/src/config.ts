@@ -71,6 +71,27 @@ export interface AppConfig {
    * （后者语义是未启用的 auto 评估间隔，不复用）。
    */
   capacityMetricsIntervalMs: number;
+  /**
+   * PAYG 付费兜底启动总闸（PAYG_FALLBACK_ENABLED，add-payg-fallback-guard）：
+   * 只作运行时 payg_settings.enabled 的缺省值与部署期总闸，默认 false。
+   * false（含未配置）时不装配 provider，兜底按未启用拒绝，保证默认零付费流量。
+   */
+  paygFallbackEnabled: boolean;
+  /** 官方 provider 选择（PAYG_PROVIDER）：gemini-dev | vertex，缺省 gemini-dev。 */
+  paygProvider: 'gemini-dev' | 'vertex';
+  /** Gemini Developer API key（GEMINI_API_KEY，Secret 注入，可选）。真值绝不进日志与仓库。 */
+  geminiApiKey?: string;
+  /** Vertex 服务账号 JSON（VERTEX_SA_JSON，Secret 注入，可选）。真值绝不进日志与仓库。 */
+  vertexSaJson?: string;
+  /** Vertex 项目 ID（VERTEX_PROJECT，标识非密钥，可选）。 */
+  vertexProject?: string;
+  /** Vertex 区域（VERTEX_LOCATION，标识非密钥，可选）。 */
+  vertexLocation?: string;
+  /** 付费上游调用超时（PAYG_UPSTREAM_TIMEOUT_MS，默认 60000）；须小于上游/调用方超时预算。 */
+  paygUpstreamTimeoutMs: number;
+  /** PAYG 配置快照 TTL（PAYG_CONFIG_CACHE_TTL_MS，默认 2000）：普通开关读缓存的存活期。 */
+  paygConfigCacheTtlMs: number;
+
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -176,6 +197,16 @@ const EnvSchema = z.object({
   CAPACITY_DRAIN_GATE_ENABLED: envBool.optional(),
   // complete-capacity-runtime D5：容量指标周期采集间隔（正整数毫秒，缺省 60000）。
   CAPACITY_METRICS_INTERVAL_MS: z.coerce.number().int().positive().optional(),
+  // PAYG 付费兜底（add-payg-fallback-guard）：开关默认 false；凭据只来自环境/Secret，
+  // 缺失不报错（未启用 PAYG 的默认部署必须零配置可启动）。
+  PAYG_FALLBACK_ENABLED: envBool.optional(),
+  PAYG_PROVIDER: z.enum(['gemini-dev', 'vertex']).optional(),
+  GEMINI_API_KEY: z.string().trim().min(1).optional(),
+  VERTEX_SA_JSON: z.string().trim().min(1).optional(),
+  VERTEX_PROJECT: z.string().trim().min(1).optional(),
+  VERTEX_LOCATION: z.string().trim().min(1).optional(),
+  PAYG_UPSTREAM_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  PAYG_CONFIG_CACHE_TTL_MS: z.coerce.number().int().positive().optional(),
 });
 
 /** 本地回合超时缺省值（毫秒）：默认续期开启时 90s < 120s TTL，升级即兼容。 */
@@ -201,6 +232,12 @@ export const DEFAULT_SCHEDULING_EVENT_PRUNE_INTERVAL_MS = 86_400_000;
 
 /** 事件清理单批删除上限缺省值（design D6）。 */
 export const DEFAULT_SCHEDULING_EVENT_PRUNE_BATCH_SIZE = 1_000;
+
+/** PAYG 付费上游超时缺省值（毫秒）：design 3.2（须小于上游/调用方超时预算）。 */
+export const DEFAULT_PAYG_UPSTREAM_TIMEOUT_MS = 60_000;
+
+/** PAYG 配置快照 TTL 缺省值（毫秒）：design 6.4（普通设置进程内快照 ≤ 2 秒）。 */
+export const DEFAULT_PAYG_CONFIG_CACHE_TTL_MS = 2_000;
 
 /**
  * 从进程环境加载并校验配置。
@@ -303,6 +340,14 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     responsesCompatDropUnsupported: values.RESPONSES_COMPAT_DROP_UNSUPPORTED ?? false,
     capacityDrainGateEnabled: values.CAPACITY_DRAIN_GATE_ENABLED ?? true,
     capacityMetricsIntervalMs: values.CAPACITY_METRICS_INTERVAL_MS ?? 60_000,
+    paygFallbackEnabled: values.PAYG_FALLBACK_ENABLED ?? false,
+    paygProvider: values.PAYG_PROVIDER ?? 'gemini-dev',
+    geminiApiKey: values.GEMINI_API_KEY,
+    vertexSaJson: values.VERTEX_SA_JSON,
+    vertexProject: values.VERTEX_PROJECT,
+    vertexLocation: values.VERTEX_LOCATION,
+    paygUpstreamTimeoutMs: values.PAYG_UPSTREAM_TIMEOUT_MS ?? DEFAULT_PAYG_UPSTREAM_TIMEOUT_MS,
+    paygConfigCacheTtlMs: values.PAYG_CONFIG_CACHE_TTL_MS ?? DEFAULT_PAYG_CONFIG_CACHE_TTL_MS,
   };
 }
 

@@ -23,7 +23,11 @@ import {
 
 /** 开始尝试事件的入参：调用方视角的扁平字段，attempt_id 由本模块生成。 */
 export interface StartAttemptInput {
-  channel: 'channel1' | 'channel2';
+  /**
+   * channel3（官方 API PAYG 兜底，add-payg-fallback-guard）仅类型面放行：
+   * 兜底一次付费尝试只写终态事件，PAYG 生产端不构造 channel3 开始记录。
+   */
+  channel: 'channel1' | 'channel2' | 'channel3';
   caller_id: string;
   correlation_id: string;
   new_api_request_id?: string;
@@ -44,6 +48,10 @@ export interface StartAttemptInput {
    * (correlation_id, attempt_no) 之外的身份锚点）。缺省由本模块生成。
    */
   attempt_id?: string;
+  /** channel3 origin 组字段（仅 channel3 语义需要；开始记录当前不产出，类型面对齐契约）。 */
+  provider?: string;
+  project_ref?: string;
+  credential_ref?: string;
 }
 
 /** 开始记录：入参字段加本模块生成的 attempt_id；received_at 缺省补当前时间。 */
@@ -123,6 +131,10 @@ const START_RECORD_KEYS: ReadonlySet<string> = new Set([
   'started_at',
   'window_reset_at',
   'attempt_id',
+  // channel3 origin 组（add-payg-fallback-guard）：类型面对齐契约，当前无生产方。
+  'provider',
+  'project_ref',
+  'credential_ref',
 ]);
 
 /**

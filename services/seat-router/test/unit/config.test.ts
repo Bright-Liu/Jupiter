@@ -256,6 +256,7 @@ describe('loadConfig', () => {
   });
 });
 
+
 // complete-capacity-runtime tasks 2.8：排空候选过滤开关。
 describe('loadConfig: CAPACITY_DRAIN_GATE_ENABLED', () => {
   it('defaults to true (drain gate on)', () => {
@@ -304,5 +305,43 @@ describe('loadConfig: CAPACITY_METRICS_INTERVAL_MS', () => {
         expect(error.message, badValue).not.toContain(badValue);
       }
     }
+describe('loadConfig PAYG（add-payg-fallback-guard tasks 1.7）', () => {
+  it('defaults PAYG to disabled gemini-dev with documented timeout/cache defaults', () => {
+    const config = loadConfig(VALID_MINIMAL_ENV);
+    expect(config.paygFallbackEnabled).toBe(false);
+    expect(config.paygProvider).toBe('gemini-dev');
+    expect(config.geminiApiKey).toBeUndefined();
+    expect(config.vertexSaJson).toBeUndefined();
+    expect(config.paygUpstreamTimeoutMs).toBe(60_000);
+    expect(config.paygConfigCacheTtlMs).toBe(2_000);
+  });
+
+  it('accepts explicit PAYG boolean and provider values', () => {
+    const config = loadConfig({
+      ...VALID_MINIMAL_ENV,
+      PAYG_FALLBACK_ENABLED: 'true',
+      PAYG_PROVIDER: 'vertex',
+      PAYG_UPSTREAM_TIMEOUT_MS: '30000',
+    });
+    expect(config.paygFallbackEnabled).toBe(true);
+    expect(config.paygProvider).toBe('vertex');
+    expect(config.paygUpstreamTimeoutMs).toBe(30_000);
+  });
+
+  it('rejects an unknown PAYG_PROVIDER by name without echoing the value', () => {
+    const error = expectConfigError({ ...VALID_MINIMAL_ENV, PAYG_PROVIDER: 'azure' });
+    expect(error.message).toContain('PAYG_PROVIDER');
+    expect(error.message).not.toContain('azure');
+  });
+
+  it('rejects a non-positive PAYG_UPSTREAM_TIMEOUT_MS by name', () => {
+    const error = expectConfigError({ ...VALID_MINIMAL_ENV, PAYG_UPSTREAM_TIMEOUT_MS: '0' });
+    expect(error.message).toContain('PAYG_UPSTREAM_TIMEOUT_MS');
+  });
+
+  it('secret variables stay optional: startup succeeds without any PAYG credential', () => {
+    const config = loadConfig(VALID_MINIMAL_ENV);
+    expect(config.geminiApiKey).toBeUndefined();
+    expect(config.vertexProject).toBeUndefined();
   });
 });

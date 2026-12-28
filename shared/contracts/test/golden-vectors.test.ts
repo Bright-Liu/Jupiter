@@ -12,6 +12,7 @@ import {
   callerKeyComponentSchema,
   channel1LedgerEventSchema,
   channel2LedgerEventSchema,
+  channel3LedgerEventSchema,
   classifyLedgerErrorClass,
   errorCodeSchema,
   identityKeyComponentSchema,
@@ -103,6 +104,7 @@ const sessionKeyComponentsZod = z.object({
 const SCHEMA_TARGETS: Record<string, z.ZodType> = {
   channel1LedgerEventSchema: channel1LedgerEventSchema,
   channel2LedgerEventSchema: channel2LedgerEventSchema,
+  channel3LedgerEventSchema: channel3LedgerEventSchema,
   identityStateEnum: identityStateSchema,
   sessionKeyComponentsSchema: sessionKeyComponentsZod,
   ledgerIngestEnvelopeSchema: ledgerIngestEnvelopeSchema,

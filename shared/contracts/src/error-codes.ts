@@ -152,6 +152,15 @@ export const ERROR_CODE_CATALOG: readonly ErrorCodeEntry[] = [
       '图像输入不是白名单 data URI 形态（远程 http(s) URL、MIME 不在 png/jpeg/webp/gif 白名单或 data 段无法解码）；远程抓取与 SSRF 防护由 add-multimodal-image-input 后续承接',
   },
   {
+    code: 'payg_budget_exceeded',
+    httpStatus: 503,
+    retry: 'none',
+    channel: 'platform',
+    draft: false,
+    description:
+      'PAYG 付费兜底预算闸门拒绝：本次兜底将超出 fallback policy 的日/月 token 或请求上限，调用前硬停；窗口重置或管理员调额后可重试',
+  },
+  {
     code: 'internal_error',
     httpStatus: 500,
     retry: 'none',

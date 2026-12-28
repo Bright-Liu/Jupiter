@@ -31,6 +31,7 @@ import {
   callerKeyComponentSchema,
   channel1LedgerEventSchema,
   channel2LedgerEventSchema,
+  channel3LedgerEventSchema,
   errorCodeEntrySchema,
   identityKeyComponentSchema,
   identityStateSchema,
@@ -64,6 +65,7 @@ const sessionKeyComponentsSchema = z.object({
 const SCHEMA_ARTIFACTS: readonly (readonly [string, z.ZodType])[] = [
   ['schemas/channel1-ledger-event.schema.json', channel1LedgerEventSchema],
   ['schemas/channel2-ledger-event.schema.json', channel2LedgerEventSchema],
+  ['schemas/channel3-ledger-event.schema.json', channel3LedgerEventSchema],
   ['schemas/error-code-entry.schema.json', errorCodeEntrySchema],
   ['schemas/identity-state.schema.json', identityStateSchema],
   ['schemas/session-key-components.schema.json', sessionKeyComponentsSchema],
