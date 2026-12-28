@@ -109,7 +109,10 @@ export function buildApp(deps: BuildAppDeps): FastifyInstance {
     metrics,
     syncMetrics: deps.syncMetrics,
   });
-  registerIngestRoutes(app, { config: deps.config, pool: deps.pool });
+  // ingest 写计数（tasks 2.6）：直接累加进本 metrics 实例（与 syncFromClient
+  // 的 LedgerClient 差值同步并存，两者数据源不重叠——LedgerClient 现只承接
+  // 悬挂扫描回填，不再有队列写入）。
+  registerIngestRoutes(app, { config: deps.config, pool: deps.pool, metrics });
   registerAttemptRoutes(app, deps);
   registerAggregateRoutes(app, deps);
   registerSnapshotRoutes(app, deps);

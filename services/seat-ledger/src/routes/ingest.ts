@@ -18,7 +18,7 @@
  * 固定 attempt_id，重试重放因此等价。
  */
 
-import { ledgerIngestItemSchema } from '@jupiter/contracts';
+import { classifyLedgerErrorClass, ledgerIngestItemSchema } from '@jupiter/contracts';
 import type { Channel1FinishItem, Channel2FinishItem, LedgerEvent } from '@jupiter/contracts';
 import type { AttemptStartItem, LedgerIngestItem } from '@jupiter/contracts';
 import { generateAttemptId, persistEventBatch, toFieldPaths } from '@jupiter/ledger-client';
@@ -29,11 +29,14 @@ import type { Pool } from 'pg';
 import { requireWriter } from '../auth.js';
 import type { LedgerConfig } from '../config.js';
 import { AppError } from '../errors.js';
+import type { LedgerMetrics } from '../metrics.js';
 import type { StartRecord } from '@jupiter/ledger-client';
 
 export interface IngestDeps {
   config: LedgerConfig;
   pool: Pool;
+  /** 写计数与词表漂移信号面（tasks 2.6）：成功按 accepted 行数、失败按批次累加。 */
+  metrics: LedgerMetrics;
 }
 
 /** ingest 响应的逐条拒绝项：field_paths 只含字段路径，绝不含字段值。 */
@@ -136,12 +139,22 @@ export function registerIngestRoutes(app: FastifyInstance, deps: IngestDeps): vo
     }
 
     // 条目级逐条 safeParse（D4 第 2 步）：坏条目隔离，不拖累同批合法条目。
+    // 词表漂移统计（tasks 2.6）：终态事件 error_class 非空但未命中分类词表
+    // （classifyLedgerErrorClass → unclassified）的条数，落库成功后进计数。
     const rejected: RejectedEntry[] = [];
     const valid: LedgerIngestItem[] = [];
+    let unclassifiedErrorClass = 0;
     for (const [index, raw] of body.events.entries()) {
       const parsed = ledgerIngestItemSchema.safeParse(raw);
       if (parsed.success) {
         valid.push(parsed.data);
+        if (
+          parsed.data.event_kind === 'attempt_finish' &&
+          parsed.data.result.error_class !== null &&
+          classifyLedgerErrorClass(parsed.data.result.error_class) === 'unclassified'
+        ) {
+          unclassifiedErrorClass += 1;
+        }
         continue;
       }
       const attemptId = rawAttemptId(raw);
@@ -154,8 +167,15 @@ export function registerIngestRoutes(app: FastifyInstance, deps: IngestDeps): vo
 
     if (valid.length > 0) {
       // 单事务批量落库（D4 第 3 步）：失败整批 500 且不部分提交，异常交给
-      // app.ts 统一错误处理器渲染 internal_error。
-      await persistEventBatch(deps.pool, itemsToQueueItems(valid));
+      // app.ts 统一错误处理器渲染 internal_error；写计数先于重抛累加（tasks 2.6）。
+      try {
+        await persistEventBatch(deps.pool, itemsToQueueItems(valid));
+      } catch (error) {
+        deps.metrics.incWriteFailures(1);
+        throw error;
+      }
+      deps.metrics.incWriteSuccess(valid.length);
+      deps.metrics.incUnclassifiedErrorClass(unclassifiedErrorClass);
     }
 
     // 全拒也是 200 + accepted:0（D4 第 4 步）。

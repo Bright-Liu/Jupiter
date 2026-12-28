@@ -1,29 +1,33 @@
 /**
- * 台账 Prometheus 指标集（task 10）。
+ * 台账 Prometheus 指标集（task 10；登记面补齐见 complete-ledger-pipeline 4.4）。
  *
- * 六个指标名与 add-seat-ledger spec 的 METRIC_NAME_PATTERN（contracts
- * `^jupiter_[a-z][a-z0-9_]*$`）一致；它们暂不在 contracts METRIC_CATALOG
- * （登记走后续 contracts change，Task 13 verification-report 记遗留）。
- * prom-client 版本 ^15.1.3（Ruling-5：registry 无 15.3.2）。
+ * 指标名已全部登记进 contracts METRIC_CATALOG（complete-ledger-pipeline tasks
+ * 4.4）：构造时逐名过 metricNameSchema，contracts 漂移（名字被移除或改名）时
+ * 服务启动即失败。prom-client 版本 ^15.1.3（Ruling-5：registry 无 15.3.2）。
  *
  * 指标语义：
- * - 三个 counter（write_success/write_failures/write_dropped）：累计值，
- *   由 syncFromClient 按「上次同步快照 → 当前快照」的差值累加，
- *   数据源是 @jupiter/ledger-client LedgerClient 的 getCounters()；
- *   写入端不改（writer 保持无指标依赖），服务侧在 /metrics 抓取前同步。
+ * - 三个 counter（write_success/write_failures/write_dropped）：累计值。
+ *   数据源有二：一是 LedgerClient 计数快照（server.ts 的 syncMetrics 回调经
+ *   syncFromClient 差值同步，覆盖历史直写路径）；二是 ingest 路由写入计数
+ *   （tasks 2.6：persistEventBatch 成功按 accepted 行数、失败按批次累加，
+ *   直写计数不经差值同步）。
  * - hung_attempts：gauge，值 = 最近一次悬挂扫描的当次悬挂数（快照，非累计），
  *   由 server 的 HungScanner onScan 直接写。
  * - query_duration_ms：histogram，label `route`（台账查询路由的处理时长）。
  * - reconciliation_diffs_total：counter，label `report_type`（Task 12 对账累加）。
  * - retention_deleted_total：counter，label `table`（tasks 3.6 保留期清理，
  *   RetentionScanner onScan 逐表累加；dry-run 只统计不删除、不进本计数）。
+ * - unclassified_error_class_total：counter（tasks 1.1/2.6）：ingest 落库的
+ *   终态事件 error_class 非空但未命中分类词表的计数（词表漂移信号，无标签
+ *   ——error_class 是自由字符串，进标签会产生无界序列）。
  */
 
 import { Counter, Gauge, Histogram, Registry } from 'prom-client';
 
+import { metricNameSchema } from '@jupiter/contracts';
 import type { LedgerCounters } from '@jupiter/ledger-client';
 
-/** 六个台账指标的暴露名（/metrics 文本中出现的就是这些名字）。 */
+/** 台账指标的暴露名（/metrics 文本中出现的就是这些名字；已登记 METRIC_CATALOG）。 */
 export const LEDGER_METRIC_NAMES = {
   writeSuccessTotal: 'jupiter_ledger_write_success_total',
   writeFailuresTotal: 'jupiter_ledger_write_failures_total',
@@ -32,6 +36,7 @@ export const LEDGER_METRIC_NAMES = {
   queryDurationMs: 'jupiter_ledger_query_duration_ms',
   reconciliationDiffsTotal: 'jupiter_ledger_reconciliation_diffs_total',
   retentionDeletedTotal: 'jupiter_ledger_retention_deleted_total',
+  unclassifiedErrorClassTotal: 'jupiter_ledger_unclassified_error_class_total',
 } as const;
 
 /** Prometheus 文本格式（v0.0.4）的 Content-Type。 */
@@ -49,7 +54,7 @@ interface CounterSnapshot {
   writeDropped: number;
 }
 
-/** 台账指标集：一个 registry + 六个指标。每个服务实例一份（测试各自隔离）。 */
+/** 台账指标集：一个 registry + 八个指标。每个服务实例一份（测试各自隔离）。 */
 export class LedgerMetrics {
   readonly registry: Registry;
 
@@ -60,10 +65,16 @@ export class LedgerMetrics {
   private readonly queryDuration: Histogram<'route'>;
   private readonly reconciliationDiffs: Counter<'report_type'>;
   private readonly retentionDeleted: Counter<'table'>;
+  private readonly unclassifiedErrorClass: Counter;
   /** 每个 counter 数据源上次同步到的累计值，差值才进 Prometheus counter。 */
   private readonly syncedSnapshots = new WeakMap<LedgerCountersSource, CounterSnapshot>();
 
   constructor() {
+    // 登记校验（tasks 4.4）：指标名必须在 contracts METRIC_CATALOG 内，
+    // 未登记名（contracts 漂移或私造名）构造即失败。
+    for (const name of Object.values(LEDGER_METRIC_NAMES)) {
+      metricNameSchema.parse(name);
+    }
     this.registry = new Registry();
     this.writeSuccess = new Counter({
       name: LEDGER_METRIC_NAMES.writeSuccessTotal,
@@ -103,6 +114,11 @@ export class LedgerMetrics {
       labelNames: ['table'],
       registers: [this.registry],
     });
+    this.unclassifiedErrorClass = new Counter({
+      name: LEDGER_METRIC_NAMES.unclassifiedErrorClassTotal,
+      help: 'Finish events persisted with a non-null error_class outside the classification vocabulary',
+      registers: [this.registry],
+    });
   }
 
   /** 写入成功累计（按批行数）。 */
@@ -138,6 +154,11 @@ export class LedgerMetrics {
   /** 保留期清理删除行数累计（按表；dry-run 统计不进本计数）。 */
   incRetentionDeleted(table: string, count: number): void {
     if (count > 0) this.retentionDeleted.inc({ table }, count);
+  }
+
+  /** 词表漂移信号累计：终态事件 error_class 非空但未命中分类词表（ingest 接线）。 */
+  incUnclassifiedErrorClass(count: number): void {
+    if (count > 0) this.unclassifiedErrorClass.inc(count);
   }
 
   /**

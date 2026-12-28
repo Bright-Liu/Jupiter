@@ -14,9 +14,11 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
 
 import { buildApp } from '../../src/app.js';
 import type { LedgerConfig } from '../../src/config.js';
+import { createLedgerMetrics, type LedgerMetrics } from '../../src/metrics.js';
 import { createFakePool, createFakePoolWithRollbackTracking } from './helpers/fake-pool.js';
 
 const WRITER_TOKEN = 'unit-writer-token';
@@ -325,5 +327,72 @@ describe('ingest 存储事务失败（design.md D4 第 3 步）', () => {
     expect(fake.rollbackAttempted()).toBe(true);
     // 原始错误不回显（simulated pg failure 不出现在响应体）。
     expect(response.body).not.toContain('simulated');
+  });
+});
+
+describe('ingest 写计数与词表漂移信号（tasks 2.6）', () => {
+  /** 无标签 counter 在渲染文本中的取值；序列未产生视同 0（与抓取面一致）。 */
+  async function counterValue(metrics: LedgerMetrics, name: string): Promise<number> {
+    const body = await metrics.render();
+    for (const line of body.split('\n')) {
+      if (line.startsWith(`${name} `)) return Number(line.trim().split(' ').pop());
+    }
+    return 0;
+  }
+
+  /** 独立 app + 注入的 metrics 实例：计数断言互不串扰。 */
+  function buildWithMetrics(pool = createFakePool().pool) {
+    const metrics = createLedgerMetrics();
+    const app = buildApp({ config: makeConfig(), pool, metrics });
+    return { app, metrics };
+  }
+
+  async function post(app: FastifyInstance, payload: unknown) {
+    return app.inject({
+      method: 'POST',
+      url: '/ledger/v1/attempts/events',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${WRITER_TOKEN}` },
+      payload,
+    });
+  }
+
+  it('成功批次按 accepted 行数累计 write_success，失败计数保持 0', async () => {
+    const { app, metrics } = buildWithMetrics();
+    const response = await post(app, {
+      events: [validStartItem(), validFinishItem(), validFinishItem({ correlation: { caller_id: 'newapi-jiujiang', correlation_id: 'req_ingestsmoke2', attempt_id: 'att_7c9e6679-7425-40de-944b-e07fc1f90ae8', new_api_request_id: 'req_ingestsmoke2', model: 'agy-gemini-4-carbon' } })],
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().accepted).toBe(3);
+    expect(await counterValue(metrics, 'jupiter_ledger_write_success_total')).toBe(3);
+    expect(await counterValue(metrics, 'jupiter_ledger_write_failures_total')).toBe(0);
+  });
+
+  it('PG 故障批次 write_failures +1，成功计数不增', async () => {
+    const fake = createFakePoolWithRollbackTracking({ failOnSql: 'INSERT INTO attempts' });
+    const { app, metrics } = buildWithMetrics(fake.pool);
+    const response = await post(app, { events: [validStartItem(), validFinishItem()] });
+    expect(response.statusCode).toBe(500);
+    expect(await counterValue(metrics, 'jupiter_ledger_write_failures_total')).toBe(1);
+    expect(await counterValue(metrics, 'jupiter_ledger_write_success_total')).toBe(0);
+  });
+
+  it('error_class 未登记词表：unclassified 计数 +1；登记码与 null 不计', async () => {
+    const { app, metrics } = buildWithMetrics();
+    // 未登记自由串（词表外）→ 计数；upstream_status_429（rate_limited 桶）与 null 不计。
+    await post(app, {
+      events: [
+        validFinishItem({
+          correlation: { caller_id: 'newapi-jiujiang', correlation_id: 'req_unclass1', attempt_id: 'att_7c9e6679-7425-40de-944b-e07fc1f90b01', new_api_request_id: 'req_unclass1', model: 'agy-gemini-4-carbon' },
+          result: { status: 'failed', error_class: 'some_new_upstream_code', switched_identity: false, attempt_no: 1, first_chunk_ms: null, total_ms: 100 },
+        }),
+        validFinishItem({
+          correlation: { caller_id: 'newapi-jiujiang', correlation_id: 'req_unclass2', attempt_id: 'att_7c9e6679-7425-40de-944b-e07fc1f90b02', new_api_request_id: 'req_unclass2', model: 'agy-gemini-4-carbon' },
+          result: { status: 'failed', error_class: 'upstream_status_429', switched_identity: false, attempt_no: 1, first_chunk_ms: null, total_ms: 100 },
+        }),
+        validStartItem(),
+      ],
+    });
+    expect(await counterValue(metrics, 'jupiter_ledger_unclassified_error_class_total')).toBe(1);
+    expect(await counterValue(metrics, 'jupiter_ledger_write_success_total')).toBe(3);
   });
 });
