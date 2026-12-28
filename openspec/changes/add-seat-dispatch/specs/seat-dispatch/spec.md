@@ -27,17 +27,17 @@ seat-router `/v1/chat/completions` SHALL 在请求通过完整准入链后按调
 
 ### Requirement: 无可用身份的拒绝
 
-候选过滤后无候选身份、或全部候选占用失败时，seat-router SHALL 返回 503 与 `identity_unavailable` 错误码，MUST NOT 向 seat-agent 发起任何调用；并发租约 MUST 随响应释放。该错误码语义沿用 platform-contracts 的 draft 码，MUST NOT 私自定义新码。
+候选过滤后无候选身份、或全部候选占用失败时，seat-router SHALL 返回 503 与 `model_dispatch_unavailable` 错误码并携带 Retry-After（建议值为全池最早冷却截止的剩余秒数），MUST NOT 向 seat-agent 发起任何调用；并发租约 MUST 随响应释放。错误码 MUST 进入平台统一错误注册表（@jupiter/admission），MUST NOT 使用 platform-contracts 的 draft 码做 HTTP 映射，MUST NOT 私自定义注册表外新码。
 
 #### Scenario: 池内无候选身份
 
 - **WHEN** 身份池为空或全部身份被过滤（冻结、冷却、模型不匹配、Pod 不健康、熔断）
-- **THEN** 返回 503 `identity_unavailable`，调度事件记录 `dispatch_unavailable`，不产生 agent 调用
+- **THEN** 返回 503 `model_dispatch_unavailable` 与 Retry-After 头，调度事件记录 `dispatch_unavailable`，不产生 agent 调用
 
 #### Scenario: 候选并发全部占满
 
 - **WHEN** 候选身份存在但并发槽位全部占用失败
-- **THEN** 同样返回 503 `identity_unavailable`，粘滞绑定（如有）保留不删除
+- **THEN** 同样返回 503 `model_dispatch_unavailable`，粘滞绑定（如有）保留不删除
 
 ### Requirement: 上游失败的分类回程
 

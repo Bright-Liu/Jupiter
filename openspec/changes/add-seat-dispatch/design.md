@@ -34,17 +34,22 @@
 
 dispatch → `POST /v1/identities/:identityId/rounds`，体为 `{correlation_id, attempt_id, session_key, model, messages, stream}`；cancel → `POST /v1/rounds/:roundId/cancel`（roundId = attempt_id，seat-agent 既有口径）。转发体白名单天然丢弃 tools 等未支持参数，无需复刻通道一的丢弃开关。上游会话标识取自 agent 返回值，用于粘滞重绑定。
 
-### D3 路由替换范围与错误映射
+### D3 路由替换范围与错误映射（apply 期修订：错误码落统一注册表）
 
-`registerInferenceRoutes` 拆分：chat completions 接 DispatchService + FaultHandler；其余两个入口维持 501 占位原样。FaultHandler/classifier（组3 已实现）接入 outcome → 错误码/状态码映射：`identity_unavailable`（本地无候选）→ 503；上游 5xx/超时/不可达 → 对应 5xx 结构化错误；401 服务令牌错误 → 不可重试上游认证错误。错误码只用 platform-contracts 冻结与 draft 码。
+`registerInferenceRoutes` 拆分：chat completions 接 DispatchService + FaultHandler；其余两个入口维持 501 占位原样。FaultHandler/classifier（组3 已实现）接入 outcome → 错误码/状态码映射：无可用身份 → 503 `model_dispatch_unavailable` + Retry-After；上游失败 → 502 `model_dispatch_upstream_error`（seat-agent 400 透传为调用方 400）；超时 → 504 `model_dispatch_timeout`。三个新码按 `model_dispatch_not_implemented` 先例进 @jupiter/admission 统一注册表（两处字面量同步、钉子测试补键）——不使用 contracts draft 码 `identity_unavailable`（调度侧纪律：draft 码转正前不进 HTTP 映射，见 scheduling-errors.ts）。
 
-### D4 配置注入
+### D4 配置注入（apply 期补充 POD_ID 与装配开关）
 
-`config.ts` 新增 `seatAgentUrl`（env `SEAT_AGENT_URL`，默认 `http://seat-agent.<ns>.svc:8790`）与 `seatAgentToken`（env `SEAT_AGENT_SERVICE_TOKEN`，Secret 注入）。`seat-router.yaml` 模板与 README 占位符清单同步补字段。
+`config.ts` 新增 `seatAgentUrl`（env `SEAT_AGENT_URL`）、`seatAgentToken`（env `SEAT_AGENT_SERVICE_TOKEN`，Secret 注入）、`dispatchRoundTimeoutMs`（env `DISPATCH_ROUND_TIMEOUT_MS`，默认 90 秒，须小于并发租约 TTL 120 秒）与 `podId`（env `POD_ID`，缺省 HOSTNAME；部署模板经 Downward API `metadata.name` 注入）。`seat-router.yaml` 模板与 README 占位符清单同步补字段。三要素（URL/TOKEN/POD_ID）任一缺省时派发栈不装配，`/v1/chat/completions` 维持 501 占位——部署顺序与回滚除镜像回退外多一个纯配置开关。
 
 ### D5 部署顺序与回滚
 
-顺序：镜像（`buildx-push.sh`，git-sha tag）→ 补 seat-agent Service 并应用（Secret 实值、池节点前置）→ seat-router 滚动更新（带新配置）→ 注册 ≥1 身份 → 冒烟。回滚：seat-router Deployment 回退上一镜像 tag 即恢复 501 占位行为；seat-agent 可独立缩容 0；两者均不触碰通道一 adapter 链路。
+顺序：镜像（`buildx-push.sh`，git-sha tag）→ 补 seat-agent Service 并应用（Secret 实值、池节点前置）→ seat-router 滚动更新（带新配置）→ 注册 ≥1 身份 → 冒烟。回滚：seat-router Deployment 回退上一镜像 tag，或仅清掉派发三要素配置（回落 501 占位）；seat-agent 可独立缩容 0；两者均不触碰通道一 adapter 链路。
+
+### D6 健康 Pod 集合与副本标识的 v1 口径（apply 期补充）
+
+- `healthyPods`（候选过滤规则 9 依赖）此前只有测试桩，无生产实现。v1 由身份状态扫描派生：遍历身份库，收集 warm_idle/busy 状态上的 distinct pod。单池节点试点下冷池自然可用（无状态条目时规则 9 不触发）；死节点残留 busy 的误判窗口由上游失败处置兜住，权威健康判定归 E4/E7 容量波扩展。
+- `POD_ID` 经 k8s Downward API `metadata.name` 注入（见 D4），DispatchService 写身份状态 busy 的归属值与 SLOT_CAPACITY_PODS 的 pod 名段同口径。
 
 ## Risks / Trade-offs
 
@@ -61,5 +66,5 @@ dispatch → `POST /v1/identities/:identityId/rounds`，体为 `{correlation_id,
 
 ## Open Questions
 
-- 上游会话 id 在 agy-shell 响应中的具体承载字段（响应头或结束事件）：接线时以实测为准，只影响客户端解析细节。
+- ~~上游会话 id 在 agy-shell 响应中的具体承载字段~~（apply 期已核：agy-shell 响应头仅关联字段，无会话号；v1 客户端读 `x-agy-session` 头、实况为 null，粘滞连续性由 session_key 确定性派生保证，见 D2）。
 - New API 渠道测试的实际请求形态（非流式单轮为预期）：冒烟时以实际请求为准。
