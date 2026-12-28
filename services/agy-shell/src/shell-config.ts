@@ -40,6 +40,9 @@ export interface ShellConfig {
     visionModels: readonly string[];
     remoteUrlMode: 'deny' | 'allowlist-proxy' | 'passthrough';
     remoteAllowedHosts: readonly string[];
+    fetchConnectTimeoutMs: number;
+    fetchTotalTimeoutMs: number;
+    fetchMaxRedirectHops: number;
   };
   /** 轨迹会话文件保留清理（harden-agy-runtime #24）：server 调度与清理模块消费。 */
   trajectoryRetentionDays: number;

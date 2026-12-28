@@ -27,6 +27,8 @@ export interface ImageFetchConfig {
   totalTimeoutMs: number;
   maxRedirectHops: number;
   allowedHosts: readonly string[];
+  /** passthrough 未证实不实现改写：true 时 rewriteRemoteImagesInline 直接跳过。 */
+  remotePassthrough?: boolean;
 }
 
 /** 注入点：DNS 解析与 HTTP 传输（生产用默认实现；测试注入假件）。 */
@@ -282,4 +284,41 @@ export async function fetchRemoteImage(
     request: deps.request ?? defaultRequest,
   };
   return fetchOnce(urlString, config, effective, 0);
+}
+
+/**
+ * allowlist-proxy 激活前处理（tasks 2.4/D4 步骤 6）：遍历请求 user 消息的 image_url
+ * parts，远程 URL 经 fetchRemoteImage 抓取成功后**原位改写**为白名单 data URI，
+ * 使下游翻译层只有一种图像来源（sync 校验/翻译无需感知远程模式）。
+ * passthrough 模式未经探针证实不实现改写——本函数在 passthrough 下直接返回未改写
+ * （翻译层继续按 remote_url 拒绝，行为等同 deny 但 message 注明待探针）。
+ */
+export async function rewriteRemoteImagesInline(
+  messages: Array<{ role?: unknown; content?: unknown }>,
+  config: ImageFetchConfig,
+  deps: Partial<ImageFetchDeps> = {},
+): Promise<{ ok: true; fetched: number } | { ok: false; index: number; reason: ImageRejectReason }> {
+  if (config.remotePassthrough === true) return { ok: true, fetched: 0 };
+  let fetched = 0;
+  for (const message of messages) {
+    if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+    for (let index = 0; index < message.content.length; index += 1) {
+      const part = message.content[index];
+      if (part === null || typeof part !== 'object') continue;
+      const record = part as Record<string, unknown>;
+      if (record.type !== 'image_url') continue;
+      const raw =
+        typeof record.image_url === 'string'
+          ? record.image_url
+          : typeof record.image_url === 'object' && record.image_url !== null
+            ? (record.image_url as { url?: unknown }).url
+            : undefined;
+      if (typeof raw !== 'string' || raw.startsWith('data:')) continue;
+      const result = await fetchRemoteImage(raw, config, deps);
+      if (!result.ok) return { ok: false, index: fetched + index, reason: result.reason };
+      record.image_url = { url: `data:${result.mimeType};base64,${result.base64}` };
+      fetched += 1;
+    }
+  }
+  return { ok: true, fetched };
 }

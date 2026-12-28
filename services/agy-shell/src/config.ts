@@ -196,6 +196,18 @@ const envSchema = z
       z.enum(['deny', 'allowlist-proxy', 'passthrough']).optional(),
     ),
     AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS: optionalString('AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS'),
+    AGY_SHELL_IMAGE_FETCH_CONNECT_TIMEOUT_MS: numberField('AGY_SHELL_IMAGE_FETCH_CONNECT_TIMEOUT_MS', 5_000, {
+      test: (n) => Number.isInteger(n) && n > 0,
+      fact: '必须是大于 0 的整数',
+    }),
+    AGY_SHELL_IMAGE_FETCH_TOTAL_TIMEOUT_MS: numberField('AGY_SHELL_IMAGE_FETCH_TOTAL_TIMEOUT_MS', 10_000, {
+      test: (n) => Number.isInteger(n) && n > 0,
+      fact: '必须是大于 0 的整数',
+    }),
+    AGY_SHELL_IMAGE_FETCH_MAX_REDIRECT_HOPS: numberField('AGY_SHELL_IMAGE_FETCH_MAX_REDIRECT_HOPS', 2, {
+      test: (n) => Number.isInteger(n) && n >= 0,
+      fact: '必须是非负整数',
+    }),
     // 台账 HTTP 上报（complete-ledger-pipeline tasks 2.5）：URL 缺省不上报；
     // LEDGER_WRITER_TOKEN 是服务间写令牌（redactEnv 只列名不列值）；enabled
     // 缺省 true（URL 存在即上报），字面量 false 是部署回滚开关。
@@ -275,6 +287,12 @@ export interface ProductionConfig {
     remoteUrlMode: 'deny' | 'allowlist-proxy' | 'passthrough';
     /** 远程白名单主机（AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS，逗号分隔）。 */
     remoteAllowedHosts: readonly string[];
+    /** 远程抓取连接超时毫秒（AGY_SHELL_IMAGE_FETCH_CONNECT_TIMEOUT_MS，缺省 5000）。 */
+    fetchConnectTimeoutMs: number;
+    /** 远程抓取总体超时毫秒（AGY_SHELL_IMAGE_FETCH_TOTAL_TIMEOUT_MS，缺省 10000）。 */
+    fetchTotalTimeoutMs: number;
+    /** 重定向最大跳数（AGY_SHELL_IMAGE_FETCH_MAX_REDIRECT_HOPS，缺省 2）。 */
+    fetchMaxRedirectHops: number;
   };
   /** 轨迹会话文件保留期（天，harden-agy-runtime #24）。 */
   trajectoryRetentionDays: number;
@@ -347,6 +365,9 @@ export function loadProductionConfig(env: NodeJS.ProcessEnv = process.env): Prod
         .split(',')
         .map((entry) => entry.trim())
         .filter((entry) => entry !== ''),
+      fetchConnectTimeoutMs: v.AGY_SHELL_IMAGE_FETCH_CONNECT_TIMEOUT_MS,
+      fetchTotalTimeoutMs: v.AGY_SHELL_IMAGE_FETCH_TOTAL_TIMEOUT_MS,
+      fetchMaxRedirectHops: v.AGY_SHELL_IMAGE_FETCH_MAX_REDIRECT_HOPS,
     },
     trajectoryRetentionDays: v.AGY_SHELL_TRAJECTORY_RETENTION_DAYS,
     trajectoryCleanupEnabled: v.AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED,

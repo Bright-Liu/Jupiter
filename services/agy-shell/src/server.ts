@@ -64,6 +64,7 @@ import {
   type SessionStore,
   type TurnResult,
 } from './openai-translate.js';
+import { rewriteRemoteImagesInline } from './image-fetch.js';
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
@@ -291,6 +292,27 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
           400,
           'image_input_unsupported',
           `image part #1: model_vision_unsupported (model is not in the vision allowlist)`,
+        );
+        return;
+      }
+    }
+    // allowlist-proxy 激活接线（tasks 2.4/D4 步骤 6）：远端模式抓取成功即原位改写为
+    // data URI，让下方 sync 校验与翻译只有一种图像来源；抓取失败按 400 稳定 reason
+    // 拒绝。deny（缺省）与 passthrough（待探针）下不改写——远端 URL 由校验拒绝。
+    if (cfg.image.remoteUrlMode === 'allowlist-proxy') {
+      const rewrite = await rewriteRemoteImagesInline(parsed.messages, {
+        maxBytes: cfg.image.maxBytes,
+        connectTimeoutMs: cfg.image.fetchConnectTimeoutMs,
+        totalTimeoutMs: cfg.image.fetchTotalTimeoutMs,
+        maxRedirectHops: cfg.image.fetchMaxRedirectHops,
+        allowedHosts: cfg.image.remoteAllowedHosts,
+      });
+      if (!rewrite.ok) {
+        openAiError(
+          res,
+          400,
+          'image_input_unsupported',
+          `image part #${rewrite.index + 1}: remote image fetch failed (${rewrite.reason})`,
         );
         return;
       }
