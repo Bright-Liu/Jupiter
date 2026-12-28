@@ -357,7 +357,7 @@ describe('parseChatRequest 拒绝清单', () => {
     );
   });
 
-  it('messages 内 image_url part 必须拒绝（多模态不支持）', () => {
+  it('messages 内 image_url part 显式拒绝：400 image_input_unsupported 且不含 URL 原文（tasks 3.2）', () => {
     const err = parseInvalid(
       {
         model: 'ge-streamassist',
@@ -374,7 +374,12 @@ describe('parseChatRequest 拒绝清单', () => {
       testConfig(),
     );
 
-    expect(err.message).toContain('image_url');
+    // 新语义（add-multimodal-image-input tasks 3.2）：对外码=契约码 image_input_unsupported，
+    // message 含固定 reason 与分片序号，不含 URL/base64 原文。
+    expect(err.outboundCode).toBe('image_input_unsupported');
+    expect(err.httpStatus).toBe(400);
+    expect(err.message).toContain('image');
+    expect(err.message).not.toContain('https://example.com');
   });
 
   it('非布尔 stream 抛 invalid_request', () => {
@@ -607,7 +612,10 @@ describe('parseChatRequest 丢弃模式（dropUnsupportedParams）', () => {
       },
       lenientConfig(),
     );
-    expect(imageErr.message).toContain('image_url');
+    // tasks 3.2 新语义：丢弃模式也不放宽图像拒绝——400 image_input_unsupported。
+    expect(imageErr.outboundCode).toBe('image_input_unsupported');
+    expect(imageErr.message).toContain('image');
+    expect(imageErr.message).not.toContain('https://x/y.png');
 
     const userErr = parseInvalid(
       { model: 'ge-streamassist', messages: [{ role: 'user', content: 'q' }], user: 'a:b' },

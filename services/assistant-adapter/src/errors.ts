@@ -101,6 +101,13 @@ export interface AdapterErrorOptions {
    * 其他错误不设置。值域由抛出点保证为低基数枚举字面量。
    */
   toolReason?: string;
+  /**
+   * 显式对外错误码（add-multimodal-image-input tasks 3.2）：缺省 undefined 时
+   * 保持既有映射（model_not_allowed → 契约码，其余 → internal_error）；
+   * 设置时必须为 contracts 非 draft 可用码，对外错误体直接携带该码。
+   * 图像类拒绝用 image_input_unsupported（HTTP 400，type invalid_request_error）。
+   */
+  outboundCode?: string;
 }
 
 /**
@@ -118,6 +125,8 @@ export class AdapterError extends Error {
   readonly requestId: string | undefined;
   /** 工具模拟请求侧拒绝原因；仅协议校验类 400 携带（见 AdapterErrorOptions）。 */
   readonly toolReason: string | undefined;
+  /** 显式对外错误码（tasks 3.2）；缺省 undefined 保持既有对外码映射。 */
+  readonly outboundCode: string | undefined;
 
   constructor(options: AdapterErrorOptions) {
     const detail = options.detail === undefined ? undefined : redactText(options.detail);
@@ -132,6 +141,13 @@ export class AdapterError extends Error {
     this.detail = detail;
     this.requestId = options.requestId;
     this.toolReason = options.toolReason;
+    if (options.outboundCode !== undefined) {
+      const entry = findErrorCodeEntry(options.outboundCode);
+      if (entry === undefined || entry.draft || !AVAILABLE_ERROR_CODES.includes(options.outboundCode)) {
+        throw new Error(`outboundCode ${options.outboundCode} 不是 contracts 非 draft 可用码`);
+      }
+    }
+    this.outboundCode = options.outboundCode;
   }
 }
 
@@ -182,17 +198,24 @@ if (!AVAILABLE_ERROR_CODES.includes(MODEL_NOT_ALLOWED_CODE)) {
 }
 
 /**
- * 生成对外错误体。model_not_allowed 输出契约码（受控例外，tasks 4.2），
- * 其余 kind 统一输出 code=internal_error；
+ * 生成对外错误体。显式 outboundCode 优先（tasks 3.2：图像类拒绝用
+ * image_input_unsupported）；其次 model_not_allowed 契约码（受控例外，tasks 4.2）；
+ * 其余 kind 统一输出 code=internal_error。type：显式码与受控例外均为 4xx 形态
+ * invalid_request_error（AppError 同款粗分类）。
  * message 已在 AdapterError 构造时脱敏，不含内部错误类名。
  */
 export function toErrorBody(err: AdapterError): AdapterErrorBody {
   const controlled = err.kind === 'model_not_allowed';
+  const explicit = err.outboundCode !== undefined;
   const body: AdapterErrorBody = {
     error: {
       message: err.message,
-      type: controlled ? MODEL_NOT_ALLOWED_TYPE : OUTBOUND_ERROR_TYPE,
-      code: controlled ? MODEL_NOT_ALLOWED_CODE : OUTBOUND_ERROR_CODE,
+      type: controlled || explicit ? MODEL_NOT_ALLOWED_TYPE : OUTBOUND_ERROR_TYPE,
+      code: explicit
+        ? (err.outboundCode as string)
+        : controlled
+          ? MODEL_NOT_ALLOWED_CODE
+          : OUTBOUND_ERROR_CODE,
     },
   };
   if (err.requestId !== undefined) {

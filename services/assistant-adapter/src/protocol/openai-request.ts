@@ -137,9 +137,24 @@ const EnvelopeSchema = z.record(z.string(), z.unknown());
 const MessageListSchema = z.array(z.record(z.string(), z.unknown()));
 
 /**
+ * 图像分片显式拒绝（add-multimodal-image-input tasks 3.2，探针结论 (c) 保守降级）：
+ * 通道一在真实探针批准前是 text-only，image_url 分片一律 400
+ * image_input_unsupported（显式 outboundCode），绝不剥离图片后继续 query.text
+ * 成功。message 只含固定 reason 与分片序号，不含 URL/base64 原文。
+ */
+function imageReject(partIndex: number): AdapterError {
+  return new AdapterError({
+    kind: 'invalid_request',
+    detail: `content part #${partIndex}: image input is not supported on this channel (text-only until the multimodal probe is approved)`,
+    outboundCode: 'image_input_unsupported',
+  });
+}
+
+/**
  * 提取单条消息文本：字符串 content 原样返回；分片数组只保留 text 段
  * （空段过滤）后以换行连接；content 缺失或为 null 视为空文本。
- * 非 text 分片（image_url 等多模态）点名具体分片类型后拒绝。
+ * image_url 分片按 tasks 3.2 显式拒绝（400 image_input_unsupported）；
+ * 其余非 text 分片点名具体分片类型后拒绝。
  */
 function extractMessageText(content: unknown): string {
   if (content === undefined || content === null) {
@@ -152,7 +167,8 @@ function extractMessageText(content: unknown): string {
     throw invalidRequest('message content must be a string or an array of content parts');
   }
   const parts: string[] = [];
-  for (const item of content) {
+  for (let index = 0; index < content.length; index += 1) {
+    const item = content[index];
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       throw invalidRequest('content part must be an object with a string type');
     }
@@ -160,6 +176,9 @@ function extractMessageText(content: unknown): string {
     const partType = part['type'];
     if (typeof partType !== 'string') {
       throw invalidRequest('content part must be an object with a string type');
+    }
+    if (partType === 'image_url' || partType === 'input_image') {
+      throw imageReject(index + 1);
     }
     if (partType !== 'text') {
       throw invalidRequest(`unsupported content part type: ${partType}`);
