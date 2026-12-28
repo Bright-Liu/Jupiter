@@ -70,13 +70,31 @@ function makeState(state: IdentityState, overrides: Partial<IdentityStateEntry> 
   return { state, pod: 'pod-a', generation: 1, updatedAtMs: T0, ...overrides };
 }
 
-/** 假 capacity_drains 仓库：内存 Map，语义对齐仓库层（finish 只终结 draining 行）；rows() 供副作用断言。 */
-function makeFakeDrains(timeline: string[]): CapacityDrainRepository & { rows(): CapacityDrainRecord[] } {
+/**
+ * 假 capacity_drains 仓库：内存 Map，语义对齐仓库层（finish/cancel 只终结 draining 行）；
+ * rows() 供副作用断言。onCancelRace 模拟「条件 UPDATE 落败」竞态：cancel 执行前回调里
+ * 直接改写记录（并发对手收尾/取消），随后 cancel 因 status 已非 draining 返回 null。
+ */
+function makeFakeDrains(
+  timeline: string[],
+  options: {
+    onCancelRace?: (records: Map<number, CapacityDrainRecord>) => void;
+    createUniqueViolationOn?: (input: CapacityDrainCreateInput) => boolean;
+  } = {}
+): CapacityDrainRepository & { rows(): CapacityDrainRecord[] } {
   const records = new Map<number, CapacityDrainRecord>();
   let nextId = 1;
   const repo = {
     async create(input: CapacityDrainCreateInput): Promise<CapacityDrainRecord> {
       timeline.push(`drains.create:${input.scope}:${input.targetId}`);
+      const violatedConstraint = options.createUniqueViolationOn?.(input);
+      if (violatedConstraint) {
+        // pg DatabaseError 的最小形态：service 只读 code 与 constraint 两个字段。
+        throw Object.assign(
+          new Error(`duplicate key value violates unique constraint "${violatedConstraint}"`),
+          { code: '23505', constraint: violatedConstraint }
+        );
+      }
       const record: CapacityDrainRecord = {
         drainId: nextId++,
         scope: input.scope,
@@ -97,6 +115,21 @@ function makeFakeDrains(timeline: string[]): CapacityDrainRepository & { rows():
     },
     async list(): Promise<CapacityDrainRecord[]> {
       return [...records.values()].sort((a, b) => a.drainId - b.drainId).map((record) => ({ ...record }));
+    },
+    async findActiveByTarget(scope: 'identity' | 'pod', targetId: string): Promise<CapacityDrainRecord | null> {
+      const active = [...records.values()]
+        .filter((record) => record.scope === scope && record.targetId === targetId && record.status === 'draining')
+        .sort((a, b) => a.drainId - b.drainId)[0];
+      return active ? { ...active } : null;
+    },
+    async cancel(drainId: number, finishedAt: Date): Promise<CapacityDrainRecord | null> {
+      timeline.push(`drains.cancel:${drainId}`);
+      options.onCancelRace?.(records);
+      const record = records.get(drainId);
+      if (!record || record.status !== 'draining') return null;
+      record.status = 'cancelled';
+      record.finishedAt = finishedAt;
+      return { ...record };
     },
     async finish(
       drainId: number,
@@ -232,10 +265,17 @@ function makeHarness(
     inflight?: Map<string, number>;
     sticky?: Map<string, number>;
     nowMs?: () => number;
+    /** cancel 执行前的竞态注入（并发对手收尾/取消），详见 makeFakeDrains。 */
+    drainRaceHook?: (records: Map<number, CapacityDrainRecord>) => void;
+    /** create 注入 pg 唯一冲突（返回约束名；返回 false 不注入），详见 makeFakeDrains。 */
+    createUniqueViolationOn?: (input: CapacityDrainCreateInput) => string | false;
   } = {}
 ): Harness {
   const timeline: string[] = [];
-  const drainsRepo = makeFakeDrains(timeline);
+  const drainsRepo = makeFakeDrains(timeline, {
+    onCancelRace: input.drainRaceHook,
+    createUniqueViolationOn: input.createUniqueViolationOn,
+  });
   const identities = makeFakeIdentities(input.records ?? [], timeline);
   const states = input.states ?? new Map<string, IdentityStateEntry | null>();
   const inflight = input.inflight ?? new Map<string, number>();
@@ -695,6 +735,226 @@ describe('listDrains', () => {
       ['identity', 'agy-sticky'],
       ['pod', 'pod-a'],
     ]);
+  });
+});
+
+// ---- 活跃去重与取消（complete-capacity-runtime tasks 2.3 / 2.4） ----
+
+describe('活跃去重（requestIdentityDrain / requestPodDrain）', () => {
+  it('同身份已有 draining 任务：重复提交 409 drain_conflict（错误体扩展含 active_drain_id），零新增行/审计/事件', async () => {
+    const h = makeHarness({
+      records: [makeRecord('agy-sticky')],
+      states: new Map([['agy-sticky', makeState('warm_idle')]]),
+      sticky: new Map([['agy-sticky', 1]]),
+    });
+    const first = await h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-sticky', reason: 'shrink' }, CTX);
+    expect(first.status).toBe('draining');
+
+    await expect(
+      h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-sticky', reason: 'shrink again' }, CTX)
+    ).rejects.toMatchObject({ code: 'drain_conflict', statusCode: 409 });
+    // 错误体扩展：active_drain_id 指向活跃任务（路由层渲染进 409 响应体）。
+    const conflict = await h.service
+      .requestIdentityDrain(ACTOR, { identityId: 'agy-sticky', reason: 'shrink again' }, CTX)
+      .catch((error: unknown) => error);
+    expect((conflict as { drainConflict?: unknown }).drainConflict).toEqual({
+      scope: 'identity',
+      targetId: 'agy-sticky',
+      activeDrainId: first.drainId,
+    });
+
+    // 只有一条任务行；审计与事件只有首提交的两条（request 的审计 + drain_requested 事件）。
+    expect(h.drains.rows()).toHaveLength(1);
+    expect(h.audits).toHaveLength(1);
+    expect(h.events.map((event) => event.kind)).toEqual(['drain_requested']);
+    // 三次调用：首提交 COMMIT 一次，后两次被拒各 ROLLBACK 一次（冲突路径零写入）。
+    expect(h.statements.filter((sql) => sql === 'COMMIT')).toHaveLength(1);
+    expect(h.statements.filter((sql) => sql === 'ROLLBACK')).toHaveLength(2);
+  });
+
+  it('同 Pod 已有 draining 任务：重复提交 409；完成后（无 active 行）再次提交不受去重影响', async () => {
+    const h = makeHarness();
+    const first = await h.service.requestPodDrain(ACTOR, { podId: 'pod-a', reason: 'decommission', timeoutMs: 60_000 }, CTX);
+    await expect(
+      h.service.requestPodDrain(ACTOR, { podId: 'pod-a', reason: 'decommission again', timeoutMs: 60_000 }, CTX)
+    ).rejects.toMatchObject({ code: 'drain_conflict', statusCode: 409 });
+
+    // 取消首个任务后重提：排除集合只认 draining，cancelled 行不阻塞新任务。
+    const cancelled = await h.service.cancelDrain(ACTOR, first.drainId, {}, CTX);
+    expect(cancelled.status).toBe('cancelled');
+    const resubmitted = await h.service.requestPodDrain(ACTOR, { podId: 'pod-a', reason: 'try again', timeoutMs: 60_000 }, CTX);
+    expect(resubmitted.status).toBe('draining');
+    expect(h.drains.rows()).toHaveLength(2);
+  });
+
+  it('create 撞 partial unique index（预检漏过的并发交错）→ 23505 转换为同一 drain_conflict，事务 ROLLBACK', async () => {
+    const h = makeHarness({
+      records: [makeRecord('agy-race')],
+      // 预检返回 null（对手未提交不可见），create 注入 23505 + 约束名。
+      createUniqueViolationOn: () => 'capacity_drains_active_target_uidx',
+    });
+
+    await expect(
+      h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-race', reason: 'raced' }, CTX)
+    ).rejects.toMatchObject({ code: 'drain_conflict', statusCode: 409 });
+    // 对手行不可见：activeDrainId 落 null，reason 说明并发在途。
+    const conflict = await h.service
+      .requestIdentityDrain(ACTOR, { identityId: 'agy-race', reason: 'raced' }, CTX)
+      .catch((error: unknown) => error);
+    expect((conflict as { drainConflict?: unknown }).drainConflict).toEqual({
+      scope: 'identity',
+      targetId: 'agy-race',
+      activeDrainId: null,
+    });
+    expect(h.drains.rows()).toHaveLength(0);
+    expect(h.audits).toHaveLength(0);
+    expect(h.events).toHaveLength(0);
+    expect(h.statements).toContain('ROLLBACK');
+  });
+
+  it('非本索引的唯一冲突不吞：原样上抛（不转换为 drain_conflict）', async () => {
+    const h = makeHarness({
+      createUniqueViolationOn: () => 'capacity_drains_some_other_uidx',
+    });
+    await expect(
+      h.service.requestPodDrain(ACTOR, { podId: 'pod-x', reason: 'r', timeoutMs: 1000 }, CTX)
+    ).rejects.toMatchObject({ code: '23505', constraint: 'capacity_drains_some_other_uidx' });
+  });
+});
+
+describe('cancelDrain（取消状态机）', () => {
+  it('draining → cancelled：写 finished_at、审计与 drain_cancelled 事件同事务；零身份写、零 Redis 写', async () => {
+    const h = makeHarness({
+      records: [makeRecord('agy-sticky')],
+      states: new Map([['agy-sticky', makeState('warm_idle')]]),
+      sticky: new Map([['agy-sticky', 1]]),
+    });
+    const requested = await h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-sticky', reason: 'shrink' }, CTX);
+
+    const cancelled = await h.service.cancelDrain(ACTOR, requested.drainId, { reason: 'ops changed mind' }, CTX);
+
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.finishedAt).toEqual(new Date(T0));
+    // 取消只改 drain 行与审计/事件：身份 enabled 不变、Redis 无写入（等待中的排空从未下线身份）。
+    expect(h.identities.updates).toHaveLength(0);
+    expect(h.sets).toHaveLength(0);
+    expect(h.timeline.filter((entry) => entry.startsWith('store.setState'))).toEqual([]);
+    // 审计 afterData 含 drainId/scope/targetId/status/reason。
+    expect(h.audits).toHaveLength(2);
+    expect(h.audits[1]?.action).toBe('capacity.drain');
+    expect(h.audits[1]?.afterData).toMatchObject({
+      drainId: requested.drainId,
+      scope: 'identity',
+      targetId: 'agy-sticky',
+      status: 'cancelled',
+      reason: 'ops changed mind',
+    });
+    // 事件：drain_requested → drain_cancelled，before/after 状态与 details 齐全。
+    expect(h.events.map((event) => event.kind)).toEqual(['drain_requested', 'drain_cancelled']);
+    expect(h.events[1]?.beforeState).toBe('draining');
+    expect(h.events[1]?.afterState).toBe('cancelled');
+    expect(h.events[1]?.details).toMatchObject({ drainId: requested.drainId, scope: 'identity', targetId: 'agy-sticky' });
+    expect(h.statements).toContain('COMMIT');
+  });
+
+  it('pod 排空取消：drain_cancelled 事件不带 identityId；详情含 scope=pod', async () => {
+    const h = makeHarness();
+    const requested = await h.service.requestPodDrain(ACTOR, { podId: 'pod-a', reason: 'decommission', timeoutMs: 60_000 }, CTX);
+
+    const cancelled = await h.service.cancelDrain(ACTOR, requested.drainId, {}, CTX);
+
+    expect(cancelled.status).toBe('cancelled');
+    expect(h.events[1]?.identityId).toBeUndefined();
+    expect(h.events[1]?.details).toMatchObject({ scope: 'pod', targetId: 'pod-a' });
+  });
+
+  it('重复取消已 cancelled：幂等返回原记录，零写入、零重复审计/事件', async () => {
+    const h = makeHarness({
+      records: [makeRecord('agy-sticky')],
+      states: new Map([['agy-sticky', makeState('warm_idle')]]),
+      sticky: new Map([['agy-sticky', 1]]),
+    });
+    const requested = await h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-sticky', reason: 'shrink' }, CTX);
+    await h.service.cancelDrain(ACTOR, requested.drainId, { reason: 'first' }, CTX);
+
+    const again = await h.service.cancelDrain(ACTOR, requested.drainId, { reason: 'second' }, CTX);
+
+    expect(again.status).toBe('cancelled');
+    expect(again.drainId).toBe(requested.drainId);
+    expect(h.audits).toHaveLength(2); // request + 首次 cancel，无第三条。
+    expect(h.events.map((event) => event.kind)).toEqual(['drain_requested', 'drain_cancelled']);
+    // 重复取消走幂等早退：无第三次事务（request 与首次 cancel 各一次 COMMIT）。
+    expect(h.statements.filter((sql) => sql === 'COMMIT')).toHaveLength(2);
+  });
+
+  it('completed/timeout 终态取消 → 409 drain_conflict（reason 含当前终态），零新审计/事件', async () => {
+    const h = makeHarness({ records: [makeRecord('agy-done')] });
+    const requested = await h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-done', reason: 'shrink' }, CTX);
+    expect(requested.status).toBe('completed');
+
+    await expect(h.service.cancelDrain(ACTOR, requested.drainId, {}, CTX)).rejects.toMatchObject({
+      code: 'drain_conflict',
+      statusCode: 409,
+    });
+    const error = await h.service.cancelDrain(ACTOR, requested.drainId, {}, CTX).catch((e: unknown) => e);
+    expect((error as Error).message).toContain("status='completed'");
+    expect(h.audits).toHaveLength(1);
+    expect(h.events.map((event) => event.kind)).toEqual(['drain_requested', 'drain_finished']);
+  });
+
+  it('drain 不存在 → 404 drain_not_found', async () => {
+    const h = makeHarness();
+    await expect(h.service.cancelDrain(ACTOR, 999, {}, CTX)).rejects.toMatchObject({
+      code: 'drain_not_found',
+      statusCode: 404,
+    });
+  });
+
+  it('条件 UPDATE 落败（并发对手已收尾 completed）→ 重读取行按终态 409，输家零写入', async () => {
+    const h = makeHarness({
+      records: [makeRecord('agy-sticky')],
+      states: new Map([['agy-sticky', makeState('warm_idle')]]),
+      sticky: new Map([['agy-sticky', 1]]),
+      drainRaceHook: (records) => {
+        // 模拟并发对手在 cancel 条件 UPDATE 之前完成收尾。
+        for (const record of records.values()) {
+          if (record.status === 'draining') {
+            record.status = 'completed';
+            record.finishedAt = new Date(T0);
+          }
+        }
+      },
+    });
+    const requested = await h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-sticky', reason: 'shrink' }, CTX);
+
+    await expect(h.service.cancelDrain(ACTOR, requested.drainId, {}, CTX)).rejects.toMatchObject({
+      code: 'drain_conflict',
+      statusCode: 409,
+    });
+    // 输家零写入：timeline 无 cancel 成功痕迹（drains.cancel 仍被调用但匹配 0 行），无新审计/事件。
+    expect(h.audits).toHaveLength(1);
+    expect(h.events.map((event) => event.kind)).toEqual(['drain_requested']);
+  });
+
+  it('条件 UPDATE 落败（并发对手已取消）→ 重读取行返回 cancelled 原记录（幂等路径）', async () => {
+    const h = makeHarness({
+      records: [makeRecord('agy-sticky')],
+      states: new Map([['agy-sticky', makeState('warm_idle')]]),
+      sticky: new Map([['agy-sticky', 1]]),
+      drainRaceHook: (records) => {
+        for (const record of records.values()) {
+          if (record.status === 'draining') {
+            record.status = 'cancelled';
+            record.finishedAt = new Date(T0);
+          }
+        }
+      },
+    });
+    const requested = await h.service.requestIdentityDrain(ACTOR, { identityId: 'agy-sticky', reason: 'shrink' }, CTX);
+
+    const result = await h.service.cancelDrain(ACTOR, requested.drainId, {}, CTX);
+    expect(result.status).toBe('cancelled');
+    expect(result.drainId).toBe(requested.drainId);
   });
 });
 

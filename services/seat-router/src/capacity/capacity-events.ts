@@ -8,6 +8,7 @@ export const CAPACITY_EVENT_KINDS = [
   'drain_requested',
   'drain_finished',
   'drain_timeout',
+  'drain_cancelled',
 ] as const;
 
 /** CAPACITY_EVENT_KINDS 中任一 kind 的联合类型。 */

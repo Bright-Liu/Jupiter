@@ -172,7 +172,7 @@ describe('capacity-repositories (seat_control)', () => {
         )
       ).rejects.toMatchObject({ code: '23514' });
 
-      // capacity_drains：scope 与 status 各自封闭。
+      // capacity_drains：scope 与 status 各自封闭（status 四值，20261228000001 扩 cancelled）。
       await expect(
         admin.query(
           `INSERT INTO seat_control.capacity_drains (scope, target_id, reason, requested_by)
@@ -182,9 +182,39 @@ describe('capacity-repositories (seat_control)', () => {
       await expect(
         admin.query(
           `INSERT INTO seat_control.capacity_drains (scope, target_id, reason, requested_by, status)
-           VALUES ('pod', 'pod-x', 'probe', 'probe', 'cancelled')`
+           VALUES ('pod', 'pod-x', 'probe', 'probe', 'bogus')`
         )
       ).rejects.toMatchObject({ code: '23514' });
+      // cancelled 是合法终态（迁移 20261228000001 扩值后可写入）。
+      const cancelledInsert = await admin.query(
+        `INSERT INTO seat_control.capacity_drains (scope, target_id, reason, requested_by, status)
+         VALUES ('pod', 'pod-x', 'probe', 'probe', 'cancelled') RETURNING status`
+      );
+      expect(cancelledInsert.rows[0]?.status).toBe('cancelled');
+    });
+
+    // complete-capacity-runtime tasks 2.1：新迁移的结构核对（真机 \d 等价断言）。
+    it('applies the 20261228000001 capacity_drain_cancel migration structure', async () => {
+      // status CHECK 允许四值：draining/completed/timeout/cancelled（约束名按迁移固定名）。
+      const check = await admin.query<{ conname: string; pg_get_constraintdef: string }>(
+        `SELECT c.conname, pg_get_constraintdef(c.oid)
+         FROM pg_constraint c
+         WHERE c.conrelid = 'seat_control.capacity_drains'::regclass AND c.contype = 'c'
+           AND pg_get_constraintdef(c.oid) LIKE '%status%'`
+      );
+      expect(check.rows).toHaveLength(1);
+      expect(check.rows[0]?.conname).toBe('capacity_drains_status_check');
+      expect(check.rows[0]?.pg_get_constraintdef).toContain('cancelled');
+
+      // partial unique index：同 (scope, target_id) 至多一条 draining。
+      const index = await admin.query<{ indexdef: string }>(
+        `SELECT indexdef FROM pg_indexes
+         WHERE schemaname = 'seat_control' AND indexname = 'capacity_drains_active_target_uidx'`
+      );
+      expect(index.rows).toHaveLength(1);
+      expect(index.rows[0]?.indexdef).toContain('UNIQUE INDEX');
+      expect(index.rows[0]?.indexdef).toContain('(scope, target_id)');
+      expect(index.rows[0]?.indexdef).toContain("WHERE (status = 'draining'::text)");
     });
   });
 
@@ -364,6 +394,107 @@ describe('capacity-repositories (seat_control)', () => {
       expect(completed?.status).toBe('completed');
 
       expect((await drains.list()).map((drain) => drain.status)).toEqual(['timeout', 'completed']);
+    });
+
+    // complete-capacity-runtime tasks 2.2：findActiveByTarget 预检与 cancel 条件更新（真 PG）。
+    it('findActiveByTarget returns only the active draining row per (scope, target_id)', async () => {
+      const identity = await drains.create({
+        scope: 'identity',
+        targetId: 'agy-active',
+        reason: 'manual_drain',
+        requestedBy: 'admin-1',
+        deadlineAt: null,
+      });
+      const pod = await drains.create({
+        scope: 'pod',
+        targetId: 'pod-jupiter-7f9',
+        reason: 'version_upgrade',
+        requestedBy: 'admin-1',
+        deadlineAt: null,
+      });
+
+      const activeIdentity = await drains.findActiveByTarget('identity', 'agy-active');
+      expect(activeIdentity?.drainId).toBe(identity.drainId);
+      expect(activeIdentity?.status).toBe('draining');
+
+      // scope 不混：identity 的查询查不到 pod 行，反之亦然。
+      expect(await drains.findActiveByTarget('pod', 'agy-active')).toBeNull();
+      expect(await drains.findActiveByTarget('identity', 'pod-jupiter-7f9')).toBeNull();
+      expect((await drains.findActiveByTarget('pod', 'pod-jupiter-7f9'))?.drainId).toBe(pod.drainId);
+      expect(await drains.findActiveByTarget('identity', 'never-created')).toBeNull();
+
+      // 终态行不算活跃：cancel 后 findActiveByTarget 返回 null。
+      await drains.cancel(identity.drainId, new Date());
+      expect(await drains.findActiveByTarget('identity', 'agy-active')).toBeNull();
+    });
+
+    it('cancel transitions draining to cancelled once and leaves terminal rows untouched', async () => {
+      const target = await drains.create({
+        scope: 'identity',
+        targetId: 'agy-cancel',
+        reason: 'manual_drain',
+        requestedBy: 'admin-1',
+        deadlineAt: null,
+      });
+      const terminal = await drains.create({
+        scope: 'identity',
+        targetId: 'agy-terminal',
+        reason: 'manual_drain',
+        requestedBy: 'admin-1',
+        deadlineAt: null,
+      });
+      const finishedAt = new Date('2026-12-28T10:00:00.000Z');
+      await drains.finish(terminal.drainId, 'completed', finishedAt);
+
+      const cancelledAt = new Date('2026-12-28T11:00:00.000Z');
+      const cancelled = await drains.cancel(target.drainId, cancelledAt);
+      expect(cancelled?.status).toBe('cancelled');
+      // 行映射：cancelled 行的 finishedAt 是 Date（task 2.2）。
+      expect(cancelled?.finishedAt).toBeInstanceOf(Date);
+      expect(cancelled?.finishedAt?.getTime()).toBe(cancelledAt.getTime());
+
+      // 幂等守卫：已 cancelled 的行再次 cancel 匹配 0 行。
+      expect(await drains.cancel(target.drainId, new Date())).toBeNull();
+      // 终态行不可取消：completed/timeout 匹配 0 行（task 2.2 预期）。
+      expect(await drains.cancel(terminal.drainId, new Date())).toBeNull();
+      expect((await drains.findById(terminal.drainId))?.status).toBe('completed');
+
+      // cancelled 不被 finish 误终结（旧代码回退安全性，design 迁移计划）。
+      expect(await drains.finish(target.drainId, 'completed', new Date())).toBeNull();
+      expect((await drains.findById(target.drainId))?.status).toBe('cancelled');
+    });
+
+    it('partial unique index blocks a second draining row for the same (scope, target_id)', async () => {
+      await drains.create({
+        scope: 'identity',
+        targetId: 'agy-uidx',
+        reason: 'first',
+        requestedBy: 'admin-1',
+        deadlineAt: null,
+      });
+      // 第二条 draining 行撞 partial unique index capacity_drains_active_target_uidx。
+      await expect(
+        drains.create({
+          scope: 'identity',
+          targetId: 'agy-uidx',
+          reason: 'second',
+          requestedBy: 'admin-2',
+          deadlineAt: null,
+        })
+      ).rejects.toMatchObject({ code: '23505', constraint: 'capacity_drains_active_target_uidx' });
+
+      // cancelled 不占索引：取消后可再建 draining 行。
+      const first = await drains.findActiveByTarget('identity', 'agy-uidx');
+      expect(first).not.toBeNull();
+      await drains.cancel(first!.drainId, new Date());
+      const recreated = await drains.create({
+        scope: 'identity',
+        targetId: 'agy-uidx',
+        reason: 'after cancel',
+        requestedBy: 'admin-1',
+        deadlineAt: null,
+      });
+      expect(recreated.status).toBe('draining');
     });
   });
 

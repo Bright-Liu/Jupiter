@@ -628,4 +628,125 @@ describe('容量管理 API', () => {
       expect(Number(row.rows[0].version)).toBeGreaterThanOrEqual(1);
     });
   });
+
+  // complete-capacity-runtime 组2：排空活跃去重与取消（tasks 2.3-2.5 的真 PG 用例，
+  // 随宿主文件 DEFERRED 九江真机执行）。
+  describe('排空去重与取消（complete-capacity-runtime #31）', () => {
+    /** 播种一个带未过期粘滞绑定的身份并提交排空，得到一个保持 draining 的任务。 */
+    async function seedDrainingIdentityDrain(identityId: string): Promise<number> {
+      await identities.create({ ...IDENTITY_BASE, identityId });
+      await seedStore.setState(identityId, { state: 'warm_idle', pod: 'pod-a', generation: 1, updatedAtMs: Date.now() });
+      await seedStore.setStickyBinding('caller-1', 'c'.repeat(32), {
+        identityId,
+        upstreamSessionId: null,
+        generation: 1,
+        boundAtMs: Date.now(),
+      });
+      const requested = await injectJSON('POST', '/admin/v1/capacity/drain', ADMIN_AUTH, {
+        scope: 'identity',
+        identityId,
+        reason: 'shrink for cancel test',
+      });
+      expect(requested.statusCode).toBe(202);
+      expect(requested.json().drain.status).toBe('draining');
+      return requested.json().drain.drain_id as number;
+    }
+
+    it('重复提交同一身份排空 → 409 drain_conflict 且错误体带 active_drain_id，无第二任务行', async () => {
+      const drainId = await seedDrainingIdentityDrain('ge-cap-dup');
+
+      const duplicate = await injectJSON('POST', '/admin/v1/capacity/drain', ADMIN_AUTH, {
+        scope: 'identity',
+        identityId: 'ge-cap-dup',
+        reason: 'duplicate submission',
+      });
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json().error.code).toBe('drain_conflict');
+      expect(duplicate.json().error.active_drain_id).toBe(drainId);
+
+      const rows = await pool.query('SELECT count(*)::int AS n FROM seat_control.capacity_drains');
+      expect(rows.rows[0].n).toBe(1);
+      const events = await pool.query(
+        `SELECT count(*)::int AS n FROM seat_control.scheduling_events WHERE kind = 'drain_requested'`
+      );
+      expect(events.rows[0].n).toBe(1);
+    });
+
+    it('取消 draining 任务：200 cancelled + finished_at + 审计 + drain_cancelled 事件；ops 403；重复取消幂等', async () => {
+      const drainId = await seedDrainingIdentityDrain('ge-cap-cancel');
+
+      // ops 无写权限。
+      const forbidden = await injectJSON('POST', `/admin/v1/capacity/drain/${drainId}/cancel`, OPS_AUTH);
+      expect(forbidden.statusCode).toBe(403);
+      expect(forbidden.json().error.code).toBe('admin_forbidden');
+
+      // admin 取消：200 + cancelled；身份 enabled 与 Redis 状态不动。
+      const cancelled = await injectJSON('POST', `/admin/v1/capacity/drain/${drainId}/cancel`, ADMIN_AUTH, {
+        reason: 'ops changed mind',
+      });
+      expect(cancelled.statusCode).toBe(200);
+      expect(cancelled.json().drain.status).toBe('cancelled');
+      expect(cancelled.json().drain.finished_at).not.toBeNull();
+
+      const identityRow = await pool.query('SELECT enabled FROM seat_control.pool_identities WHERE identity_id = $1', [
+        'ge-cap-cancel',
+      ]);
+      expect(identityRow.rows[0].enabled).toBe(true);
+
+      const events = await pool.query(
+        `SELECT count(*)::int AS n FROM seat_control.scheduling_events WHERE kind = 'drain_cancelled'`
+      );
+      expect(events.rows[0].n).toBe(1);
+
+      // kind 过滤可见（GET events?kind=drain_cancelled）。
+      const filtered = await injectJSON('GET', '/admin/v1/capacity/events?kind=drain_cancelled', ADMIN_AUTH);
+      expect(filtered.statusCode).toBe(200);
+      expect(filtered.json().events).toHaveLength(1);
+      expect(filtered.json().events[0].after_state).toBe('cancelled');
+
+      // 重复取消幂等：200 同一条记录、零重复审计/事件。
+      const again = await injectJSON('POST', `/admin/v1/capacity/drain/${drainId}/cancel`, ADMIN_AUTH);
+      expect(again.statusCode).toBe(200);
+      expect(again.json().drain.status).toBe('cancelled');
+      const audits = await pool.query(
+        `SELECT count(*)::int AS n FROM seat_control.admin_audit WHERE action = 'capacity.drain'`
+      );
+      expect(audits.rows[0].n).toBe(2); // request + 首次 cancel。
+      const eventsAfter = await pool.query(
+        `SELECT count(*)::int AS n FROM seat_control.scheduling_events WHERE kind = 'drain_cancelled'`
+      );
+      expect(eventsAfter.rows[0].n).toBe(1);
+    });
+
+    it('取消参数与状态错误：非正整数 400 / 未知 id 404 / body 形状错 422 / completed 409', async () => {
+      const badParam = await injectJSON('POST', '/admin/v1/capacity/drain/0/cancel', ADMIN_AUTH);
+      expect(badParam.statusCode).toBe(400);
+      expect(badParam.json().error.code).toBe('invalid_capacity_params');
+
+      const notFound = await injectJSON('POST', '/admin/v1/capacity/drain/99999/cancel', ADMIN_AUTH);
+      expect(notFound.statusCode).toBe(404);
+      expect(notFound.json().error.code).toBe('drain_not_found');
+
+      const badBody = await injectJSON('POST', '/admin/v1/capacity/drain/1/cancel', ADMIN_AUTH, {
+        reason: '',
+      });
+      expect(badBody.statusCode).toBe(422);
+      expect(badBody.json().error.code).toBe('invalid_request_body');
+
+      // completed 的身份排空（无粘滞无在途，提交即完成）不可取消。
+      await identities.create({ ...IDENTITY_BASE, identityId: 'ge-cap-done' });
+      const requested = await injectJSON('POST', '/admin/v1/capacity/drain', ADMIN_AUTH, {
+        scope: 'identity',
+        identityId: 'ge-cap-done',
+        reason: 'instant completion',
+      });
+      expect(requested.statusCode).toBe(202);
+      const doneId = requested.json().drain.drain_id as number;
+
+      const conflict = await injectJSON('POST', `/admin/v1/capacity/drain/${doneId}/cancel`, ADMIN_AUTH);
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json().error.code).toBe('drain_conflict');
+      expect(conflict.json().error.message).toContain('completed');
+    });
+  });
 });

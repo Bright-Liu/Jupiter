@@ -8,6 +8,7 @@ import {
   CapacityDrainRepository,
   type CapacityDrainCreateInput,
   type CapacityDrainRecord,
+  type DrainScope,
 } from './capacity-drain-repository.js';
 import { CapacityEventRepository } from './capacity-event-repository.js';
 import { type StickyCapacitySource } from './capacity-snapshot-service.js';
@@ -111,7 +112,7 @@ export interface DrainPendingIdentity {
 
 /** 事务内使用的仓库集合：全部绑定同一事务客户端，业务行与审计/事件行同生共死。 */
 export interface DrainTxRepositories {
-  drains: Pick<CapacityDrainRepository, 'create' | 'finish'>;
+  drains: Pick<CapacityDrainRepository, 'create' | 'finish' | 'findActiveByTarget' | 'cancel'>;
   identities: Pick<IdentityRepository, 'findById' | 'update'>;
   events: Pick<SchedulingEventRepository, 'append'>;
   audit: Pick<AuditRepository, 'append'>;
@@ -160,6 +161,73 @@ const DRAIN_SYSTEM_ACTOR_ROLE = 'system';
 
 /** 审计动作（request/evaluate 的收尾与超时共用一个动作，details 区分 outcome）。 */
 const DRAIN_AUDIT_ACTION = 'capacity.drain';
+
+/**
+ * drain_conflict 的错误体扩展（spec：409 错误响应 SHALL 携带活跃任务标识）。
+ * 统一错误处理器只渲染 message/type/code/request_id，路由层读取本扩展把
+ * active_drain_id 补进 409 响应体（capacity-routes.ts 的 withDrainConflictBody）。
+ */
+export interface DrainConflictExtras {
+  scope: DrainScope;
+  targetId: string;
+  /** 活跃任务 id；partial unique index 兜底路径下对手事务未提交时不可见，落 null。 */
+  activeDrainId: number | null;
+}
+
+/** 挂载 drain_conflict 扩展的 AppError 形态（路由层据此识别）。 */
+export type DrainConflictError = AppError & { drainConflict: DrainConflictExtras };
+
+/**
+ * 活跃去重冲突（409 drain_conflict，管理面带外码，不进 ERROR_CODE_CATALOG）：
+ * 同 (scope, target_id) 已有 draining 任务。reason 含 scope/target 与活跃任务 id。
+ */
+export function drainConflict(scope: DrainScope, targetId: string, activeDrainId: number | null): DrainConflictError {
+  const error = new AppError(
+    `${scope} drain for target '${targetId}' conflicts with an active draining task` +
+      (activeDrainId !== null ? ` (active_drain_id=${activeDrainId})` : ' (concurrent submission in flight)'),
+    { code: 'drain_conflict', statusCode: 409 }
+  ) as DrainConflictError;
+  error.drainConflict = { scope, targetId, activeDrainId };
+  return error;
+}
+
+/**
+ * 终态不可取消的冲突（409 drain_conflict）：completed/timeout 是已定格的历史事实
+ * （completed 已下线身份并写 Redis frozen，撤销属身份管理 API 的显式操作），cancel
+ * 不做隐式回滚。
+ */
+export function drainNotCancellable(status: 'completed' | 'timeout', drainId: number): AppError {
+  return new AppError(`drain ${drainId} is already finished (status='${status}') and cannot be cancelled`, {
+    code: 'drain_conflict',
+    statusCode: 409,
+  });
+}
+
+/** pg 唯一冲突（23505）且命中活跃排空 partial unique index（迁移 20261228000001）。 */
+function isDrainActiveTargetUniqueViolation(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  const constraint = (error as { constraint?: unknown } | null)?.constraint;
+  return code === '23505' && constraint === 'capacity_drains_active_target_uidx';
+}
+
+/**
+ * create 的活跃去重兜底：预检命中直接抛冲突；create 撞 partial unique index（并发双提交
+ * 预检均未命中的交错）时在事务回调内转成同一个 drain_conflict——外层 inTransaction 的
+ * catch 执行 ROLLBACK（pg 出错事务必须回滚后才能复用连接）。对手事务未提交时重查不可见，
+ * activeDrainId 落 null（reason 已说明 concurrent submission in flight）。
+ */
+async function createDrainDeduped(
+  tx: Pick<DrainTxRepositories, 'drains'>,
+  input: CapacityDrainCreateInput
+): Promise<CapacityDrainRecord> {
+  try {
+    return await tx.drains.create(input);
+  } catch (error) {
+    if (!isDrainActiveTargetUniqueViolation(error)) throw error;
+    const active = await tx.drains.findActiveByTarget(input.scope, input.targetId);
+    throw drainConflict(input.scope, input.targetId, active?.drainId ?? null);
+  }
+}
 
 function invalidCapacityParams(message: string): AppError {
   return new AppError(message, { code: 'invalid_capacity_params', statusCode: 400 });
@@ -252,9 +320,13 @@ export class CapacityDrainService {
     const record = await this.inTransaction(async (tx) => {
       const existing = await tx.identities.findById(identityId);
       if (!existing) throw identityNotFound(identityId);
+      // 活跃去重预检（complete-capacity-runtime tasks 2.3，design D3.1）：同 target 已有
+      // draining 任务时 409，不新建行、不写审计/事件。索引兜底见 createDrainDeduped。
+      const activeDrain = await tx.drains.findActiveByTarget('identity', identityId);
+      if (activeDrain) throw drainConflict('identity', identityId, activeDrain.drainId);
       const eligibility = evaluateDrainEligibility(existing, state, inflight, stickyCount);
 
-      const created = await tx.drains.create({
+      const created = await createDrainDeduped(tx, {
         scope: 'identity',
         targetId: identityId,
         reason,
@@ -430,6 +502,9 @@ export class CapacityDrainService {
     const deadlineAt = new Date(nowMs + timeoutMs);
 
     return this.inTransaction(async (tx) => {
+      // 活跃去重预检：同 pod 已有 draining 任务时 409（design D3.1，与身份排空同语义）。
+      const activeDrain = await tx.drains.findActiveByTarget('pod', podId);
+      if (activeDrain) throw drainConflict('pod', podId, activeDrain.drainId);
       const createdInput: CapacityDrainCreateInput = {
         scope: 'pod',
         targetId: podId,
@@ -437,7 +512,7 @@ export class CapacityDrainService {
         requestedBy: actor.actor,
         deadlineAt,
       };
-      const created = await tx.drains.create(createdInput);
+      const created = await createDrainDeduped(tx, createdInput);
       await tx.audit.append({
         actor: actor.actor,
         actorRole: actor.actorRole,
@@ -506,6 +581,72 @@ export class CapacityDrainService {
   /** 列出全部排空任务行（Task 6 的 GET /capacity/drain 列表 + 逐条惰性求值）。 */
   async listDrains(): Promise<CapacityDrainRecord[]> {
     return this.drains.list();
+  }
+
+  /**
+   * 取消排空任务（complete-capacity-runtime tasks 2.4，design D3.2/D3.3）：仅 admin 的
+   * 单请求动作，无后端 confirm token。状态语义：
+   * - draining → 事务内条件 UPDATE（status='draining' 守卫）置 cancelled + finished_at，
+   *   审计（action capacity.drain）与 drain_cancelled 事件同事务落库；取消即释放候选排除
+   *   （排除名单只认 draining 行，下一次 select 自动不再排除），绝不调 identities.update、
+   *   不写 Redis frozen——等待中的身份排空从未下线身份。
+   * - cancelled → 幂等返回原记录，零写入、零重复审计/事件（重复点击/重试安全）。
+   * - completed/timeout → 409 drain_conflict（终态不可取消；completed 的撤销启用属身份
+   *   管理 API 的显式操作，不在 cancel 内隐式回滚）。
+   * - 条件 UPDATE 输掉并发（他方已终结/取消）→ 重读取行按终态分支（与 finish lost-race 同模式）。
+   */
+  async cancelDrain(
+    actor: AdminActor,
+    drainId: number,
+    input: { reason?: string },
+    ctx: AuditContext
+  ): Promise<CapacityDrainRecord> {
+    const drain = await this.drains.findById(drainId);
+    if (!drain) throw drainNotFound(drainId);
+    if (drain.status === 'cancelled') return drain;
+    if (drain.status === 'completed' || drain.status === 'timeout') {
+      throw drainNotCancellable(drain.status, drainId);
+    }
+
+    const finished = await this.inTransaction(async (tx) => {
+      // 条件 UPDATE 挡并发双取消与「取消 vs 惰性收尾」竞态：输家拿到 null，零写入。
+      const cancelled = await tx.drains.cancel(drainId, new Date(this.nowMs()));
+      if (cancelled === null) return null;
+      await tx.audit.append({
+        actor: actor.actor,
+        actorRole: actor.actorRole,
+        action: DRAIN_AUDIT_ACTION,
+        correlationId: ctx.correlationId,
+        sourceIp: ctx.sourceIp,
+        afterData: {
+          drainId,
+          scope: cancelled.scope,
+          targetId: cancelled.targetId,
+          status: 'cancelled',
+          reason: input.reason ?? null,
+        },
+      });
+      await tx.events.append({
+        identityId: cancelled.scope === 'identity' ? cancelled.targetId : undefined,
+        kind: 'drain_cancelled',
+        reason: input.reason,
+        actor: actor.actor,
+        correlationId: ctx.correlationId,
+        sourceIp: ctx.sourceIp,
+        beforeState: 'draining',
+        afterState: 'cancelled',
+        details: { drainId, scope: cancelled.scope, targetId: cancelled.targetId },
+      });
+      return cancelled;
+    });
+
+    if (finished !== null) return finished;
+    const current = await this.drains.findById(drainId);
+    if (!current) throw drainNotFound(drainId);
+    if (current.status === 'completed' || current.status === 'timeout') {
+      throw drainNotCancellable(current.status, drainId);
+    }
+    return current;
   }
 
   /**

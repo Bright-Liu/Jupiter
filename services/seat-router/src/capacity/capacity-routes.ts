@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { type Redis } from 'ioredis';
 import { type Pool, type PoolClient } from 'pg';
 
@@ -38,10 +38,11 @@ import {
   CapacityRecommendationService,
   type CapacityRecommendationItem,
 } from './recommendation-service.js';
-import { CapacityDrainService } from './drain-service.js';
+import { CapacityDrainService, type DrainConflictExtras } from './drain-service.js';
 import {
   capacityConfigPatchBodySchema,
   capacityDrainBodySchema,
+  capacityDrainCancelBodySchema,
   capacityEventsQuerySchema,
   podScaleEventBodySchema,
   type CapacityConfigPatchBody,
@@ -54,8 +55,9 @@ import {
  * invalid_request_body）、语义校验与审计/事件落库在容量控制服务或既有排空服务
  * （400/404 由统一错误处理器映射）。DTO snake_case 对齐 scheduling-routes。
  *
- * 七端点：GET /capacity（快照+配置摘要+dataQuality）、GET /capacity/recommendations、
- * PATCH /capacity/config、POST /capacity/drain、GET /capacity/drain、GET /capacity/events、
+ * 八端点（complete-capacity-runtime 组2 新增 cancel）：GET /capacity（快照+配置摘要+dataQuality）、
+ * GET /capacity/recommendations、PATCH /capacity/config、POST /capacity/drain、
+ * GET /capacity/drain、POST /capacity/drain/:drainId/cancel、GET /capacity/events、
  * POST /capacity/pod-scale-events。
  *
  * 装配（本模块完成，server.ts 只追加注册调用与专用连接）：
@@ -117,6 +119,16 @@ function invalidCapacityQuery(): AppError {
   return new AppError('invalid capacity query parameters', { code: 'invalid_capacity_query', statusCode: 400 });
 }
 
+/** :drainId 路径参数解析：正整数才合法（0/负数/小数/非数字 → 400 invalid_capacity_params）。 */
+function parseDrainIdParam(params: unknown): number {
+  const raw = (params as { drainId?: string } | null)?.drainId;
+  const value = raw !== undefined ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(value) || value < 1) {
+    throw invalidCapacityParams('drainId must be a positive integer');
+  }
+  return value;
+}
+
 /** preHandler 已保证管理凭证存在；缺失属装配错误，按 500 内部错误处理。 */
 function adminPrincipal(request: FastifyRequest): AdminActor {
   const principal = request.adminPrincipal;
@@ -131,6 +143,47 @@ function auditContext(request: FastifyRequest, trustedProxyCidrs: readonly strin
   return {
     sourceIp: resolveSourceIp(request.ip, request.headers['x-forwarded-for'], trustedProxyCidrs),
     correlationId: request.correlationId,
+  };
+}
+
+/** drain_conflict 的 AppError 携带体（drain-service.ts drainConflict 写入，路由层读取渲染）。 */
+function drainConflictExtras(error: unknown): DrainConflictExtras | undefined {
+  return (error as { drainConflict?: DrainConflictExtras } | null)?.drainConflict;
+}
+
+/**
+ * 排空路由的错误渲染包装（complete-capacity-runtime tasks 2.3，spec「错误响应 SHALL 携带
+ * active_drain_id」）：统一错误处理器只渲染 message/type/code/request_id 四键，而
+ * drain_conflict（409 管理面带外码）的错误体必须携带活跃任务标识，因此路由层捕获带
+ * drainConflict 扩展的冲突错误自行渲染 409 响应体（关联 ID 复用请求上下文，响应头与统一
+ * 处理器同口径）；其余错误原样上抛给统一处理器。
+ */
+function withDrainConflictBody(
+  handler: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>
+): (request: FastifyRequest, reply: FastifyReply) => Promise<unknown> {
+  return async (request, reply) => {
+    try {
+      return await handler(request, reply);
+    } catch (error) {
+      const extras = drainConflictExtras(error);
+      if (error instanceof AppError && extras !== undefined) {
+        const requestId = request.correlationId;
+        request.rejectionCode = error.code;
+        reply.header('x-request-id', requestId);
+        reply.header('x-oneapi-request-id', requestId);
+        void reply.status(error.statusCode);
+        return {
+          error: {
+            message: error.message,
+            type: error.type,
+            code: error.code,
+            request_id: requestId,
+            active_drain_id: extras.activeDrainId,
+          },
+        };
+      }
+      throw error;
+    }
   };
 }
 
@@ -627,22 +680,26 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
   });
 
   // ---- 写：提交排空任务（identity/pod 二分支归排空服务；202 = 任务已受理） ----
-  app.post('/admin/v1/capacity/drain', { preHandler: requireAdmin }, async (request, reply) => {
-    const parsed = capacityDrainBodySchema.safeParse(request.body);
-    if (!parsed.success) throw invalidRequestBody();
-    const actor = adminPrincipal(request);
-    const ctx = auditContext(request, trustedProxyCidrs);
-    const record =
-      parsed.data.scope === 'identity'
-        ? await drainService.requestIdentityDrain(actor, { identityId: parsed.data.identityId, reason: parsed.data.reason }, ctx)
-        : await drainService.requestPodDrain(
-            actor,
-            { podId: parsed.data.podId, reason: parsed.data.reason, timeoutMs: parsed.data.timeoutMs },
-            ctx
-          );
-    void reply.status(202);
-    return { drain: drainDto(record) };
-  });
+  app.post(
+    '/admin/v1/capacity/drain',
+    { preHandler: requireAdmin },
+    withDrainConflictBody(async (request, reply) => {
+      const parsed = capacityDrainBodySchema.safeParse(request.body);
+      if (!parsed.success) throw invalidRequestBody();
+      const actor = adminPrincipal(request);
+      const ctx = auditContext(request, trustedProxyCidrs);
+      const record =
+        parsed.data.scope === 'identity'
+          ? await drainService.requestIdentityDrain(actor, { identityId: parsed.data.identityId, reason: parsed.data.reason }, ctx)
+          : await drainService.requestPodDrain(
+              actor,
+              { podId: parsed.data.podId, reason: parsed.data.reason, timeoutMs: parsed.data.timeoutMs },
+              ctx
+            );
+      void reply.status(202);
+      return { drain: drainDto(record) };
+    })
+  );
 
   // ---- 读：排空任务列表 + 逐条惰性求值（身份可退出则同事务收尾，Pod 超时落 timeout） ----
   app.get('/admin/v1/capacity/drain', { preHandler: requireReader }, async () => {
@@ -664,6 +721,25 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
     }
     return { drains };
   });
+
+  // ---- 写：取消排空任务（admin only；单请求动作无 confirm，design D3.2；取消即释放候选排除） ----
+  app.post(
+    '/admin/v1/capacity/drain/:drainId/cancel',
+    { preHandler: requireAdmin },
+    withDrainConflictBody(async (request) => {
+      const drainId = parseDrainIdParam(request.params);
+      // body 可省略（POST 动作）；JSON null 与缺省同义按 {} 处理，形状错 422。
+      const parsed = capacityDrainCancelBodySchema.safeParse(request.body ?? {});
+      if (!parsed.success) throw invalidRequestBody();
+      const record = await drainService.cancelDrain(
+        adminPrincipal(request),
+        drainId,
+        parsed.data,
+        auditContext(request, trustedProxyCidrs)
+      );
+      return { drain: drainDto(record) };
+    })
+  );
 
   // ---- 读：容量事件台账（CAPACITY_EVENT_KINDS 过滤；kind 缺省 = 全集） ----
   app.get('/admin/v1/capacity/events', { preHandler: requireReader }, async (request) => {

@@ -63,6 +63,18 @@ export const capacityDrainBodySchema = z.discriminatedUnion('scope', [
 
 export type CapacityDrainBody = z.infer<typeof capacityDrainBodySchema>;
 
+/**
+ * POST /admin/v1/capacity/drain/:drainId/cancel 请求体（complete-capacity-runtime tasks 2.5，
+ * design D3.2）：reason 可选（缺省审计 reason=null，原排空 reason 保留在任务行）；形状错
+ * 422 invalid_request_body。后端不引入 confirm 标志或二次确认令牌（design D3.2 裁决：
+ * admin 凭证 + 全程审计已足，两段式确认是控制台交互职责）。
+ */
+export const capacityDrainCancelBodySchema = z.strictObject({
+  reason: z.string().min(1).max(512).optional(),
+});
+
+export type CapacityDrainCancelBody = z.infer<typeof capacityDrainCancelBodySchema>;
+
 /** POST /admin/v1/capacity/pod-scale-events 请求体：只有审计必填的 reason（本服务不执行扩容）。 */
 export const podScaleEventBodySchema = z.strictObject({
   reason: z.string().min(1).max(512),
