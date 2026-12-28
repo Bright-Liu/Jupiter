@@ -37,6 +37,10 @@ import {
 } from './ledger-sink.js';
 import { createMetrics, type Metrics } from './metrics.js';
 import {
+  createLedgerWriterMetricsSync,
+  type LedgerWriterMetricsSource,
+} from './ledger-writer-metrics.js';
+import {
   RoundRegistry,
   type RoundEndEvent,
   type RoundEndReason,
@@ -77,6 +81,11 @@ export interface ShellServer {
   sinks: LedgerSink[];
   /** 台账 HTTP writer（tasks 2.5）：LEDGER_ENABLED 且 LEDGER_URL 已配置时非 null；close 时有界排空。 */
   ledgerWriter: LedgerEventWriter | null;
+  /**
+   * /internal/metrics 渲染前的 writer 计数同步闭包（tasks 2.6）；
+   * writer 未装配（降级路径）时为 null，快照不含 writer 指标。
+   */
+  syncLedgerWriterMetrics: (() => void) | null;
 }
 
 /** 关联头校验结果：absent=未携带（服务端生成）；invalid=携带但非法（含多值头）→ 400。 */
@@ -187,6 +196,12 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   if (ledgerWriter !== null) {
     sinks.push(createHttpSink(ledgerWriter, ledgerCallContext));
   }
+  // writer 指标同步（tasks 2.6）：/internal/metrics 渲染前把队列/丢弃/死信/
+  // 发送/关停计数差值映射进进程内快照（writer 未装配时为 null，快照不含这些名）。
+  const syncLedgerWriterMetrics: (() => void) | null =
+    ledgerWriter !== null
+      ? createLedgerWriterMetricsSync(metrics, ledgerWriter as LedgerWriterMetricsSource)
+      : null;
   // 台账身份维度：生产配置必给；直构 ShellConfig 的测试路径回退占位（非空串即可）。
   const identityId = cfg.identityId ?? 'unknown';
   // 最近回合完成时刻（ISO），/healthz last_activity_at 消费；无回合完成为 null。
@@ -570,6 +585,8 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       }
       // Task 6 运行指标：internal 路由无 Bearer 之外的额外校验，暴露面由 127.0.0.1 监听收口。
       if (url.pathname === '/internal/metrics' && req.method === 'GET') {
+        // tasks 2.6：渲染前同步台账 writer 计数（差值幂等，重复抓取不重复累计）。
+        syncLedgerWriterMetrics?.();
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(metrics.snapshot()));
         return;
@@ -682,6 +699,7 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     metrics,
     sinks,
     ledgerWriter,
+    syncLedgerWriterMetrics,
     close: async () => {
       if (retentionTimer !== undefined) {
         clearInterval(retentionTimer);
