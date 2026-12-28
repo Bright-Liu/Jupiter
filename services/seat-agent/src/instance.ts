@@ -34,9 +34,13 @@ import type { SeatAgentConfig } from './config.js';
 
 const execFileAsync = promisify(execFile);
 
-/** agy-shell /healthz 返回面（Task 6 落地的字段）。 */
+/** agy-shell /healthz 返回面（Task 6 落地的字段 + harden-agy-runtime 2.2 的熔断字段）。 */
 export interface ShellHealth {
   ok?: boolean;
+  /** "ok" | "degraded"：显式降级标记（agy-shell D1：HTTP 恒 200，降级看本字段）。 */
+  status?: string;
+  /** ok===false 时的降级原因（channel_frozen / identity_cooldown）。 */
+  degraded_reason?: string;
   identity_id?: string | null;
   active_rounds?: number;
   last_activity_at?: string | null;
@@ -80,6 +84,16 @@ export interface InstanceLike {
   markIdle?(): void;
   /** 排空开始推态（busy→draining，drain 执行器消费）；桩实例可不实现。 */
   markDraining?(): void;
+  /**
+   * 缓存最近一次健康观测（#18，harden-agy-runtime 2.2；reaper tick 消费）。health 为
+   * null（轮询失败）时实现必须保持旧缓存不翻转（spec「不凭猜测翻转状态」）。
+   */
+  recordHealthObservation?(health: ShellHealth | null): void;
+  /**
+   * 读熔断缓存（#18）：缓存 ok===false 时返回 {reason}，否则（ok/未知）undefined。
+   * podHealth degraded 聚合与 rounds 熔断闸消费；桩实例可不实现。
+   */
+  healthDegraded?(): { reason: string } | undefined;
 }
 
 /** verify 来源未配置：start() 在任何 spawn 之前失败闭合。 */
@@ -88,6 +102,11 @@ export class StartConfigError extends Error {
     super('身份启动被拒：AGY_AGENT_RECEIPT_PATH 与 AGY_AGENT_EXPECTED_SHA256 至少需配置其一（摘要校验无可比对来源）');
     this.name = 'StartConfigError';
   }
+}
+
+/** 存活态判定（podHealth degraded 聚合口径，与 reaper.isAliveState 同一集合）。 */
+function isAliveLocalState(state: InstanceState): boolean {
+  return state === 'starting' || state === 'ready' || state === 'busy' || state === 'idle' || state === 'draining';
 }
 
 export interface InstanceDeps {
@@ -128,6 +147,10 @@ export class IdentityInstance implements InstanceLike {
   #activeRounds = 0;
   #shell: ShellProcess | undefined;
   #lastHealth: ShellHealth | undefined;
+  /** 熔断缓存（#18）：最近一次健康观测的 ok 与失败原因（recordHealthObservation 写）。 */
+  #healthOk: boolean | undefined;
+  #healthReason: string | undefined;
+  #lastHealthPollAt: number | undefined;
   #startedAtMs: number | undefined;
   #startPromise: Promise<void> | undefined;
   #restartTimer: NodeJS.Timeout | undefined;
@@ -325,6 +348,32 @@ export class IdentityInstance implements InstanceLike {
     this.#setState('idle');
   }
 
+  /** 最近一次健康观测时刻（毫秒 epoch，诊断面）；从未观测为 undefined。 */
+  get lastHealthPollAt(): number | undefined {
+    return this.#lastHealthPollAt;
+  }
+
+  /**
+   * 缓存最近一次健康观测（#18，harden-agy-runtime 2.2；reaper tick 消费）。
+   * health===null（轮询失败）保持旧缓存不翻转（spec「不凭猜测翻转状态」——子进程
+   * 无响应可能是瞬时抖动，不能据此宣布熔断）；否则按 ok 缓存，失败体带 degraded_reason。
+   */
+  recordHealthObservation(health: ShellHealth | null): void {
+    this.#lastHealthPollAt = Date.now();
+    if (health === null) return;
+    this.#healthOk = health.ok;
+    this.#healthReason = health.ok === false ? (health.degraded_reason ?? 'unknown') : undefined;
+  }
+
+  /**
+   * 读熔断缓存（#18）：缓存 ok===false 时返回 {reason}，否则（ok 为 true/未知）undefined。
+   * podHealth degraded 聚合与 rounds 熔断闸消费；agy-shell breaker 是最终裁决。
+   */
+  healthDegraded(): { reason: string } | undefined {
+    if (this.#healthOk !== false) return undefined;
+    return { reason: this.#healthReason ?? 'unknown' };
+  }
+
   /**
    * 进程退出处理（简报接口；通常由 start() 注册的退出监听调用）。
    * 计划内停止（stopped）与已处理的 unhealthy 忽略；其余按意外退出处理：
@@ -387,10 +436,19 @@ export class IdentityInstance implements InstanceLike {
 }
 
 /**
- * 实例注册表（简报接口）：get/list/podHealth。podHealth 口径：
+ * 实例注册表（简报接口）：get/list/remove/podHealth。podHealth 口径：
  * healthy = ready|busy|idle 计数（活且可服务的三态）；unhealthy = 处于 unhealthy 的
- * identityId 列表（spec「不把该身份继续标为可派单」的聚合面）；states = 七态零填充计数。
+ * identityId 列表（spec「不把该身份继续标为可派单」的聚合面）；states = 七态零填充计数；
+ * degraded = 上游熔断缓存命中的存活实例列表（#18 追加字段，healthy/unhealthy/states
+ * 口径不变——degraded 是健康子视图，不是生命周期状态，design D1）。
  */
+export interface PodHealth {
+  healthy: number;
+  unhealthy: string[];
+  states: Record<InstanceState, number>;
+  degraded: Array<{ identityId: string; reason: string }>;
+}
+
 export class InstanceRegistry {
   #instances = new Map<string, InstanceLike>();
 
@@ -411,11 +469,25 @@ export class InstanceRegistry {
     return this.#instances.get(identityId);
   }
 
+  /**
+   * 注销实例（#26 停止注销，design D2）：stop 成功（state==='stopped'）后释放名额，
+   * 同 identityId 可重新 start。不存在为 no-op；非 stopped 实例不允许移除
+   * （注销只跟随停止成功，防误删存活实例的名额）。
+   */
+  remove(identityId: string): void {
+    const inst = this.#instances.get(identityId);
+    if (inst === undefined) return;
+    if (inst.state !== 'stopped') {
+      throw new Error(`仅允许移除 stopped 实例：${identityId}`);
+    }
+    this.#instances.delete(identityId);
+  }
+
   list(): InstanceLike[] {
     return [...this.#instances.values()];
   }
 
-  podHealth(): { healthy: number; unhealthy: string[]; states: Record<InstanceState, number> } {
+  podHealth(): PodHealth {
     const states: Record<InstanceState, number> = {
       starting: 0,
       ready: 0,
@@ -426,6 +498,7 @@ export class InstanceRegistry {
       stopped: 0,
     };
     const unhealthy: string[] = [];
+    const degraded: Array<{ identityId: string; reason: string }> = [];
     let healthy = 0;
     for (const inst of this.#instances.values()) {
       states[inst.state] += 1;
@@ -434,7 +507,13 @@ export class InstanceRegistry {
       } else if (inst.state === 'unhealthy') {
         unhealthy.push(inst.identityId);
       }
+      // degraded 聚合（#18）：存活实例的熔断缓存命中（ok===false）即收集；unhealthy
+      // 进程已死不在此列（已由 unhealthy 列表表达），stopped 是终态且已随注销移除。
+      const hit = inst.healthDegraded?.();
+      if (isAliveLocalState(inst.state) && hit !== undefined) {
+        degraded.push({ identityId: inst.identityId, reason: hit.reason });
+      }
     }
-    return { healthy, unhealthy, states };
+    return { healthy, unhealthy, states, degraded };
   }
 }

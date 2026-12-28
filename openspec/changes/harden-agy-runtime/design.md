@@ -78,6 +78,15 @@
 - 本 change 按任务指示走契约扩展：`error-codes.ts` 新增 `image_input_unsupported`（400 / retry none / channel2 / draft:false）。`error-codes.test.ts` 强制非 draft 集合与 `services/seat-router/src/errors.ts` 的 `AppErrorCode` 联合 + `STATUS_BY_CODE` 完全一致，因此同一 apply 必须在 seat-router errors.ts 联合类型与状态表补该码（400），RETRYABLE_CODES 不动。seat-router 不产生该码，仅是契约一致性镜像；这是测试设计的既有纪律，不是跨服务功能改动。
 - 若评审不希望本 change 触碰 seat-router，则退路是把错误码留在 agy-shell 本地码（如 `image_input_unsupported` 作为本地 OpenAI error code，不进 contracts），并在 proposal/spec 降级该要求；当前草案按「缺码走契约扩展」的任务指示取前者。
 
+## Implementation Notes（实施补记，2026-12-28 apply 阶段）
+
+- D1 实现选择（#18 seat-agent 侧）：健康轮询**挂 reaper tick**（不新增 15s 独立定时器，减少定时器面），每 tick 对全部存活实例 `pollHealth()` 并经 `recordHealthObservation` 缓存 ok/reason；轮询失败（null）保持旧缓存不翻转。rounds 闸门消费实例缓存，开关 `AGENT_HEALTH_GATE_ENABLED` 缺省 true。
+- D5/D7 补充——轨迹清理安全门（#24）：清理仅在显式 `AGY_STATE_DIR` 下生效；无覆盖时的 HOME 缺省路径（`~/.gemini/antigravity-cli`）与 `--gemini-dir` 的真实关系正是 tasks 3.5（#16）真机未验证项，结论落地前对该路径的删除一律跳过，防在开发机共享 HOME 上误删真实会话库。九江 Pod 由 seat-agent 拉起的 agy-shell 也不透传 `AGY_STATE_DIR`（sanitizeShellEnv 剔除），故清理在 #16 路径定案前实际处于待命态——有意为之的保守取舍，随 #16 的后续修复任务一并转正。
+- tasks 2.1 指标定名决策：回合耗时指标不新增 `jupiter_agy_round_duration_ms`，复用已登记的 `jupiter_request_duration_ms`（agy-shell 已按 caller_id/channel 口径写入该名，聚合层不改名映射，避免同一事实两个稳定名）。
+- #21 落法：正文做 XML 文本转义（& < >）、属性做 XML 属性转义（& < > " '）；agy 不对回灌帧做 XML 解析，转义只把标签序列退化为字面文本，不破坏消费形态。
+- #22 落法：TTL 定时器挂在 SessionRuntime（工具批次交付时启动），到期 `cancelAllPending` + `cancelPrompt` 并触发宿主回调（server 接线为 `jupiter_agy_mcp_timeouts_total`）；新回合开始、挂起结算、abort、prompt 完成、回合未交付收尾与 dispose 时清除（unref）。
+- #19 落法：`#writeJsonRpc` 收敛为唯一写入边界（序列化 + stdin 写两段 try/catch → `#handleFatalClose`），cancelPrompt 原局部 try/catch 移除；测试用「夹具打印 request_permission 后立即退出」的多轮事件竞速采样钉住无 uncaught。
+
 ## Risks（风险与缓解）
 
 - vendor 代码升级冲突：#19/#21/#22/#23/#24 的修改点集中在标注「Vendor 来源：dsh-agy-native @ a93fb2b，当前修改清单为空」的 `src/vendor/` 文件（catalog.ts 头注明确写了修改清单纪律）。本 change apply 时必须同步更新各 vendor 文件头的「本 change 内的修改清单」注释，列出修改点；未来从上游重新同步 vendor 时，这些点会冲突，需要按清单重新应用。缓解：改动尽量小而局部（写入包装函数、转义纯函数、TTL 控制器、清理独立模块），不重写同步算法；优先新增独立小模块（如 `tool-result-escape.ts`、`trajectory-retention.ts`）再在 vendor 文件内接一行调用，缩小冲突面。

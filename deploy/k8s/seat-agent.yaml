@@ -107,9 +107,13 @@ spec:
         app.kubernetes.io/name: seat-agent
         app.kubernetes.io/part-of: jupiter
     spec:
-      # 终止宽限：服务侧 SIGTERM 排空未接线（遗留项）。360s 覆盖单回合上限
-      # 300s（HUNG_TIMEOUT_MS 同量级），让在跑回合自然结束或超时退出；
-      # preStop 延迟 10s 是给 endpoint 摘流量留窗口，之后才发 SIGTERM。
+      # 终止宽限：360s 覆盖退场全程预算（#29 SIGTERM 排空已接线，harden-agy-runtime）：
+      # preStop 10s（摘流，与新回合拒收并行）+ SIGTERM 后排空等待上限
+      # AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS（缺省 300000ms）+ 全部实例 agy 子进程并行
+      # 停止预算约 7s（每个 SIGTERM 5s 宽限 + SIGKILL 确认 2s，并行执行取最慢者）
+      # = 317s < 360s，余约 43s 给调度与容器开销。调整排空时限必须同步核对宽限公式
+      # 10 + drain + 7 < terminationGracePeriodSeconds（deploy/k8s/README.md「Pod 退场
+      # 时间预算」节）；超时未完成时服务以非零码退出，Pod 事件可区分。
       terminationGracePeriodSeconds: 360
       # 安全基线（README 安全基线节）：不访问 k8s API，不挂 ServiceAccount token。
       automountServiceAccountToken: false
@@ -299,7 +303,10 @@ spec:
             - name: tmp
               mountPath: /tmp
           # preStop 与 terminationGracePeriodSeconds 配套（见 pod spec 注释）：
-          # 先睡 10s 等 endpoint 摘流量，再收 SIGTERM。
+          # 先睡 10s 等 endpoint 摘流量（排空等待上限与摘流并行计时），之后 kubelet 才发
+          # SIGTERM，seat-agent 进入排空编排（#29 已接线：拒新回合 → 有界等在途回合
+          # ≤ AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS → 并行停全部 agy 子进程 → 按时完成
+          # exit 0 / 超时 exit 1）。预算关系：10 + 300 + 7 = 317s < 360s 宽限。
           lifecycle:
             preStop:
               exec:

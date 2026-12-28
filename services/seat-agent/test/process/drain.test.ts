@@ -250,13 +250,16 @@ describe('优雅排空与超时未完成清单（进程级）', () => {
     expect(drainRes.status).toBe(200);
     expect(await drainRes.json()).toEqual({ completed: true, unfinished: [] });
 
-    // 回合自然结束 → 排空完成 → 实例 stopped（draining→stopped）。
+    // 回合自然结束 → 排空完成 → 实例 stopped 并从注册表注销（2.4 停止注销）：
+    // GET /v1/identities/:id 不再回 stopped 而是回 404 identity_not_found；
+    // 直连句柄确认真实停止语义。
     const roundRes = await roundPromise;
     expect(roundRes.status).toBe(200);
-    const finalHealth = await health(agent.base, identityId);
-    expect(finalHealth.state).toBe('stopped');
-    expect(finalHealth.pid).toBeUndefined();
-    expect(finalHealth.activeRounds).toBe(0);
+    const gone = await fetch(`${agent.base}/v1/identities/${identityId}`, { signal: AbortSignal.timeout(5_000) });
+    expect(gone.status).toBe(404);
+    expect(await gone.json()).toMatchObject({ error: { code: 'identity_not_found' } });
+    const finalInst = agent.instance(identityId);
+    expect(finalInst?.state).toBe('stopped');
 
     // 子进程均退出：agy-shell 与 fake-agy 都不允许残留（僵尸进程纪律）。
     await waitFor('agy-shell 进程退出', () => !pidAlive(shellPid));
@@ -292,13 +295,18 @@ describe('优雅排空与超时未完成清单（进程级）', () => {
     expect(pidAlive(shellPid), `agy-shell PID ${shellPid} 应仍存活`).toBe(true);
     expect(pidAlive(fakeAgyPid), `fake-agy PID ${fakeAgyPid} 应仍存活`).toBe(true);
 
-    // 清场：回合自然结束后显式 stop（直连句柄，绕过路由的 activeRounds 守卫时序）。
+    // 清场：回合自然结束后经路由显式 stop（在途回合已结算归零，409 守卫不再拦截）；
+    // stop 成功即注销注册表（2.4 停止注销），GET 随后 404。
     const roundRes = await roundPromise;
     expect(roundRes.status).toBe(200);
-    const inst = agent.instance(identityId);
-    expect(inst).toBeDefined();
-    await inst?.stop();
-    expect((await health(agent.base, identityId)).state).toBe('stopped');
+    const stopRes = await fetch(`${agent.base}/v1/identities/${identityId}/stop`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+    });
+    expect(stopRes.status).toBe(202);
+    expect(await stopRes.json()).toEqual({ state: 'stopped' });
+    const gone = await fetch(`${agent.base}/v1/identities/${identityId}`, { signal: AbortSignal.timeout(5_000) });
+    expect(gone.status).toBe(404);
     await waitFor('agy-shell 进程退出', () => !pidAlive(shellPid));
     await waitFor('fake-agy 进程退出', () => !pidAlive(fakeAgyPid));
     await agent.close();
@@ -338,9 +346,11 @@ describe('优雅排空与超时未完成清单（进程级）', () => {
     expect(drainRes.status).toBe(200);
     expect(await drainRes.json()).toEqual({ completed: true, unfinished: [] });
 
-    const finalHealth = await health(agent.base, identityId);
-    expect(finalHealth.state).toBe('stopped');
-    expect(finalHealth.pid).toBeUndefined();
+    // 排空完成 → 实例 stopped 且注销注册表（2.4）：GET → 404，直连句柄确认 stopped。
+    const gone = await fetch(`${agent.base}/v1/identities/${identityId}`, { signal: AbortSignal.timeout(5_000) });
+    expect(gone.status).toBe(404);
+    const finalInst = agent.instance(identityId);
+    expect(finalInst?.state).toBe('stopped');
     await agent.close();
   });
 

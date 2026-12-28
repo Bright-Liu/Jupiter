@@ -6,8 +6,8 @@
 > 变更本文档描述的行为必须走 OpenSpec 变更评审，不得在实现侧单方面漂移。
 > 实现源：`services/seat-agent/src/server.ts`；契约测试：`test/unit/api-contract.test.ts`。
 
-服务默认监听 `127.0.0.1:8790`（`AGENT_PORT` 可改）。除 `/healthz` 外全部路由要求服务间
-认证（见「认证要求」）。所有错误响应统一包络：
+服务默认监听 `127.0.0.1:8790`（`AGENT_PORT` 可改）。除 `/healthz` 与 `/metrics` 外全部
+路由要求服务间认证（见「认证要求」）。所有错误响应统一包络：
 
 ```json
 { "error": { "code": "<snake_case 本地码>", "message": "<一句话原因>" } }
@@ -15,20 +15,47 @@
 
 ---
 
-## 1. 端点清单（8 条）
+## 1. 端点清单（9 条）
+
+### 1.0 GET /metrics
+
+Prometheus 文本格式指标端点（`text/plain; version=0.0.4; charset=utf-8`）。不挂认证，
+暴露面与 `/healthz` 同级（只读观测面，无变更操作）。
+
+聚合两个来源：
+
+- seat-agent 自身进程指标（启动失败、健康失败、实例 RSS gauge）；
+- 各存活实例 agy-shell 回环口 `http://127.0.0.1:<port>/internal/metrics` 的 JSON 快照
+  （回合耗时 histogram、取消、MCP 超时、用量缺失、轨迹清理等七类信号），聚合时给
+  agy-shell 样本追加 `identity_id` 标签，防多实例同名序列冲突。
+
+单实例源不可达（超时/非 200/解析失败）时降级跳过该实例，整体仍 200。histogram 快照
+无分桶，渲染为 `# TYPE <name> summary` 并输出 `<name>_count` / `<name>_sum` 两条样本。
+未登记进 `@jupiter/contracts` METRIC_CATALOG 的指标名照常渲染，HELP 行回退为指标名。
+
+```
+# HELP jupiter_request_duration_ms 请求端到端延迟
+# TYPE jupiter_request_duration_ms summary
+jupiter_request_duration_ms_count{caller_id="seat-agent",channel="channel2",identity_id="agy-001"} 2
+jupiter_request_duration_ms_sum{caller_id="seat-agent",channel="channel2",identity_id="agy-001"} 123
+```
 
 ### 1.1 GET /healthz
 
 pod 健康聚合。k8s 探针面，不挂认证。`healthy` = ready|busy|idle 三态实例计数（活且可
 服务）；`unhealthy` = 处于 unhealthy 的 identityId 列表（这些身份不再派单）；`states` =
-七态零填充计数（starting/ready/busy/idle/unhealthy/draining/stopped）。
+七态零填充计数（starting/ready/busy/idle/unhealthy/draining/stopped）；`degraded` =
+上游熔断缓存命中的身份列表（healthOk===false 的存活实例，附 reason，harden-agy-runtime
+tasks 2.2 追加字段；`healthy` 计数口径不变，degraded 不是生命周期状态）。rounds 路由
+据同一缓存做快速拒绝（见 1.6），agy-shell breaker 为最终裁决。
 
 ```json
 // 200
 {
   "healthy": 2,
   "unhealthy": ["agy-003"],
-  "states": { "starting": 0, "ready": 1, "busy": 1, "idle": 0, "unhealthy": 1, "draining": 0, "stopped": 0 }
+  "states": { "starting": 0, "ready": 1, "busy": 1, "idle": 0, "unhealthy": 1, "draining": 0, "stopped": 0 },
+  "degraded": [{ "identityId": "agy-001", "reason": "channel_frozen" }]
 }
 ```
 
@@ -61,17 +88,27 @@ pod 健康聚合。k8s 探针面，不挂认证。`healthy` = ready|busy|idle �
 ### 1.4 POST /v1/identities/:identityId/start
 
 拉起一个新身份实例（分配身份目录 → 校验 agy 发布物摘要 → spawn agy-shell → 等就绪）。
-**只对未注册身份生效**：任意已注册实例（含 ready/busy/starting/idle/unhealthy/draining/
-stopped）一律 409，存量实例的生命周期管理走 stop/drain 与健康面；身份停止后的重建语义
-归调度 change，不在本冻结面。
+**只对未注册身份生效**：任意已注册实例（含 ready/busy/starting/idle/unhealthy/draining）
+一律 409，存量实例的生命周期管理走 stop/drain 与健康面。
+
+**每 Pod 实例上限**（harden-agy-runtime tasks 2.3）：`AGENT_MAX_INSTANCES`（正整数，
+缺省 4）按「非 stopped 存量实例 + 在途启动数」计数，达到上限返回 503
+`instance_limit_reached`（body 附 `limit` 与 `active` 计数，不含敏感信息）。
+
+**stopped 实例已从注册表移除**（harden-agy-runtime tasks 2.4 停止注销，有意修订本节
+原「stopped 也 409」冻结语义）：实例 stop 成功后由注册表删除并释放名额，同一
+identityId 重新 start 走全新工厂流程，得 202。上游（seat-router）不消费 start/stop，
+该修订不影响既有分发链路。
 
 ```json
 // 202（body 为拉起完成后的状态，当前实现即 ready）
 { "state": "ready" }
-// 409（已注册）
+// 409（已注册且未注销——非 stopped 态）
 { "error": { "code": "instance_busy", "message": "identity agy-001 已注册（state=ready），start 仅用于拉起新身份" } }
 // 400（identityId 未过白名单，身份目录分配被拒绝）
 { "error": { "code": "invalid_identity_id", "message": "identityId 不匹配白名单 ^[a-z0-9][a-z0-9._-]{0,63}$" } }
+// 503（pod 实例数达 AGENT_MAX_INSTANCES 上限）
+{ "error": { "code": "instance_limit_reached", "message": "pod 实例数已达上限（4/4），不拉起新身份" }, "limit": 4, "active": 4 }
 // 500（spawn/摘要校验/就绪等待失败等）
 { "error": { "code": "instance_start_failed", "message": "实例启动失败：<原因>" } }
 ```
@@ -83,15 +120,19 @@ stopped）一律 409，存量实例的生命周期管理走 stop/drain 与健康
 ### 1.5 POST /v1/identities/:identityId/stop
 
 强制停止实例（SIGTERM → 宽限 → SIGKILL）。有在途回合时拒绝并引导先 drain。
+**stop 成功后实例从注册表删除并释放名额**（harden-agy-runtime tasks 2.4）：同一
+identityId 重新 start 得 202（见 1.4）。
 
 ```json
 // 202
 { "state": "stopped" }
-// 409（在途回合 > 0，body 附 activeRounds）
+// 409（在途回合 > 0，body 附 activeRounds；实例不注销）
 {
   "error": { "code": "instance_busy", "message": "identity agy-001 有 2 个在途回合，先 POST /v1/drain" },
   "activeRounds": 2
 }
+// 501（实例未实现强制停止面，harden-agy-runtime tasks 2.4 起；旧实现误回 500 instance_start_failed）
+{ "error": { "code": "stop_not_supported", "message": "实例不支持 stop（未实现强制停止面）" } }
 // 404
 { "error": { "code": "identity_not_found", "message": "no instance agy-404" } }
 ```
@@ -132,8 +173,10 @@ stopped）一律 409，存量实例的生命周期管理走 stop/drain 与健康
 { "id": "chatcmpl-...", "object": "chat.completion", "choices": [ ... ] }
 // 404（身份未注册）
 { "error": { "code": "identity_not_found", "message": "no instance agy-404" } }
-// 503（实例非 ready/busy、pod 排空中、无存活 agy-shell 句柄）
+// 503（实例非 ready/busy、pod 排空中、无存活 agy-shell 句柄、上游熔断缓存命中）
 { "error": { "code": "identity_unavailable_local", "message": "identity agy-001 状态 idle，不接新回合" } }
+// 503（上游熔断缓存命中形态，harden-agy-runtime tasks 2.2；agy-shell breaker 为最终裁决）
+{ "error": { "code": "identity_unavailable_local", "message": "identity agy-001 上游熔断（channel_frozen），暂不接新回合（agy-shell breaker 为最终裁决）" } }
 // 502（agy-shell 进程不可达）
 { "error": { "code": "round_upstream_unreachable", "message": "agy-shell 转发失败：<原因>" } }
 ```
@@ -190,8 +233,8 @@ draft 码 `identity_unavailable` 不是同一个码。后者是通道调度语�
 **当前实现状态**：真实排空已随 add-agy-runtime Task 11 落地（`src/drain.ts`，经
 `opts.drain` 注入）——等待在途回合结束（轮询登记表）、超时返回未完成清单并保持子进程
 运行（不强杀，实例停在 draining，清场归调用方：再等完成或显式 stop）、完成后逐实例
-stop。busy 实例进入排空时推入 draining 态；上述请求/响应契约形态不变，seat-router 按
-冻结契约编程即可。
+stop 并从注册表注销（harden-agy-runtime tasks 2.4 停止注销）。busy 实例进入排空时推入
+draining 态；上述请求/响应契约形态不变，seat-router 按冻结契约编程即可。
 
 ---
 
@@ -228,10 +271,12 @@ seat-agent 的错误响应一律 `{error:{code,message}}`。码分三类：
 | `unauthorized` | 401 | 配置了 AGENT_SERVICE_TOKEN 且 Bearer 不符（含缺失） |
 | `invalid_identity_id` | 400 | identityId 未过白名单（身份目录分配被拒） |
 | `invalid_request` | 400 | rounds 请求体缺失/形态不合法 |
-| `identity_not_found` | 404 | 身份未注册（contracts 可用集无 404 身份码，故用本地码） |
+| `identity_not_found` | 404 | 身份未注册（contracts 可用集无 404 身份码，故用本地码；含已 stop 注销后的实例） |
 | `instance_busy` | 409 | start 打已注册实例；stop 有在途回合 |
 | `round_not_found` | 404 | roundId 不在在途登记表 |
-| `identity_unavailable_local` | 503 | 实例非 ready/busy、pod 排空中、无存活 shell 句柄 |
+| `identity_unavailable_local` | 503 | 实例非 ready/busy、pod 排空中、无存活 shell 句柄、上游熔断缓存命中 |
+| `instance_limit_reached` | 503 | pod 实例数达 AGENT_MAX_INSTANCES 上限（harden-agy-runtime tasks 2.3） |
+| `stop_not_supported` | 501 | 实例未实现强制停止面（harden-agy-runtime tasks 2.4 起） |
 | `round_upstream_unreachable` | 502 | agy-shell 进程不可达 |
 | `drain_in_progress` | 409 | drain 二连 |
 | `instance_start_failed` | 500 | 实例拉起失败（spawn/摘要/就绪超时等） |
@@ -264,6 +309,8 @@ seat-agent 仅复用其中的 `internal_error`（500，未分类服务端错误�
   多值头、前缀不对）→ 401 `unauthorized`，**不进入路由处理器**——spec「未认证管理请求」
   不得执行启动、停止或排空，由认证 hook 在处理器前拦截保证。
 - **/healthz**：不挂认证（k8s 探针不携带服务间令牌）。它是只读聚合面，无变更操作。
+- **/metrics**：不挂认证（harden-agy-runtime tasks 2.1）。Prometheus 抓取面与 `/healthz`
+  同级暴露：只读观测聚合，无变更操作；抓取方（监控采集器）不携带服务间令牌。
 - **绑定收口**：`AGENT_SERVICE_TOKEN` 未配置时，服务强制绑定 `127.0.0.1`（即使
   `AGENT_LISTEN_HOST=0.0.0.0` 也被拦下）；配置了 token 才允许按 `AGENT_LISTEN_HOST`
   绑定非回环地址。即「无 token ⇒ 只可能从本机访问」。

@@ -27,15 +27,15 @@ function makeTempRoot(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'seat-agent-instance-unit-'));
 }
 
-/** 无收据/无期望摘要的 config（触发启动守卫）。 */
+/** 无收据/无期望摘要的 config（触发启动守卫）。agyBin 用裸名（#28 显式路径才做文件校验）。 */
 function configWithoutVerifySource(root: string): SeatAgentConfig {
-  return loadConfig({ AGENT_IDENTITY_ROOT: root, AGY_AGENT_AGY_BIN: '/bin/agy' });
+  return loadConfig({ AGENT_IDENTITY_ROOT: root, AGY_AGENT_AGY_BIN: 'agy' });
 }
 
 /** 带 verify 来源（期望摘要）的 config：fake spawn 不做真校验，值合法即可。 */
 function configForFakeSpawn(root: string, overrides: Partial<SeatAgentConfig> = {}): SeatAgentConfig {
   return {
-    ...loadConfig({ AGENT_IDENTITY_ROOT: root, AGY_AGENT_AGY_BIN: '/bin/agy' }),
+    ...loadConfig({ AGENT_IDENTITY_ROOT: root, AGY_AGENT_AGY_BIN: 'agy' }),
     expectedSha256: 'a'.repeat(64),
     ...overrides,
   };
@@ -315,6 +315,74 @@ describe('InstanceRegistry 健康聚合', () => {
       draining: 1,
       stopped: 1,
     });
+  });
+});
+
+describe('健康熔断缓存（#18，harden-agy-runtime 2.2：recordHealthObservation / healthDegraded）', () => {
+  /** 带可控 canned 健康体的实例：canned===null 时 fetchHealth 抛错（pollHealth 归 null）。 */
+  function makeHealthCachingInstance(identityId: string): { inst: IdentityInstance; setCanned: (h: ShellHealth | null) => void } {
+    let canned: ShellHealth | null = null;
+    const inst = new IdentityInstance({
+      identityId,
+      config: configForFakeSpawn(makeTempRoot()),
+      deps: {
+        spawnShell: async () => makeFakeShell(200),
+        fetchHealth: async (): Promise<ShellHealth> => {
+          if (canned === null) throw new Error('轮询失败（模拟）');
+          return canned;
+        },
+      },
+    });
+    return { inst, setCanned: (h) => (canned = h) };
+  }
+
+  test('ok:false → healthDegraded 命中 degraded_reason；null 观测保持旧缓存；ok:true 翻回正常', async () => {
+    const { inst, setCanned } = makeHealthCachingInstance('agy-gate-unit');
+    await inst.start();
+
+    // 首次观测即失败（null）：缓存保持未知，不拦截，但观测时刻已记录。
+    expect(await inst.pollHealth()).toBeNull();
+    inst.recordHealthObservation(await inst.pollHealth());
+    expect(inst.healthDegraded()).toBeUndefined();
+    expect(inst.lastHealthPollAt).toBeDefined();
+
+    // ok:false + degraded_reason：缓存翻转，healthDegraded 命中。
+    setCanned({ ok: false, status: 'degraded', degraded_reason: 'channel_frozen', identity_id: 'agy-gate-unit', active_rounds: 0, last_activity_at: null });
+    inst.recordHealthObservation(await inst.pollHealth());
+    expect(inst.healthDegraded()).toEqual({ reason: 'channel_frozen' });
+
+    // 轮询再次失败（null）：缓存不翻转（spec「不凭猜测翻转状态」），仍 degraded。
+    setCanned(null);
+    inst.recordHealthObservation(await inst.pollHealth());
+    expect(inst.healthDegraded()).toEqual({ reason: 'channel_frozen' });
+
+    // ok:true：翻回未降级；缺 degraded_reason 的 ok:false 回退 'unknown'。
+    setCanned({ ok: true, identity_id: 'agy-gate-unit', active_rounds: 0, last_activity_at: null });
+    inst.recordHealthObservation(await inst.pollHealth());
+    expect(inst.healthDegraded()).toBeUndefined();
+    setCanned({ ok: false, identity_id: 'agy-gate-unit', active_rounds: 0, last_activity_at: null });
+    inst.recordHealthObservation(await inst.pollHealth());
+    expect(inst.healthDegraded()).toEqual({ reason: 'unknown' });
+  });
+
+  test('podHealth 追加 degraded 聚合（存活实例命中），healthy/unhealthy/states 口径不变', () => {
+    const make = (identityId: string, state: InstanceState, degraded?: { reason: string }): InstanceLike => ({
+      identityId,
+      state,
+      health: () => ({ identityId, state, activeRounds: 0, lastActivityAt: null }),
+      ...(degraded !== undefined ? { healthDegraded: () => degraded } : {}),
+    });
+    const registry = new InstanceRegistry([
+      make('agy-deg', 'ready', { reason: 'identity_cooldown' }),
+      make('agy-ok', 'busy'),
+      make('agy-un', 'unhealthy'),
+    ]);
+    const pod = registry.podHealth();
+    // degraded 只含缓存命中的存活实例；unhealthy（进程已死）不在 degraded 列表。
+    expect(pod.degraded).toEqual([{ identityId: 'agy-deg', reason: 'identity_cooldown' }]);
+    expect(pod.healthy).toBe(2);
+    expect(pod.unhealthy).toEqual(['agy-un']);
+    expect(pod.states).toMatchObject({ ready: 1, busy: 1, unhealthy: 1 });
   });
 });
 

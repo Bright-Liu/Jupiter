@@ -5,7 +5,8 @@
  *
  * 两阶段语义（简报 reaper 接口：对 state==='idle' 的实例执行 stop → stopped）：
  * - 降级阶段：ready 实例满足空闲判据 → ready→idle（回收候选，podHealth 可观测）；
- * - 停止阶段：idle 实例复判同一判据 → stop() → stopped（进程资源释放并上报）。
+ * - 停止阶段：idle 实例复判同一判据 → stop() → stopped（进程资源释放并上报），
+ *   随后从注册表注销（#26 停止注销：释放名额，同 identityId 可重新 start）。
  *   候选标记与实际停止间隔至少一个 tick，运维面能看到「即将被回收」的 idle 态。
  *
  * 空闲判据（三条件同时成立）：
@@ -21,6 +22,10 @@
  * 附带观测（简报测试 d）：每 tick 对有子进程的活实例采样 RSS
  * （ps -o rss= -p <pid>，KB×1024，macOS/Linux 通用）→ jupiter_agy_process_rss_bytes
  * （labels identity_id，值 >0）。
+ *
+ * 健康观测（harden-agy-runtime 2.2 / design D1）：每 tick 开头对活实例 pollHealth 并
+ * 经 recordHealthObservation 缓存到实例（#18 健康熔断消费；挂 reaper tick，不新增
+ * 15s 定时器）。轮询失败保持旧缓存，不凭猜测翻转。
  */
 import { createLogger, type Logger } from './logger.js';
 import { metrics } from './metrics.js';
@@ -66,6 +71,17 @@ export function createReaper(registry: InstanceRegistry, opts: ReaperOptions): R
   async function tick(): Promise<void> {
     const nowMs = now();
 
+    // 健康观测 pass（#18，harden-agy-runtime 2.2）：对活实例拉 agy-shell /healthz 并把
+    // 观测缓存进实例（recordHealthObservation），供 podHealth degraded 聚合与 rounds
+    // 熔断闸消费。实现选择=挂 reaper tick（design D1 二选一：不新增 15s 定时器，巡检
+    // 节奏沿 AGENT_REAP_INTERVAL_MS）。轮询失败（null）照旧「不可观测不动作」——缓存
+    // 保持旧值不翻转，不凭猜测宣布熔断。
+    for (const inst of registry.list()) {
+      if (!isAliveState(inst.state)) continue;
+      const health = (await inst.pollHealth?.().catch(() => null)) ?? null;
+      inst.recordHealthObservation?.(health);
+    }
+
     // 观测面：活实例 RSS 采样（gauge 覆盖写，同序列只保留最新值）。
     for (const inst of registry.list()) {
       if (!isAliveState(inst.state)) continue;
@@ -91,6 +107,10 @@ export function createReaper(registry: InstanceRegistry, opts: ReaperOptions): R
           if (!idleEligible(inst, health, nowMs)) continue;
           log.info('agy_instance_reaped', { identity_id: inst.identityId });
           await inst.stop?.();
+          // 停止注销（#26，design D2）：reaper 回收同样释放注册表名额，同 identityId
+          // 可重新 start。state 守卫与 server/drain 侧一致（桩实例 stop 不改状态）；
+          // 经 health() 读最新态，避开分支内字面量收窄（TS2367）。
+          if (inst.health().state === 'stopped') registry.remove(inst.identityId);
         }
       } catch (err) {
         // 单实例异常不拖垮整个 tick（如 busy 直停被状态机拒绝：回合恰在此刻到来）。

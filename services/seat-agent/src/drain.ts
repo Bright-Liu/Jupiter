@@ -9,10 +9,14 @@
  * 语义钉子：
  * - 进入即把 busy 实例推入 draining（busy→draining 合法边，IdentityInstance.markDraining）；
  *   ready 等无在途回合实例不推态，完成阶段统一 stop()。
- * - 轮询等登记表清空；超时立即返回 {completed:false, unfinished}，不强杀：agy-shell 与
- *   agy 子进程保持运行，实例停在 draining——清场归调用方（再等完成或显式 stop）。
- * - 完成路径逐实例 stop()（幂等）：draining 实例走 draining→stopped，其余按各自合法边
- *   直达 stopped；stop() 返回即 SIGTERM→SIGKILL 流程收尾、子进程退出。
+ * - 轮询等登记表清空（waitForInFlightDrain，#29 抽出供 main.ts SIGTERM 编排复用）；
+ *   超时立即返回 {completed:false, unfinished}。超时缺省不强杀（/v1/drain 冻结契约：
+ *   agy-shell 与 agy 子进程保持运行、实例停 draining，清场归调用方）；stopOnTimeout=true
+ *   （SIGTERM 编排）超时也并行 stop 全部实例——子进程清理不泄漏，design D4。
+ * - 完成路径并行逐实例 stop()（幂等，#29 改并行：各自 SIGTERM→SIGKILL 预算独立计时，
+ *   多实例退场不串行叠加）并注销注册表（#26 停止注销：stop 成功即释放名额）。stop()
+ *   返回即该实例子进程已退出；state==='stopped' 守卫与 server/reaper 侧一致（桩实例
+ *   stop 不改状态，真实 IdentityInstance.stop() 完成后必为 stopped）。
  * - 排空期间新回合由 server.ts 的 pod 级 draining 标记拒绝（503 identity_unavailable_local），
  *   路由面不归本函数管。
  */
@@ -21,6 +25,30 @@ import type { DrainContext, DrainOptions, DrainResult } from './server.js';
 
 /** 登记表轮询间隔（毫秒）。 */
 const POLL_INTERVAL_MS = 25;
+
+/** 并行停全部实例并注销注册表（#26/#29：stop 成功即释放名额）；单实例失败不拖垮其余。 */
+async function stopAllAndDeregister(registry: InstanceRegistry): Promise<void> {
+  await Promise.allSettled(
+    registry.list().map(async (inst) => {
+      await inst.stop?.();
+      if (inst.state === 'stopped') registry.remove(inst.identityId);
+    }),
+  );
+}
+
+/**
+ * 有界等待在途回合清空（#29，harden-agy-runtime 2.7）：25ms 轮询登记表快照，
+ * 清空返回 true；超时返回 false（不抛错，超时语义由调用方决定——drain 回未完成
+ * 清单，main.ts 记 error 日志并按非零码退出）。
+ */
+export async function waitForInFlightDrain(ctx: DrainContext, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (ctx.listInFlight().length > 0) {
+    if (Date.now() >= deadline) return false;
+    await delay(POLL_INTERVAL_MS);
+  }
+  return true;
+}
 
 export async function drain(
   registry: InstanceRegistry,
@@ -33,21 +61,19 @@ export async function drain(
     if (inst.state === 'busy') inst.markDraining?.();
   }
 
-  // 等在途回合清空；超时即返回未完成清单，不触碰任何子进程。
-  const deadline = Date.now() + Math.max(0, opts.timeoutMs);
-  let unfinished = currentUnfinished(ctx);
-  while (unfinished.length > 0 && Date.now() < deadline) {
-    await delay(POLL_INTERVAL_MS);
-    unfinished = currentUnfinished(ctx);
-  }
-  if (unfinished.length > 0) {
-    return { completed: false, unfinished };
+  // 等在途回合清空；超时路径：缺省不触碰任何子进程（/v1/drain 冻结契约——不强杀、
+  // 实例停 draining，清场归调用方）；stopOnTimeout=true（#29 SIGTERM 编排，design D4
+  // 「无论是否超时都 stop」）仍并行停全部实例，子进程清理不泄漏，但结果保持
+  // completed:false（非零退出码语义由调用方决定）。
+  const drained = await waitForInFlightDrain(ctx, opts.timeoutMs);
+  if (!drained) {
+    if (opts.stopOnTimeout === true) await stopAllAndDeregister(registry);
+    return { completed: false, unfinished: currentUnfinished(ctx) };
   }
 
-  // 完成：逐实例强制停止（幂等）。stop() 返回即该实例子进程已退出。
-  for (const inst of registry.list()) {
-    await inst.stop?.();
-  }
+  // 完成：并行逐实例强制停止（幂等）并注销注册表（#26/#29：stop 成功即释放名额，
+  // 同 identityId 可重新 start）。
+  await stopAllAndDeregister(registry);
   return { completed: true, unfinished: [] };
 }
 

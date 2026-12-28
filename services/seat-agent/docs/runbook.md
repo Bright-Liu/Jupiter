@@ -257,7 +257,7 @@ seat-agent（`services/seat-agent/src/config.ts`）：
 | 变量 | 缺省 | 说明 |
 | :--- | :--- | :--- |
 | `AGENT_IDENTITY_ROOT` | 必需，无隐式缺省 | 身份目录根 |
-| `AGY_AGENT_AGY_BIN` | `agy`（走 PATH） | agy 发布物路径，spawn 前按收据/期望摘要校验 |
+| `AGY_AGENT_AGY_BIN` | `agy`（走 PATH） | agy 发布物路径，spawn 前按收据/期望摘要校验；显式路径（含 `/` 或路径分隔符）在配置加载期校验「存在 + 常规文件 + 可执行」，不满足即 fail-fast（ConfigError，不含值）；裸名不做文件校验，启动时记 PATH 解析结果（`agy_bin_path_resolved` / `agy_bin_path_unresolved` 日志） |
 | `AGY_AGENT_SHELL_ENTRY` | 兄弟目录解析 | agy-shell 入口 `dist/main.js` |
 | `AGY_AGENT_RECEIPT_PATH` | 无 | 与下一项至少配其一才能启动身份 |
 | `AGY_AGENT_EXPECTED_SHA256` | 无 | 64 位十六进制，格式非法启动即失败 |
@@ -267,7 +267,11 @@ seat-agent（`services/seat-agent/src/config.ts`）：
 | `AGENT_LISTEN_HOST` | 127.0.0.1 | 仅在令牌已配置时允许非回环 |
 | `AGENT_PORT` | 8790 | 管理接口端口 |
 | `AGENT_IDLE_TIMEOUT_MS` | 900000 | 空闲回收阈值（15 分钟） |
-| `AGENT_REAP_INTERVAL_MS` | 60000 | reaper 巡检间隔 |
+| `AGENT_REAP_INTERVAL_MS` | 60000 | reaper 巡检间隔（健康熔断观测 pass 挂同一定时器） |
+| `AGENT_MAX_INSTANCES` | 4 | 每 Pod 实例上限（正整数）；计数=非 stopped 存量 + 在途启动，达上限 start 返回 503 `instance_limit_reached`（harden-agy-runtime tasks 2.3） |
+| `AGENT_HEALTH_GATE_ENABLED` | true | rounds 上游熔断缓存闸（harden-agy-runtime tasks 2.2）；`'0'`/`'false'` 关闭，关闭后退回仅由 agy-shell breaker 拒绝 |
+| `AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS` | 300000 | SIGTERM 排空等待上限（毫秒，harden-agy-runtime tasks 2.7）；调整须核对宽限公式 `10 + drain + 7 < terminationGracePeriodSeconds`（deploy/k8s/README.md「Pod 退场时间预算」节） |
+| `AGENT_SHUTDOWN_DRAIN_ENABLED` | true | SIGTERM 排空开关；`'0'`/`'false'` 回退旧行为（不排空不杀子进程，紧急回退面） |
 
 agy-shell（`services/agy-shell/src/config.ts`）：
 
@@ -286,7 +290,13 @@ agy-shell（`services/agy-shell/src/config.ts`）：
 | `AGY_SHELL_CALLER_ID` | `seat-agent` | 台账 caller 维度 |
 | `AGY_SHELL_SCOPE` | `local` | 台账 scope 维度 |
 | `AGY_SHELL_POD` / `AGY_SHELL_SLOT` | 无 | 容器 Pod 标识与槽位号，可选 |
+| `AGY_SHELL_TOOL_PENDING_TTL_MS` | 600000 | 挂起工具回合独立 TTL（毫秒，harden-agy-runtime #22）：工具批次派出后等待续接的上限，到期取消挂起 MCP 调用与 ACP prompt 并计 `jupiter_agy_mcp_timeouts_total`；正数校验，无 0 禁用语义（等价停用给极大值） |
+| `AGY_SHELL_TRAJECTORY_RETENTION_DAYS` | 14 | 轨迹会话文件保留期（天，harden-agy-runtime #24）：mtime 早于该期限的 conversations/ 下 `.db/.db-wal/.db-shm` 被清理 |
+| `AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED` | true | 轨迹清理开关；false 时清理任务不调度 |
+| `AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN` | false | 轨迹清理 dry-run：true 时只记待删清单不删除；首次启用建议先 true 观察一轮 |
 | `AGY_BIN` | 无 | agy 可执行文件路径 |
+
+`AGY_IMAGE_INPUT_ENABLED` 未采用（评审可选项已删）：图像输入翻译与 400 拒绝无独立开关，紧急停用属代码级回滚。注意：轨迹清理仅在子进程环境带显式 `AGY_STATE_DIR` 时生效——seat-agent 经 `sanitizeShellEnv` 剔除该变量（防绕过身份目录隔离），故本 change 内清理实际处于待命态，待 #16 真机路径定案后由后续 change 转正（design Implementation Notes）。
 
 `AGY_SHELL_PORT=0` 与 `AGY_CLI_DISABLE_AUTO_UPDATE=1` 由 seat-agent spawn 时强制注入（`services/seat-agent/src/shell-process.ts` 第 181–185 行），运维不配；`AGY_STATE_DIR` 会被 `sanitizeShellEnv` 从子进程环境剔除（防绕过身份目录隔离）。
 

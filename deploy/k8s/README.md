@@ -257,6 +257,31 @@ seat-ledger、seat-agent、in-cluster PG 与 Redis（StatefulSet）都不配 PDB
 
 回滚方式：seat-router 回退上一镜像 tag 或移除 `/v1/messages` 路由装配即恢复「501 占位」历史行为；无数据库变更，新增错误码 `unsupported_content` 为 additive，不影响旧版本运行。冒烟消耗坐席额度，执行前须获用户明确确认。
 
+## Pod 退场时间预算（seat-agent，harden-agy-runtime）
+
+Pod 收到终止信号后的时间线与预算关系（对应 seat-agent.yaml 的
+`terminationGracePeriodSeconds: 360` 与 preStop 注释）：
+
+1. preStop `sleep 10`：与 endpoint 摘流并行，给负载均衡/seat-router 摘流量留窗口；
+   期间 seat-agent 照常服务，但摘流后新回合不再进来。
+2. 10s 后 kubelet 发 SIGTERM：seat-agent 进入排空编排（源码 `src/main.ts`）——置
+   draining 拒新回合，等在途回合清空，上限 `AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS`
+   （缺省 300000ms，对齐单回合 `AGY_SHELL_ROUND_TIMEOUT_MS` 缺省值）。
+3. 等待结束（无论是否超时）并行停止全部实例的 agy-shell/agy 子进程：每个实例
+   SIGTERM 5s 宽限 + SIGKILL 确认 2s，并行执行预算约 7s。
+4. 收尾：停 reaper、关 HTTP；排空按时完成 exit 0，超时未完成 exit 1（Pod 事件可
+   区分「超时强停」），两种路径都保证子进程清理不泄漏（镜像 tini 作 PID 1 兜底
+   回收孤儿）。
+
+预算公式：`10（preStop）+ drain（AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS）+ 7（停止）<
+terminationGracePeriodSeconds`。缺省 10 + 300 + 7 = 317s < 360s，余约 43s 给调度与
+容器开销。运维调整 `AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS` 时必须同步核对本公式：排空
+时限调到 >340s 时 k8s 会在排空结束前 SIGKILL，未完成回合被硬断；需要更长排空就
+同时调大 `terminationGracePeriodSeconds`。
+
+`AGENT_SHUTDOWN_DRAIN_ENABLED=false` 为紧急回退：SIGTERM 后不排空不杀子进程，
+直接关 HTTP 退出（旧行为），仅在排空编排本身出问题时使用。
+
 ## seat-agent 上线前置与身份准备（通道二派发，add-seat-dispatch）
 
 ### 池节点主机前置

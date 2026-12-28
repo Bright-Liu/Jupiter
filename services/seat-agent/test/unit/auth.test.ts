@@ -64,6 +64,7 @@ describe('最小路由面（/healthz 聚合 + /v1/identities 列表）', () => {
       healthy: 0,
       unhealthy: [],
       states: { starting: 0, ready: 0, busy: 0, idle: 0, unhealthy: 0, draining: 0, stopped: 0 },
+      degraded: [],
     });
     const missing = await server.inject({ method: 'GET', url: '/v1/identities/nope' });
     expect(missing.statusCode).toBe(404);

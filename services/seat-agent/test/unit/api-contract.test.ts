@@ -15,8 +15,19 @@ import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { describe, expect, test } from 'vitest';
 import { createServer } from '../../src/server.ts';
-import { InstanceRegistry, type InstanceLike } from '../../src/instance.ts';
+import { InstanceRegistry, type InstanceLike, type ShellHealth } from '../../src/instance.ts';
+import { createReaper } from '../../src/reaper.ts';
 import type { InstanceState } from '../../src/instance-state.ts';
+
+/** 桩实例选项：noStop=不实现 stop 成员（501 分支）；stopToStopped=stop() 后转 stopped（注销语义）。 */
+interface StubOptions {
+  noStop?: boolean;
+  stopToStopped?: boolean;
+  /** pollHealth 的 canned 返回（#18 健康观测链路）；不设则桩无 pollHealth。 */
+  upstreamHealth?: ShellHealth;
+  /** pollHealth 直接返回 null（轮询失败：缓存不翻转口径的钉子）。 */
+  pollFails?: boolean;
+}
 
 /** 桩实例：状态/在途回合数/上游端口可控，markBusy/markIdle/stop 调用有记录。 */
 interface StubInstance extends InstanceLike {
@@ -25,14 +36,18 @@ interface StubInstance extends InstanceLike {
   readonly stopCalls: number;
 }
 
-function makeStub(identityId: string, state: InstanceState, activeRounds = 0, port?: number): StubInstance {
+function makeStub(identityId: string, state: InstanceState, activeRounds = 0, port?: number, opts: StubOptions = {}): StubInstance {
   let busyCalls = 0;
   let idleCalls = 0;
   let stopCalls = 0;
+  let currentState = state;
+  let healthCache: ShellHealth | null | undefined;
   return {
     identityId,
-    state,
-    health: () => ({ identityId, state, activeRounds, lastActivityAt: null }),
+    get state() {
+      return currentState;
+    },
+    health: () => ({ identityId, state: currentState, activeRounds, lastActivityAt: null }),
     ...(port !== undefined ? { shell: { port } } : {}),
     get markBusyCalls() {
       return busyCalls;
@@ -49,9 +64,27 @@ function makeStub(identityId: string, state: InstanceState, activeRounds = 0, po
     markIdle: () => {
       idleCalls += 1;
     },
-    stop: async () => {
-      stopCalls += 1;
-    },
+    ...(opts.noStop
+      ? {}
+      : {
+          stop: async () => {
+            stopCalls += 1;
+            if (opts.stopToStopped) currentState = 'stopped';
+          },
+        }),
+    ...(opts.upstreamHealth !== undefined || opts.pollFails
+      ? {
+          pollHealth: async (): Promise<ShellHealth | null> => (opts.pollFails ? null : (opts.upstreamHealth ?? null)),
+          recordHealthObservation: (h: ShellHealth | null): void => {
+            healthCache = h;
+          },
+          healthDegraded: (): { reason: string } | undefined => {
+            if (healthCache === undefined || healthCache === null) return undefined;
+            if (healthCache.ok !== false) return undefined;
+            return { reason: healthCache.degraded_reason ?? 'unknown' };
+          },
+        }
+      : {}),
   };
 }
 
@@ -371,28 +404,164 @@ describe('rounds 路由（POST /v1/identities/:identityId/rounds）', () => {
   });
 });
 
-describe('stop 路由（POST /v1/identities/:identityId/stop）', () => {
-  test('c) 带在途回合 → 409 且 body 含 activeRounds', async () => {
-    const stub = makeStub('agy-c', 'busy', 2);
+describe('健康熔断缓存闸（AGENT_HEALTH_GATE_ENABLED，#18 / harden-agy-runtime 2.2）', () => {
+  /** 跑一次 reaper tick（健康观测 pass）并停掉巡检。 */
+  async function observeOnce(registry: InstanceRegistry): Promise<void> {
+    const reaper = createReaper(registry, { idleTimeoutMs: 60_000, intervalMs: 60_000 });
+    await reaper.tick();
+    await reaper.stop();
+  }
+
+  test('ok:false 观测 → reaper tick 后 podHealth.degraded 含该身份且 rounds 503（含 reason）', async () => {
+    const upstream = await startStubUpstream('json');
+    const stub = makeStub('agy-gate', 'ready', 0, upstream.port, {
+      upstreamHealth: { ok: false, status: 'degraded', degraded_reason: 'channel_frozen', identity_id: 'agy-gate' },
+    });
+    const registry = new InstanceRegistry([stub]);
+    await observeOnce(registry);
+    // podHealth 追加 degraded 聚合；旧字段口径仍在（toMatchObject 断言下方）。
+    expect(registry.podHealth().degraded).toEqual([{ identityId: 'agy-gate', reason: 'channel_frozen' }]);
+    const pod = registry.podHealth();
+    expect(pod.healthy).toBe(1);
+    expect(pod.unhealthy).toEqual([]);
+    expect(pod.states).toMatchObject({ ready: 1 });
+
+    const server = createServer(registry, {});
+    const res = await server.inject({ method: 'POST', url: '/v1/identities/agy-gate/rounds', payload: roundBody() });
+    expect(res.statusCode).toBe(503);
+    const body = res.json() as { error: { code: string; message: string } };
+    expect(body.error.code).toBe('identity_unavailable_local');
+    expect(body.error.message).toContain('channel_frozen');
+    await server.close();
+    await upstream.close();
+  });
+
+  test('healthGateEnabled:false → 缓存命中也不拦截，转发行为不变（上游 200）', async () => {
+    const upstream = await startStubUpstream('json');
+    const stub = makeStub('agy-gate-off', 'ready', 0, upstream.port, {
+      upstreamHealth: { ok: false, degraded_reason: 'channel_frozen', identity_id: 'agy-gate-off' },
+    });
+    const registry = new InstanceRegistry([stub]);
+    await observeOnce(registry);
+    expect(registry.podHealth().degraded).toHaveLength(1); // 聚合面不受开关影响
+
+    const server = createServer(registry, { healthGateEnabled: false });
+    const base = await listen(server);
+    try {
+      const res = await fetch(`${base}/v1/identities/agy-gate-off/rounds`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify(roundBody()),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(FIXED_COMPLETION);
+    } finally {
+      await server.close();
+      await upstream.close();
+    }
+  });
+
+  test('轮询失败（pollHealth → null）→ 缓存不翻转不拦截，rounds 正常转发', async () => {
+    const upstream = await startStubUpstream('json');
+    const stub = makeStub('agy-gate-null', 'ready', 0, upstream.port, { pollFails: true });
+    const registry = new InstanceRegistry([stub]);
+    await observeOnce(registry);
+    expect(registry.podHealth().degraded).toEqual([]);
+
+    const server = createServer(registry, {});
+    const base = await listen(server);
+    try {
+      const res = await fetch(`${base}/v1/identities/agy-gate-null/rounds`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify(roundBody()),
+      });
+      expect(res.status).toBe(200);
+    } finally {
+      await server.close();
+      await upstream.close();
+    }
+  });
+
+  test('无健康观测（缓存未知）→ 不拦截；开关缺省开启', async () => {
+    const upstream = await startStubUpstream('json');
+    // 桩无 pollHealth/recordHealthObservation/healthDegraded：缓存未知，闸不拦。
+    const stub = makeStub('agy-gate-unknown', 'ready', 0, upstream.port);
     const server = createServer(new InstanceRegistry([stub]), {});
+    const base = await listen(server);
+    try {
+      const res = await fetch(`${base}/v1/identities/agy-gate-unknown/rounds`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify(roundBody()),
+      });
+      expect(res.status).toBe(200);
+    } finally {
+      await server.close();
+      await upstream.close();
+    }
+  });
+});
+
+describe('stop 路由（POST /v1/identities/:identityId/stop）', () => {
+  test('c) 带在途回合 → 409 且 body 含 activeRounds，实例不注销', async () => {
+    const registry = new InstanceRegistry([makeStub('agy-c', 'busy', 2)]);
+    const server = createServer(registry, {});
     const res = await server.inject({ method: 'POST', url: '/v1/identities/agy-c/stop' });
     expect(res.statusCode).toBe(409);
     const body = res.json() as { error: { code: string }; activeRounds: number };
     expect(body.error.code).toBe('instance_busy');
     expect(body.activeRounds).toBe(2);
-    expect(stub.stopCalls).toBe(0);
+    expect(registry.get('agy-c')).toBeDefined();
     await server.close();
   });
 
   test('无在途回合 → 202 且 stop 执行；unknown 身份 → 404', async () => {
     const stub = makeStub('agy-stop-ok', 'ready', 0);
-    const server = createServer(new InstanceRegistry([stub]), {});
+    const registry = new InstanceRegistry([stub]);
+    const server = createServer(registry, {});
     const ok = await server.inject({ method: 'POST', url: '/v1/identities/agy-stop-ok/stop' });
     expect(ok.statusCode).toBe(202);
     expect(stub.stopCalls).toBe(1);
+    // 桩实例 stop 后状态仍是 ready（桩不改状态）：state!=='stopped' 守卫下不注销。
+    expect(registry.get('agy-stop-ok')).toBe(stub);
     const missing = await server.inject({ method: 'POST', url: '/v1/identities/nope/stop' });
     expect(missing.statusCode).toBe(404);
     expect(missing.json()).toMatchObject({ error: { code: 'identity_not_found' } });
+    await server.close();
+  });
+
+  test('stop 成功转 stopped → 注册表注销（get 为 undefined），同 id 重新 start 得 202', async () => {
+    const fresh = makeStub('agy-restart', 'ready', 0, undefined, { stopToStopped: true });
+    const registry = new InstanceRegistry([fresh]);
+    // 工厂收到的 identityId 是路由参数本身：重新 start 走全新工厂流程，产出新桩实例。
+    const replacement = makeStub('agy-restart', 'ready');
+    const server = createServer(registry, { instanceFactory: stubFactory(replacement) });
+    const stopRes = await server.inject({ method: 'POST', url: '/v1/identities/agy-restart/stop' });
+    expect(stopRes.statusCode).toBe(202);
+    expect(stopRes.json()).toEqual({ state: 'stopped' });
+    // 注销：名额已释放。
+    expect(registry.get('agy-restart')).toBeUndefined();
+    // 同 identityId 重新 start 走全新工厂流程 → 202（修订旧「stopped 一律 409」冻结语义）。
+    const restart = await server.inject({ method: 'POST', url: '/v1/identities/agy-restart/start' });
+    expect(restart.statusCode).toBe(202);
+    expect(restart.json()).toEqual({ state: 'ready' });
+    expect(registry.get('agy-restart')).toBe(replacement);
+    await server.close();
+  });
+
+  test('桩实例无 stop 成员 → 501 stop_not_supported（不再误用 500 instance_start_failed）', async () => {
+    const stub = makeStub('agy-nostop', 'ready', 0, undefined, { noStop: true });
+    const registry = new InstanceRegistry([stub]);
+    const server = createServer(registry, {});
+    const res = await server.inject({ method: 'POST', url: '/v1/identities/agy-nostop/stop' });
+    expect(res.statusCode).toBe(501);
+    expect(res.json()).toMatchObject({ error: { code: 'stop_not_supported' } });
+    // 未实现停止面：实例保留在注册表。
+    expect(registry.get('agy-nostop')).toBe(stub);
     await server.close();
   });
 });

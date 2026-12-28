@@ -2,8 +2,9 @@
  * seat-agent 内部 HTTP 接口（tasks.md 3.4，冻结面：seat-router 按此消费，
  * 接口文档 services/seat-agent/docs/internal-api.md 与本文件同步维护）。
  *
- * 端点面（8 条）：
+ * 端点面（9 条）：
  * - GET  /healthz                          → podHealth 聚合（k8s 探针面，不挂认证）
+ * - GET  /metrics                          → Prometheus 文本（自身 + 各实例聚合，不挂认证）
  * - GET  /v1/identities                    → {instances:[health()]}
  * - GET  /v1/identities/:identityId        → health() | 404 identity_not_found
  * - POST /v1/identities/:identityId/start  → 202 {state}；已注册 → 409 instance_busy；
@@ -19,7 +20,9 @@
  *   error-codes.ts 纪律规定 draft 码服务实现 MUST NOT 使用，故本地拒绝另起后缀命名。
  * - identity_not_found 同理为本地码：contracts 可用集无非 draft 的 404 身份码。
  * - 其余本地码：invalid_identity_id / invalid_request / round_not_found /
- *   round_upstream_unreachable / drain_in_progress / instance_start_failed / unauthorized。
+ *   round_upstream_unreachable / drain_in_progress / instance_start_failed / unauthorized /
+ *   instance_limit_reached（503，AGENT_MAX_INSTANCES 上限，tasks 2.3）/
+ *   stop_not_supported（501，实例未实现停止面，tasks 2.4）。
  *
  * 回合转发（澄清 2 的 markBusy/markIdle 真实接线）：
  * - 实例非 ready/busy → 503（instance-state.ts 无 idle→busy 边，Task 9 遗留 4 的口径）；
@@ -53,6 +56,15 @@ import { attemptIdSchema, correlationIdSchema } from '@jupiter/contracts';
 import { createAuthHook } from './auth.js';
 import { InvalidIdentityIdError, validateIdentityId } from './identity-dirs.js';
 import { InstanceRegistry, type InstanceLike } from './instance.js';
+import { renderAgentMetrics } from './metrics-render.js';
+
+// fastify 模块扩充：shutdownHooks 由本文件 createServer 统一 decorate（#29 关停钩子），
+// main.ts 经 app.shutdownHooks 消费。
+declare module 'fastify' {
+  interface FastifyInstance {
+    shutdownHooks: ShutdownHooks;
+  }
+}
 
 export interface ListenHostOptions {
   /** AGENT_SERVICE_TOKEN；未配置时强制回环。 */
@@ -82,6 +94,13 @@ export interface DrainResult {
 export interface DrainOptions {
   /** 排空等待上限（毫秒）；body.timeout_ms 缺省时取 drainTimeoutMs。 */
   timeoutMs: number;
+  /**
+   * 超时是否仍停实例（#29 SIGTERM 编排传 true，design D4「无论是否超时都 stop」）：
+   * true 时超时路径也并行 stop 全部实例并注销（子进程清理不泄漏），结果仍
+   * completed:false 带未完成清单；缺省 false 保持 /v1/drain 冻结契约（超时不强杀，
+   * 实例停 draining，清场归调用方）。
+   */
+  stopOnTimeout?: boolean;
 }
 
 /**
@@ -90,6 +109,17 @@ export interface DrainOptions {
  */
 export interface DrainContext {
   listInFlight(): Array<{ identityId: string; roundId: string }>;
+}
+
+/**
+ * 关停钩子（#29，harden-agy-runtime 2.7）：main.ts 的 SIGTERM/SIGINT 编排消费。
+ * decorate 到 FastifyInstance 上（app.shutdownHooks）。
+ */
+export interface ShutdownHooks {
+  /** 置 pod 级 draining 拒新回合（幂等：重复调用无害，draining 已 true 时仍是赋值）。 */
+  beginShutdown(): void;
+  /** 排空执行器的在途回合只读视图：waitForInFlightDrain / drain 复用同一数据源。 */
+  drainContext: DrainContext;
 }
 
 /**
@@ -172,6 +202,18 @@ export interface SeatAgentServerOptions {
   drain?: DrainFn;
   /** body.timeout_ms 缺省时 drain 的等待上限（毫秒）；再缺省取 DEFAULT_DRAIN_TIMEOUT_MS。 */
   drainTimeoutMs?: number;
+  /**
+   * 每 Pod 实例上限（AGENT_MAX_INSTANCES，design D2）：start 路由在拉新身份前统计
+   * 非 stopped 存量实例 + 在途启动数，达到上限拒绝 503 instance_limit_reached。
+   * undefined（未注入）不设限（缺省测试场景）；main.ts 注入 config.maxInstances。
+   */
+  maxInstances?: number;
+  /**
+   * 上游熔断缓存闸开关（AGENT_HEALTH_GATE_ENABLED，#18，缺省 true）：true 时 rounds
+   * 在状态检查后读实例健康观测缓存，ok===false 即 503 快速拒绝；false 关闭拦截
+   * （退回仅由 agy-shell breaker 拒绝）。缓存未知（无观测/轮询失败）不拦截。
+   */
+  healthGateEnabled?: boolean;
 }
 
 /** 回合体上限（字节）：与 agy-shell 的 MAX_BODY_BYTES 同值，转发面不二次设限。 */
@@ -201,6 +243,16 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
   const drainCtx: DrainContext = {
     listInFlight: () => [...inFlightRounds].map(([roundId, tracked]) => ({ roundId, identityId: tracked.identityId })),
   };
+
+  // 关停钩子（#29，harden-agy-runtime 2.7）：SIGTERM 编排先 beginShutdown 置 draining
+  // （拒新回合，与 /v1/drain 同一标记），再经 drainContext 复用排空等待语义。
+  // decorate 到 app 暴露给 main.ts；beginShutdown 幂等（重复调用无害）。
+  app.decorate('shutdownHooks', {
+    beginShutdown: (): void => {
+      draining = true;
+    },
+    drainContext: drainCtx,
+  } satisfies ShutdownHooks);
 
   // 新身份拉起的并发去重：同一未知身份的并发 start 共享同一次工厂调用（防双 spawn）。
   const startInFlight = new Map<string, Promise<InstanceLike>>();
@@ -232,6 +284,14 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
   };
 
   app.get('/healthz', async () => registry.podHealth());
+
+  // /metrics（#25，harden-agy-runtime 2.1）：Prometheus 文本格式，不挂认证，暴露面与
+  // /healthz 同级（只读观测聚合）。聚合自身指标 + 各实例回环 /internal/metrics，
+  // 单实例源不可达降级跳过（渲染层吞错），整体仍 200。
+  app.get('/metrics', async (_req, reply) => {
+    const body = await renderAgentMetrics(registry);
+    return reply.header('content-type', 'text/plain; version=0.0.4; charset=utf-8').code(200).send(body);
+  });
 
   // /v1 路由统一挂认证 hook（封装作用域只影响本组路由）。
   app.register(async (v1) => {
@@ -275,6 +335,23 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
         });
         return;
       }
+      // 每 Pod 实例上限（#26，design D2）：存量非 stopped 实例 + 在途启动数（工厂
+      // resolve 后才进注册表，startInFlight 补这段并发窗口）达到上限 → 503 拒拉新身份。
+      // 上限是容量条件而非状态冲突，可重试，故 503 而非 409；body 只附 limit/active 计数。
+      if (opts.maxInstances !== undefined) {
+        const active = registry.list().filter((existingInst) => existingInst.state !== 'stopped').length + startInFlight.size;
+        if (active >= opts.maxInstances) {
+          await reply.code(503).send({
+            error: {
+              code: 'instance_limit_reached',
+              message: `pod 实例数已达上限（${active}/${opts.maxInstances}），不拉起新身份`,
+            },
+            limit: opts.maxInstances,
+            active,
+          });
+          return;
+        }
+      }
       try {
         const inst = await startIdentity(identityId);
         await reply.code(202).send({ state: inst.state });
@@ -313,10 +390,16 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
         return;
       }
       if (inst.stop === undefined) {
-        await reply.code(500).send({ error: { code: 'instance_start_failed', message: '实例不支持 stop（未实现强制停止面）' } });
+        // #26（design D2）：未实现强制停止面是接口能力缺失，501 而非误用的 500
+        // instance_start_failed（启动失败码与停止语义无关）。
+        await reply.code(501).send({ error: { code: 'stop_not_supported', message: '实例不支持 stop（未实现强制停止面）' } });
         return;
       }
       await inst.stop();
+      // 停止注销（#26，design D2）：stop 成功即从注册表移除、释放名额，同 identityId
+      // 可重新 start。state 守卫：桩实例 stop 后可能仍是 ready（桩不改状态），真实
+      // IdentityInstance.stop() 完成后必为 stopped——守卫让注销只跟随真实停止语义。
+      if (inst.state === 'stopped') registry.remove(identityId);
       await reply.code(202).send({ state: inst.state });
     });
 
@@ -334,6 +417,19 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
       if (inst.state !== 'ready' && inst.state !== 'busy') {
         await reply.code(503).send({
           error: { code: 'identity_unavailable_local', message: `identity ${identityId} 状态 ${inst.state}，不接新回合` },
+        });
+        return;
+      }
+      // 上游熔断缓存闸（#18，harden-agy-runtime 2.2）：状态检查通过后读实例健康观测
+      // 缓存，ok===false（degraded）即快速拒绝。agy-shell breaker 是最终裁决，本闸只是
+      // 缓存优化：开关关闭或缓存未知（无观测/轮询失败）都不拦截。
+      const degraded = (opts.healthGateEnabled ?? true) ? inst.healthDegraded?.() : undefined;
+      if (degraded !== undefined) {
+        await reply.code(503).send({
+          error: {
+            code: 'identity_unavailable_local',
+            message: `identity ${identityId} 上游熔断（${degraded.reason}），暂不接新回合（agy-shell breaker 为最终裁决）`,
+          },
         });
         return;
       }

@@ -9,6 +9,7 @@
  * 命名约定：AGENT_* 为 seat-agent 自身面（监听/认证/回收），AGY_AGENT_* 为传给
  * agy 发布物与 agy-shell 的启动参数面。
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -49,6 +50,23 @@ export interface SeatAgentConfig {
   idleTimeoutMs: number;
   /** reaper 巡检间隔（AGENT_REAP_INTERVAL_MS）。缺省 60000。 */
   reapIntervalMs: number;
+  /** 每 Pod 实例上限（AGENT_MAX_INSTANCES，正整数）。缺省 4（design D2）。 */
+  maxInstances: number;
+  /**
+   * rounds 上游熔断缓存闸（AGENT_HEALTH_GATE_ENABLED，#18）。'0'/'false' 关闭，
+   * 其余（含未设置）开启，缺省 true。
+   */
+  healthGateEnabled: boolean;
+  /**
+   * SIGTERM 排空等待上限（AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS，正数毫秒，#29）。
+   * 缺省 300000（对齐单回合 AGY_SHELL_ROUND_TIMEOUT_MS 缺省，design D4）。
+   */
+  shutdownDrainTimeoutMs: number;
+  /**
+   * SIGTERM 排空开关（AGENT_SHUTDOWN_DRAIN_ENABLED，#29）。'0'/'false' 关闭（紧急
+   * 回退：旧行为不排空不杀子进程），其余（含未设置）开启，缺省 true。
+   */
+  shutdownDrainEnabled: boolean;
 }
 
 const HEX_SHA256 = /^[0-9a-fA-F]{64}$/;
@@ -66,6 +84,37 @@ function numberField(env: NodeJS.ProcessEnv, key: string, fallback: number, test
     throw new ConfigError(`配置 ${key} 非法：${fact}`);
   }
   return n;
+}
+
+/** 布尔开关解析：'0'/'false' → false，其余（含未设置）→ fallback（AGENT_* 开关缺省 true 的口径）。 */
+function parseBoolEnv(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boolean {
+  const raw = optionalString(env, key);
+  if (raw === undefined) return fallback;
+  return raw !== '0' && raw.toLowerCase() !== 'false';
+}
+
+/**
+ * AGY_AGENT_AGY_BIN 显式路径校验（#28，harden-agy-runtime 2.5）：值含 '/' 或 path.sep
+ * （双口径）时必须 statSync 存在且是常规文件、accessSync(X_OK) 可执行；裸名不校验
+ * （走 PATH，main.ts 启动时记录解析结果）。错误 message 只含键名与原因，不含值。
+ */
+function validateAgyBinPath(agyBin: string): void {
+  const isExplicitPath = agyBin.includes('/') || agyBin.includes(path.sep);
+  if (!isExplicitPath) return;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(agyBin);
+  } catch {
+    throw new ConfigError('配置 AGY_AGENT_AGY_BIN 非法：显式路径不存在或不是常规文件');
+  }
+  if (!stat.isFile()) {
+    throw new ConfigError('配置 AGY_AGENT_AGY_BIN 非法：显式路径不存在或不是常规文件');
+  }
+  try {
+    fs.accessSync(agyBin, fs.constants.X_OK);
+  } catch {
+    throw new ConfigError('配置 AGY_AGENT_AGY_BIN 非法：显式路径不可执行');
+  }
 }
 
 /** agy-shell 入口缺省解析：本模块位于 services/seat-agent/dist(config 编译产物同层)，兄弟目录即 services/agy-shell/dist/main.js。 */
@@ -91,10 +140,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SeatAgentConfi
   }
   const restartRaw = optionalString(env, 'AGENT_RESTART_ON_CRASH');
   const listenHost = optionalString(env, 'AGENT_LISTEN_HOST') ?? '127.0.0.1';
+  const agyBin = optionalString(env, 'AGY_AGENT_AGY_BIN') ?? 'agy';
+  // 显式路径 fail-fast（#28）：路径形态的值必须在配置加载期就存在且可执行，坏路径
+  // 不等身份启动才暴露；裸名（走 PATH）这里放行，解析结果由 main.ts 启动日志记录。
+  validateAgyBinPath(agyBin);
 
   return {
     identityRoot,
-    agyBin: optionalString(env, 'AGY_AGENT_AGY_BIN') ?? 'agy',
+    agyBin,
     agyShellEntryPath: optionalString(env, 'AGY_AGENT_SHELL_ENTRY') ?? defaultShellEntry(),
     ...(receiptPath !== undefined ? { receiptPath } : {}),
     ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
@@ -105,5 +158,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SeatAgentConfi
     port: numberField(env, 'AGENT_PORT', 8790, (n) => Number.isInteger(n) && n >= 0 && n <= 65535, '必须是 0-65535 的整数'),
     idleTimeoutMs: numberField(env, 'AGENT_IDLE_TIMEOUT_MS', 900_000, (n) => n > 0, '必须大于 0'),
     reapIntervalMs: numberField(env, 'AGENT_REAP_INTERVAL_MS', 60_000, (n) => n > 0, '必须大于 0'),
+    maxInstances: numberField(env, 'AGENT_MAX_INSTANCES', 4, (n) => Number.isInteger(n) && n > 0, '必须是正整数'),
+    healthGateEnabled: parseBoolEnv(env, 'AGENT_HEALTH_GATE_ENABLED', true),
+    shutdownDrainTimeoutMs: numberField(env, 'AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS', 300_000, (n) => n > 0, '必须大于 0'),
+    shutdownDrainEnabled: parseBoolEnv(env, 'AGENT_SHUTDOWN_DRAIN_ENABLED', true),
   };
 }

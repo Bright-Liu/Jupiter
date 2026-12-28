@@ -108,10 +108,21 @@ COPY --from=build /srv/services/seat-agent/dist ./dist
 COPY --from=agy-install /opt/agy /opt/agy
 
 ENV NODE_ENV=production
+# #27 容器 init（harden-agy-runtime 2.6，design D3）：tini 作 ENTRYPOINT（PID 1），
+# 回收 agy-shell/agy 孤儿子进程并转发 SIGTERM（排空编排依赖信号可达）。
+# 保持 USER node 非 root：k8s securityContext runAsUser=1000 与镜像 USER 一致，
+# tini 以 uid 1000 运行仍可回收孤儿（reparent 到 PID 1 的进程由 tini wait 收尸）。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
 USER node
 # 冒烟：验证运行层依赖可解析（fastify 是本服务除 contracts 外的全部生产依赖）。
 # 期望输出「seat-agent runtime deps OK」；报 ERR_MODULE_NOT_FOUND 即构建失败。
 RUN node --input-type=module -e "await import('@jupiter/contracts'); await import('fastify'); console.log('seat-agent runtime deps OK')"
+# tini 冒烟（构建机执行；本机无 docker，验证标 BLOCKED-ON-构建机，见 tasks 2.6）：
+#   docker build -f services/seat-agent/Dockerfile -t jupiter-seat-agent:harden-test .
+#   docker run --rm --entrypoint sh jupiter-seat-agent:harden-test -c 'test -x /usr/bin/tini && tini --version'
+#   （期望输出 tini 版本串；docker run ... id 期望 uid=1000(node)。）
 
 # 本镜像不包含 agy-shell 运行树：seat-agent 拉起的 agy-shell 子进程入口由
 # AGY_AGENT_SHELL_ENTRY 指定（缺省解析兄弟目录 services/agy-shell/dist/main.js），
@@ -123,4 +134,6 @@ RUN node --input-type=module -e "await import('@jupiter/contracts'); await impor
 # 强制 127.0.0.1 监听，EXPOSE 不代表可从宿主直达。其拉起的 agy-shell 子进程一律
 # AGY_SHELL_PORT=0 内核分配端口（src/shell-process.ts），不走本容器的 EXPOSE。
 EXPOSE 8790
+# #27：tini 作 PID 1（回收孤儿子进程、转发 SIGTERM 到 node），真正的服务进程仍是 CMD。
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/main.js"]
