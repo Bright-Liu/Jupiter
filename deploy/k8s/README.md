@@ -703,6 +703,67 @@ ipBlock /32，决定 allow-egress-dns 写法）；Squid 环回端口（1087 复�
 - 观察期清理（tasks 3.6，另需批准）：隧道稳定 ≥1 天后删
   `allow-adapter-egress-direct-proxy-rollback` 与旧 Secret 键集群实值。
 
+
+## 多节点池化（M5.1，add-pool-multinode）
+
+一句话拓扑：两个 worker 各跑一个 seat-agent Pod（StatefulSet 稳定名 `seat-agent-0/1`，
+硬反亲和每节点至多一个），身份按 `SEAT_AGENT_OWNER_MAP` 静态属主映射定向派发——
+seat-router 把某身份的全部回合发往其属主的 headless DNS
+（`seat-agent-<i>.seat-agent-headless.<ns>.svc.cluster.local:8790`），busy 状态条目的
+`pod` 字段写属主 Pod 名，scope=pod 排空与金丝雀放置据此命中。MinIO 备份存储不是锁，
+单属主由调度层映射+运维围栏保证（design D3 裁决）。
+
+### 属主映射与放置 runbook（tasks 2.5）
+
+放置表由上线评审确定（首批 ≥1 个身份，规模 40 以内，按奇偶或显式分组均匀分到两 Pod，
+并与 `AGENT_MAX_INSTANCES=4` 活跃实例上限协调——40 身份不等于 40 个同时 warm 实例，
+激活顺序遵循 add-capacity-control ADR-009：先填已有身份并发余量，再激活储备）：
+
+1. seat-router ConfigMap 配 `SEAT_AGENT_OWNER_MAP: "<identityId>:seat-agent-0,<identityId>:seat-agent-1"`（严格解析：非法条目启动失败且不回显值）。
+2. 配 `SEAT_AGENT_POD_URL_TEMPLATE: "http://{pod}.seat-agent-headless.<NAMESPACE>.svc.cluster.local:8790"`（占位符仅 `{pod}`）。
+3. 配 `SLOT_CAPACITY_PODS: "seat-agent-0:4,seat-agent-1:4"`——声明值 MUST 与 seat-agent 实际 `AGENT_MAX_INSTANCES` 一致，两个变量在同一部署评审中核对。
+4. 身份 start 必须 port-forward/exec 到属主 Pod 调 `POST /v1/identities/:id/start`（带外动作），M5.1 不做控制面代理。
+5. 多副本下映射缺某身份条目 → seat-router fail closed 503（`SchedulingUnavailableError`，不随机选 Pod）——补条目后滚动生效。
+
+### 节点维护排空八步（tasks 3.1，design D7；真机执行归 tasks 4.4 且需用户批准）
+
+以维护 cpu-worker-1 上的 seat-agent-0 为例：
+
+1. `kubectl cordon cpu-worker-1`（防新 Pod 上来；对既有 Pod 无影响）。
+2. `POST /admin/v1/capacity/drain`，`{"scope":"pod","targetId":"seat-agent-0","reason":"node maintenance"}`——调度面排除，新回合不进入。
+3. 轮询 `GET /admin/v1/capacity/pods/seat-agent-0/pending` 至 0（在途归零）。
+4. `kubectl drain cpu-worker-1 --ignore-daemonsets --delete-emptydir-data`（触发 seat-agent-0 优雅终止）。
+5. 等 Pod Terminating：preStop 10s 摘流 → SIGTERM 排空（`AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS=300000`）→ 实例 stop 约 7s；宽限公式 `10+300+7 < 360s`（terminationGracePeriodSeconds）。
+6. 核对 sidecar 最后 `push-final` 成功时间与 MinIO 对象更新时间（必要时等一个回写间隔再杀）。
+7. Pod 消失后确认旧节点进程已死（见脑裂防护）。
+8. 节点恢复/维护完成后 `kubectl uncordon`，StatefulSet 自动重建 seat-agent-0，init 从 MinIO 拉全量前缀，按放置 runbook 重新 start。
+
+### 脑裂防护与疑似处置（tasks 2.7，design D5）
+
+强制删 Pod 不等于旧节点上 agy 进程已死。在另一节点启动同一身份前，MUST 确认旧进程不可达：
+`kubectl get node,pod -o wide` 取 IP 后（master-1 解析不了 worker 主机名，一律用 IP）
+`ssh 192.169.33.5 "sudo crictl ps | grep seat-agent"`。无法确认时按脑裂疑似处理：
+先在凭据侧作废/轮换该身份 refresh_token（用户操作），再在新 Pod 用 MinIO 最新前缀
+恢复。任何时候禁止两个 Pod 同时 start 同一身份做热备（`mc mirror --overwrite` 整目录
+覆盖，双写丢态不可恢复）。
+
+### 金丝雀滚动与回滚快照（tasks 3.3/3.4）
+
+- StatefulSet `updateStrategy.rollingUpdate.partition: 1`：换镜像后只滚序号 1
+  （seat-agent-1），观察一个排空周期与若干真实回合后再 `partition: 0` 全量。
+- 回滚：`kubectl set image statefulset/seat-agent seat-agent=<REGISTRY>/<PROJECT>/seat-agent:<上一GIT_SHA>`（禁 latest），需要时配合 partition 控制滚动面；升级前快照 =
+  `kubectl get statefulset seat-agent -o yaml > /tmp/seat-agent-pre-upgrade.yaml` 与
+  MinIO 前缀清单核对。
+- 镜像 tag 与 git-sha 对应关系见「镜像构建与推送」节。
+
+### 多节点可观测（tasks 3.5）
+
+seat-agent `/metrics` 端口 8790 两 Pod 同名同端口，Prometheus kubernetes_sd 按
+`app.kubernetes.io/name=seat-agent` 抓取时以 Pod 名（`seat-agent-0/1`）区分序列；
+jupiter_multimodal_images_total 等逐 Pod 指标不做聚合改写。执行 Pod 健康 M5.1 以
+「请求实际可达性 + kubectl 核对」为准，规则 9 的健康集合仍是 router 心跳（边界如实
+标注，M5.2 再评估 k8s API 权威源）。
+
 ## 验证状态（如实标注，未实测不得冒充已验证）
 
 已实测（本机，2026-12-23）：
