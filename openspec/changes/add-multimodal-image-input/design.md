@@ -113,6 +113,19 @@ harden-agy-runtime 1.4 已收窄为仅接受 data URI 的 `image_url` 最小翻�
 4. 结论三选一落盘到本文件新增「探针记录（apply 阶段填写）」节：(a) 支持，记录确切字段形态与夹具名，任务组 3 走实现；(b) 明确不支持（4xx 字段错误且证据充分），走显式降级与文本-only 声明；(c) 证据不足/未获批准，按 (b) 的保守行为上线但标注「探针未完成」，不得宣称支持。
 5. 回写 Virgo：apply 阶段在用户确认后把输入侧探针结论追加到 B.3/B.4 相邻位置（输入理解与生成额度分节），立项阶段遵守闸门不改仓外文件。
 
+## 探针记录（apply 阶段填写，2026-12-29 实施会话）
+
+**结论：(c) 证据不足/未获批准——通道一按保守降级上线，保持 text-only 声明。**
+
+- 证据清单（0.1，零请求）：
+  - 找到：v1alpha 存在图像路径 `sessions:addContextFile`（上传体 `{fileName, mimeType, fileContents}` → 返回 fileId，assist 体附 `fileIds`），见 `pocs/01-workbuddy-streamassist/scripts/streamassist_proxy.py:288,394`；`docs/superpowers/plans/2026-12-22` 计划文档同证。
+  - 找到（反向）：fork 6ba5085 实证 **v1** schema 无 `fileIds` 字段且请求被拒；现行 adapter 只发 `query.text`（`services/assistant-adapter/src/protocol/openai-request.ts` buildStreamAssistPayload）。
+  - 未找到：`query.image`/`query.images`/`query.inlineData`、`query.parts[].inlineData`、顶层 `input`/`contents` 在 v1 的任何录制证据。
+- 离线夹具（0.2）：六候选形态快照落 `services/assistant-adapter/test/fixtures/streamassist-image-*.json`（合成 1x1 PNG、中性 prompt、零网络），`protocol-openai-request.test.ts` 断言字段形态与降级语义；顶层 `input`/`contents` 被归档 assistant-adapter spec 明确排除，不建快照。
+- 真实探针（0.3）：**未执行**，BLOCKED-ON-用户书面批准，本会话不烧额度；批准后可径直复用 0.2 夹具作为请求基础。
+- 与任务组 3 的对应：3.1 支持分支不实施（无探针确认字段）；3.2-3.5 以降级分支完成——图像分片一律 400 `image_input_unsupported`（显式 outboundCode，错误体不含 URL/base64）、`/v1/models` 全模型 `input:['text']`、redaction e2e 覆盖 data URI/签名 URL。
+- 待办：用户确认后把本输入侧结论追加回 Virgo E8 附录相邻小节（B.3/B.4 相邻，输入理解与生成额度分节）；批准探针若证明支持，按 3.1 实现并回填本节为结论 (a)。
+
 ### D9. 测试夹具策略
 
 - 纯单测：契约包归一化/限制/原因枚举；agy 新增 `test/unit/image-normalize.test.ts`、`image-ssrf.test.ts`（注入自定义 DNS 解析函数与本地 http server，覆盖：公网 IP 放行路径用 stub socket 或保留给集成、`127.0.0.1`/`169.254.169.254`/`10.0.0.1`/`[::1]` 拒绝、重定向到内网、重定向超跳、超大 Content-Length、错 Content-Type、chunked 超限）；adapter 扩展 `protocol-openai-request.test.ts`（把现有「一律拒绝」用例按探针结论拆成支持/降级两组）与新增 Fastify inject 用例。
