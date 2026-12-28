@@ -1,5 +1,24 @@
-import type { AlertsData } from '../../api/index.js';
-import { registerMock } from '../../api/index.js';
+import type {
+  AlertsData,
+  AlertLevel,
+  BreakerStatus,
+  SchedulingEventRow,
+  SchedulingEventsQuery,
+} from '../../api/index.js';
+import { getApiMode, registerMock } from '../../api/index.js';
+
+/**
+ * 告警与熔断页数据层（complete-console-operations tasks 2.5.1-2.5.4）。
+ *
+ * 两类取数：
+ * - 数据集块（熔断横幅、事件流）：页面经 api/console-data.ts 的
+ *   loadAlertsBreaker / loadAlertsEvents 取数，live 走调度事件端点，mock 走
+ *   本文件注册的模拟器——在 fixtures 上复刻服务端 identity_id/kind 过滤、
+ *   event_id 升序、limit/offset 切片与 total（对齐 ledger-mock.ts 做法）。
+ * - 本地 gap loader（403 四分类、告警规则、可观测 SLO）：无后端数据源，
+ *   live 返回常量行（weekly=null）或 null（页面渲染 MissingDataSource），
+ *   mock 返回 fixtures，原型评审不丢内容。getApiMode 只在本数据层出现。
+ */
 
 /** 告警与熔断页 fixtures：熔断状态、403 四分类、告警规则、事件流、可观测指标。 */
 export const ALERTS: AlertsData = {
@@ -47,4 +66,138 @@ export const ALERTS: AlertsData = {
   ],
 };
 
+// ---------- alerts:events 数据集模拟器（mock/live 同构） ----------
+
+/**
+ * mock 事件行的 level → 真实调度事件 kind 反查表（design 4.5 正向映射的逆）。
+ * kind 全部取服务端真实词汇（seat-router 事件表）。正向映射不产生 high 级别
+ * （live 只有 crit/warn/info），high 行反查取 warn 类的 dispatch_unavailable，
+ * 该行在事件流里按「中」渲染——mock 行经页面同一 kind→级别投影的显示差异，
+ * fixtures 本体数值不改。
+ */
+const LEVEL_TO_KIND: Record<AlertLevel, string> = {
+  crit: 'channel_frozen',
+  high: 'dispatch_unavailable',
+  warn: 'quota_exhausted',
+  info: 'dispatch_finished',
+};
+
+/** 原型事件文案里的坐席身份号；无身份的行（金丝雀回归、储备天数）取 null。 */
+const IDENTITY_IN_TEXT = /seat-\d+/;
+
+/** 原型事件行（展示形状）→ 调度事件行（SchedulingEventRow）。 */
+function fixtureEventToRow(row: AlertsData['events'][number], eventId: number): SchedulingEventRow {
+  return {
+    eventId,
+    // 原型 time 是展示文案（'14:02'、'昨日 22:31'）不是 ISO；formatLocalClock/
+    // formatLocalDateTime 对无效日期回退原串，事件流时间列按原文案展示。
+    ts: row.time,
+    identityId: IDENTITY_IN_TEXT.exec(row.text)?.[0] ?? null,
+    callerId: null,
+    kind: LEVEL_TO_KIND[row.level],
+    reason: row.text,
+    correlationId: null,
+    actor: null,
+    sourceIp: null,
+    beforeState: null,
+    afterState: null,
+    // 已执行动作放 details.note：页面动作列优先取 details 处置字段（design 4.5）。
+    details: { note: row.action },
+  };
+}
+
+/**
+ * mock 调度事件行集。fixtures 数组是「最新在前」的展示序；event_id 升序等价
+ * 时间序（bigserial），与服务端一致，故 id 从数组尾部起编——同一 limit/offset
+ * 查询在 mock 与 fake live 上得到语义相同的页。
+ */
+const MOCK_EVENT_ROWS: SchedulingEventRow[] = ALERTS.events.map((row, i) =>
+  fixtureEventToRow(row, ALERTS.events.length - i),
+);
+
+registerMock('alerts:events', async (query) => {
+  const q = (query ?? {}) as Partial<SchedulingEventsQuery>;
+  const limit = q.limit ?? 50;
+  const offset = q.offset ?? 0;
+  const filtered = MOCK_EVENT_ROWS.filter((row) => {
+    if (q.identityId !== undefined && row.identityId !== q.identityId) return false;
+    if (q.kind !== undefined && row.kind !== q.kind) return false;
+    return true;
+  });
+  return {
+    events: filtered.slice(offset, offset + limit),
+    total: filtered.length,
+  };
+});
+
+// ---------- alerts:breaker 数据集模拟器 ----------
+
+registerMock('alerts:breaker', async () => {
+  // 语义对齐 ALERTS.breaker fixture：通道二整池熔断、tos_violation、seat-0031；
+  // 行形状与 live 的事件重建结果（BreakerStatus）一致。before/after 取熔断器
+  // 自身的 active/inactive 文本（services/seat-router breaker-store.ts 头注释）。
+  const event: SchedulingEventRow = {
+    eventId: 1001,
+    ts: ALERTS.breaker.time,
+    identityId: ALERTS.breaker.identity,
+    callerId: null,
+    kind: 'channel_frozen',
+    reason: ALERTS.breaker.reason,
+    correlationId: null,
+    actor: 'fault-handler',
+    sourceIp: null,
+    beforeState: 'active',
+    afterState: 'inactive',
+    details: { scope: 'channel:channel2' },
+  };
+  const status: BreakerStatus = { active: true, scope: 'channel:channel2', kind: 'channel_frozen', event };
+  return status;
+});
+
+// ---------- 本地 gap loader（无后端数据源的块，live/mock 分叉只在这里） ----------
+
+/** 403 四分类行： weekly 在 live 无来源（null → 页面显示「—」），mock 用 fixtures 文案。 */
+export interface AlertsF403Row {
+  type: string;
+  identify: string;
+  handling: string;
+  recovery: string;
+  weekly: string | null;
+}
+
+/**
+ * 403 四分类表（页内常量，design 第 2 节「告警 · 403 四分类表」行）：
+ * 参照内容两模式一致；本周次数无数据源，live 返回 null 计数。
+ */
+export async function loadAlertsF403(): Promise<AlertsF403Row[]> {
+  if (getApiMode() === 'live') {
+    return ALERTS.f403.map((row) => ({ ...row, weekly: null }));
+  }
+  return ALERTS.f403.map((row) => ({ ...row }));
+}
+
+/** 告警规则行（fixtures 形状；Alertmanager 规则求值端点缺，live 返回 null）。 */
+export type AlertsRuleRow = AlertsData['rules'][number];
+
+/**
+ * 告警规则与通知区（design 4.5）：live 无数据源返回 null，页面渲染
+ * MissingDataSource（承接 add-observability-stack）；mock 返回 fixtures。
+ */
+export async function loadAlertRules(): Promise<AlertsRuleRow[] | null> {
+  return getApiMode() === 'live' ? null : ALERTS.rules.map((row) => ({ ...row }));
+}
+
+/** 可观测 SLO 卡行（fixtures 形状；metrics 端点未接，live 返回 null）。 */
+export type ObservabilityStat = AlertsData['observability'][number];
+
+/**
+ * 可观测 SLO 指标卡（design 4.5）：live 无数据源返回 null，页面渲染
+ * MissingDataSource（承接 add-observability-stack）；mock 返回 fixtures。
+ */
+export async function loadObservabilityStats(): Promise<ObservabilityStat[] | null> {
+  return getApiMode() === 'live' ? null : ALERTS.observability.map((row) => ({ ...row }));
+}
+
+// 整页 mock 保留（design D3 组合根）：不再被页面消费，但维持注册表完整，
+// 避免外部把 'alerts' 当页面键取数时得到接线缺口。
 registerMock('alerts', async () => ALERTS);
