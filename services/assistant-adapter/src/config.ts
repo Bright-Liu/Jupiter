@@ -266,6 +266,11 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
         : [],
     // 只认字面量 true，其余合法取值只有 false：拼错的取值在 schema 阶段就按非法变量名报错。
     dropUnsupportedParams: values.ADAPTER_DROP_UNSUPPORTED_PARAMS === 'true',
+    // 台账上报（tasks 2.4）：缺省启用（writer 对 endpoint 缺省自降级），
+    // LEDGER_ENABLED=false 是部署回滚开关。
+    ledgerUrl: values.LEDGER_URL ?? null,
+    ledgerWriterToken: values.LEDGER_WRITER_TOKEN ?? null,
+    ledgerEnabled: values.LEDGER_ENABLED !== 'false',
     // 入站超时（tasks 4.3）：连接级缺省 10s、请求接收缺省 120s（≥上游超时+缓冲
     // 的部署校核由 README 部署清单说明，代码不做跨字段强制——requestTimeout 按
     // Node 语义只管收请求，与上游超时无运行时耦合）。
