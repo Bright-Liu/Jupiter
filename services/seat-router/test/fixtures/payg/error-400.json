@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid JSON payload received. Unknown name \"temperature_max\" at 'generation_config': Cannot bind field.",
+    "status": "INVALID_ARGUMENT"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "candidates": [
+    {
+      "content": { "parts": [{ "text": "Hello from Gemini." }], "role": "model" },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 12,
+    "candidatesTokenCount": 21,
+    "totalTokenCount": 33
+  },
+  "modelVersion": "gemini-2.5-flash"
+}

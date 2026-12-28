@@ -1,0 +1,16 @@
+{
+  "candidates": [
+    {
+      "content": { "parts": [{ "text": "Answer with thinking and cache." }], "role": "model" },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 100,
+    "candidatesTokenCount": 30,
+    "thoughtsTokenCount": 17,
+    "cachedContentTokenCount": 40,
+    "totalTokenCount": 147
+  }
+}

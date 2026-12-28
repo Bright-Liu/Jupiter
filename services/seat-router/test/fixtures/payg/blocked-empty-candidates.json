@@ -1,0 +1,8 @@
+{
+  "promptFeedback": { "blockReason": "SAFETY" },
+  "usageMetadata": {
+    "promptTokenCount": 9,
+    "candidatesTokenCount": 0,
+    "totalTokenCount": 9
+  }
+}

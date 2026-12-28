@@ -192,3 +192,131 @@ describe('pino 接入形态', () => {
     expect(typeof line?.time).toBe('number');
   });
 });
+
+/**
+ * PAYG 官方 API 凭据脱敏（add-payg-fallback-guard 任务 5.4，design 8.1）。
+ *
+ * 从 assistant-adapter 移植的成熟模式（Google API Key、OAuth 访问令牌、PEM、
+ * x-goog-user-project、authorization: bearer）加新增的 URL key 查询参数形态，
+ * 以及敏感键名集合扩展（gemini_api_key/vertex_sa_json/private_key/client_email）。
+ * 夹具一律用 AIzaFAKE 占位值，真实 key 绝不进测试。
+ */
+const FAKE_GEMINI_KEY = 'AIzaFAKE0123456789abcdef0123456789ABCD';
+const FAKE_OAUTH_TOKEN = 'ya29.fake-access-token-0123456789';
+
+describe('PAYG 凭据内容形态脱敏（值里的 Google 密文）', () => {
+  it('Gemini API Key（AIza 前缀 30 位以上）在普通字符串里整段替换', () => {
+    // 前置自检：夹具确实落在目标模式形态内，防止断言恒真。
+    expect(FAKE_GEMINI_KEY).toMatch(/^AIza[0-9A-Za-z_-]{30,}$/);
+    expect(redactSecrets(`provider auth failed for key ${FAKE_GEMINI_KEY}, no retry`)).toBe(
+      'provider auth failed for key [REDACTED], no retry'
+    );
+  });
+
+  it('Google OAuth 访问令牌（ya29. 前缀）整段替换', () => {
+    expect(redactSecrets(`token exchange returned ${FAKE_OAUTH_TOKEN} expiring soon`)).toBe(
+      'token exchange returned [REDACTED] expiring soon'
+    );
+  });
+
+  it('URL 的 ?key= 查询参数整对替换，保留前导 ? 且不吞后续参数', () => {
+    expect(
+      redactSecrets(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=AIzaFAKE0000000000000000000000000000&alt=sse'
+      )
+    ).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=[REDACTED]&alt=sse'
+    );
+  });
+
+  it('URL 的 &key= 查询参数同样整对替换，保留前导 &', () => {
+    expect(
+      redactSecrets('https://example.test/v1/x?alt=sse&key=AIzaFAKE0000000000000000000000000000')
+    ).toBe('https://example.test/v1/x?alt=sse&key=[REDACTED]');
+  });
+
+  it('PEM 私钥块跨行整段替换（BEGIN 到 END 含中间 base64）', () => {
+    const pem = [
+      '-----BEGIN PRIVATE KEY-----',
+      'MIIfakebase64firstline',
+      'MIIfakebase64secondline',
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+    const out = redactSecrets(`bad sa json:\n${pem}\nremainder`);
+    expect(out).not.toContain('PRIVATE KEY');
+    expect(out).not.toContain('MIIfakebase64firstline');
+    expect(out).toContain('remainder');
+  });
+
+  it('x-goog-user-project 请求头赋值整段替换（含 JSON 引号写法）', () => {
+    expect(redactSecrets('X-Goog-User-Project: fake-gcp-proj quota check')).toBe(
+      '[REDACTED] quota check'
+    );
+    expect(redactSecrets('{"x-goog-user-project": "fake-gcp-proj"}')).not.toContain(
+      'fake-gcp-proj'
+    );
+  });
+
+  it('authorization: bearer 形态在错误 message 里替换，大小写与 JSON 引号写法均命中', () => {
+    expect(redactSecrets('upstream said authorization: Bearer abc123def456 rejected')).toBe(
+      'upstream said [REDACTED] rejected'
+    );
+    expect(redactSecrets('{"authorization": "Bearer abc123def456"}')).not.toContain(
+      'abc123def456'
+    );
+  });
+
+  it('既有 sk-seat- 与连接串凭据模式不回归（与新模式共存）', () => {
+    const text = `db postgres://postgres:pass@pg:5432/x key ${API_KEY} url ?key=AIzaFAKE0000000000000000000000000000`;
+    const out = redactSecrets(text);
+    expect(out).not.toContain('sk-seat-');
+    expect(out).not.toContain(':pass@');
+    expect(out).toContain('key=[REDACTED]');
+  });
+});
+
+describe('PAYG 凭据在各类日志现场的脱敏', () => {
+  it('嵌套对象：gemini_api_key/vertex_sa_json/private_key/client_email 键名替换为 [REDACTED]', () => {
+    const capture = createCapture();
+    capture.logger.info({
+      payg: {
+        credential: { gemini_api_key: FAKE_GEMINI_KEY, client_email: 'payg-sa@fake-project.iam.gserviceaccount.com' },
+        provider_config: { vertex_sa_json: '{"private_key": "-----BEGIN PRIVATE KEY-----"}' },
+        private_key: 'MIIfake',
+      },
+    });
+    const [line] = capture.lines();
+    const payg = line?.payg as Record<string, unknown>;
+    const credential = payg?.credential as Record<string, unknown>;
+    const providerConfig = payg?.provider_config as Record<string, unknown>;
+    expect(credential?.gemini_api_key).toBe(REDACTED);
+    expect(credential?.client_email).toBe(REDACTED);
+    expect(providerConfig?.vertex_sa_json).toBe(REDACTED);
+    expect(payg?.private_key).toBe(REDACTED);
+    expect(capture.raw()).not.toContain('gserviceaccount.com');
+  });
+
+  it('错误 message：URL key 查询参数与 AIza 形态经 err 序列化后不外泄', () => {
+    const capture = createCapture();
+    capture.logger.error(
+      { err: new Error(`provider failed: https://endpoint.test/v1/x?key=${FAKE_GEMINI_KEY}`) },
+      'payg call failed'
+    );
+    const [line] = capture.lines();
+    const err = line?.err as Record<string, unknown>;
+    expect(err.message).toContain('key=[REDACTED]');
+    expect(capture.raw()).not.toContain('AIzaFAKE');
+  });
+
+  it('pino 输出流整行验证：ya29 令牌与 PEM 块都不出现在原始输出', () => {
+    const capture = createCapture();
+    const pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIfake\n-----END RSA PRIVATE KEY-----';
+    capture.logger.warn(
+      { detail: `token ${FAKE_OAUTH_TOKEN} payload ${pem}` },
+      'payg credential leak drill'
+    );
+    expect(capture.raw()).not.toContain('ya29.fake');
+    expect(capture.raw()).not.toContain('MIIfake');
+    expect(capture.raw()).toContain('[REDACTED]');
+  });
+});

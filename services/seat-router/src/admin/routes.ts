@@ -32,6 +32,11 @@ function callerDto(record: CallerRecord): Record<string, unknown> {
     rpm_limit: record.rpmLimit,
     max_concurrency: record.maxConcurrency,
     allowed_cidrs: record.allowedCidrs,
+    // PAYG 兜底授权三字段（add-payg-fallback-guard design §4.2）；
+    // fallback_policy_id 可为 null（未绑定），无任何密钥语义。
+    fallback_enabled: record.fallbackEnabled,
+    allowed_fallback_families: record.allowedFallbackFamilies,
+    fallback_policy_id: record.fallbackPolicyId,
     created_at: record.createdAt.toISOString(),
     updated_at: record.updatedAt.toISOString(),
   };

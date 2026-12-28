@@ -17,6 +17,7 @@
   "dependencies": {
     "@jupiter/admission": "file:../../shared/admission",
     "@jupiter/contracts": "file:../../shared/contracts",
+    "@jupiter/ledger-client": "file:../../shared/ledger-client",
     "fastify": "^5.12.10",
     "ioredis": "^5.11.1",
     "node-pg-migrate": "^9.0.1",

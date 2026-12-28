@@ -8,7 +8,8 @@ import type { DestinationStream, Logger } from 'pino';
  * 安全红线：日志 MUST NOT 出现完整 APIKey、Authorization 头、管理员凭证、提示词正文、
  * 连接串凭据或密钥哈希。三道防线（对同一条日志线全部生效）：
  * 1. pino mixin：每条日志的上下文对象先经 redactValue 深度遍历——敏感键名（任意层级、
- *    大小写不敏感）替换为 [REDACTED]，字符串值再过 redactSecrets 抹掉密文与连接串凭据；
+ *    大小写不敏感）替换为 [REDACTED]，字符串值再过 redactSecrets 抹掉密文、连接串凭据
+ *    与 Google/PAYG 凭据形态（Gemini key、OAuth 令牌、URL key 参数、PEM 块等）；
  * 2. pino redact（fast-redact）：对已知固定路径（req.headers.authorization 等）兜底；
  * 3. 序列化器白名单：req 只留 method/url(去 query)/remoteAddress，err 只留
  *    type/message/stack/code（cause 链同规则递归，深度封顶）——错误堆栈绝不携带
@@ -23,6 +24,42 @@ const API_KEY_PATTERN = /sk-seat-[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/g;
 
 /** 连接串用户信息（postgres://user:pass@host、redis://:pass@host）：凭据段整体抹除。 */
 const URL_CREDENTIAL_PATTERN = /(?:postgres|postgresql|redis|rediss):\/\/[^\s/@]+@/g;
+
+// ---- Google / PAYG 凭据内容形态（add-payg-fallback-guard 任务 5.4，design 8.1）。
+// 模式移植自 services/assistant-adapter/src/redact.ts 的成熟清单；新增模式必须
+// 先在 test/unit/redact.test.ts 加失败用例再实现。
+
+/** Gemini API Key 明文形态（AIza 前缀 + 30 位以上 Base64 变体字符）：出现即整段替换。 */
+const GOOGLE_API_KEY_PATTERN = /AIza[0-9A-Za-z_-]{30,}/g;
+
+/** Google OAuth 访问令牌（ya29. 前缀）：尾部字符集内贪婪替换，裸前缀也替换。 */
+const GOOGLE_OAUTH_TOKEN_PATTERN = /ya29\.[A-Za-z0-9._-]*/gi;
+
+/**
+ * URL 查询参数形态的 key（?key=… / &key=…）。整对替换为「前导符 + key=[REDACTED]」：
+ * 保留 ?/& 前导符与后续参数（如 &alt=sse），取值字符集排除 &、空白与引号。
+ * 语义选择说明：不整段删除 kv 对（保留参数名便于排障定位「哪个参数被抹了」），
+ * 也不只抹值（值抹掉后 kv 对整体仍是凭据现场，占位到值位即可）。
+ */
+const URL_KEY_QUERY_PATTERN = /([?&])key=[^&\s"']+/g;
+
+/**
+ * PEM 私钥块（BEGIN 到 END 跨行）。用 [\s\S]*? 懒惰匹配跨行 base64；
+ * 只有 BEGIN 与 END 成对出现才替换，孤立 BEGIN 行不吞并后续无关文本。
+ * 标题行算法名（RSA/EC/ENCRYPTED 等）用 [ A-Z]* 容纳。
+ */
+const PEM_PRIVATE_KEY_PATTERN =
+  /-----BEGIN[ A-Z]*PRIVATE KEY-----[\s\S]*?-----END[ A-Z]*PRIVATE KEY-----/g;
+
+/** x-goog-user-project 请求头赋值（GCP 计费项目标识，按内部敏感处理），兼容 JSON 引号写法。 */
+const X_GOOG_USER_PROJECT_PATTERN = /x-goog-user-project["']?\s*:\s*["']?[A-Za-z0-9._-]+/gi;
+
+/**
+ * authorization: bearer 鉴权头形态（大小写不敏感），令牌取 RFC 6750 b64token
+ * 字符集；兼容 JSON 引号写法（"authorization": "Bearer tok"）。
+ */
+const AUTHORIZATION_BEARER_PATTERN =
+  /authorization["']?\s*:\s*["']?bearer\s+[A-Za-z0-9\-._~+/=]+/gi;
 
 /** 键名脱敏集合：凭证、令牌、密钥、提示词类字段，值一律 [REDACTED]（大小写不敏感）。 */
 const SENSITIVE_KEY_NAMES = new Set([
@@ -47,14 +84,29 @@ const SENSITIVE_KEY_NAMES = new Set([
   'keyhash',
   'password',
   'cookie',
+  // PAYG 官方 API 凭据键（add-payg-fallback-guard design 8.1）：
+  // client_email 是服务账号标识，按内部敏感一并脱敏。
+  'gemini_api_key',
+  'vertex_sa_json',
+  'private_key',
+  'client_email',
 ]);
 
-/** 字符串值内容脱敏：APIKey 形态与连接串凭据替换为 [REDACTED]。 */
+/** 字符串值内容脱敏：连接串凭据与各类密文形态替换为 [REDACTED]。 */
 export function redactSecrets(value: string): string {
-  return value.replace(API_KEY_PATTERN, REDACTED).replace(URL_CREDENTIAL_PATTERN, (match) => {
-    const scheme = match.slice(0, match.indexOf('://'));
-    return `${scheme}://${REDACTED}@`;
-  });
+  return value
+    // URL ?key= 参数最先处理：整对替换后其中的 AIza 等形态不再出现（双重保险）。
+    .replace(URL_KEY_QUERY_PATTERN, '$1key=[REDACTED]')
+    .replace(PEM_PRIVATE_KEY_PATTERN, REDACTED)
+    .replace(X_GOOG_USER_PROJECT_PATTERN, REDACTED)
+    .replace(AUTHORIZATION_BEARER_PATTERN, REDACTED)
+    .replace(GOOGLE_API_KEY_PATTERN, REDACTED)
+    .replace(GOOGLE_OAUTH_TOKEN_PATTERN, REDACTED)
+    .replace(API_KEY_PATTERN, REDACTED)
+    .replace(URL_CREDENTIAL_PATTERN, (match) => {
+      const scheme = match.slice(0, match.indexOf('://'));
+      return `${scheme}://${REDACTED}@`;
+    });
 }
 
 /** 深度上限：防御循环引用与超深嵌套，超限字段直接丢弃（宁可少留信息不留隐患）。 */

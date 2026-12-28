@@ -3,6 +3,8 @@ import { AppError } from '../../src/errors.js';
 import {
   matchModelPattern,
   validateCallerInput,
+  validateFallbackFamilies,
+  validateFallbackPolicyId,
   validateModelPatterns,
 } from '../../src/callers/validation.js';
 import { callerAuditData } from '../../src/callers/service.js';
@@ -48,6 +50,10 @@ describe('validateCallerInput（create 模式）', () => {
       maxConcurrency: 30,
       allowedCidrs: ['10.0.0.0/8', '192.168.1.1'],
       modelPatterns: ['agy-gemini-*', 'gpt-4o'],
+      // PAYG 兜底三字段缺省即关闭（默认零付费流量红线，add-payg-fallback-guard design §4.1）。
+      fallbackEnabled: false,
+      allowedFallbackFamilies: [],
+      fallbackPolicyId: null,
     });
   });
 
@@ -190,6 +196,167 @@ describe('validateCallerInput（update 模式）', () => {
   });
 });
 
+describe('validateCallerInput（PAYG 兜底三字段，add-payg-fallback-guard tasks 3.1）', () => {
+  const GRANT_TRIPLE = {
+    fallbackEnabled: true,
+    allowedFallbackFamilies: ['official-api'],
+    fallbackPolicyId: 'pol-team-1',
+  } as const;
+
+  it('create defaults the triple to disabled/empty/no policy（默认零付费流量）', () => {
+    const validated = validateCallerInput({ ...CREATE_BASE });
+    expect(validated.fallbackEnabled).toBe(false);
+    expect(validated.allowedFallbackFamilies).toEqual([]);
+    expect(validated.fallbackPolicyId).toBeNull();
+  });
+
+  it('create accepts an explicit grant triple and keeps it normalized', () => {
+    const validated = validateCallerInput({ ...CREATE_BASE, ...GRANT_TRIPLE });
+    expect(validated.fallbackEnabled).toBe(true);
+    expect(validated.allowedFallbackFamilies).toEqual(['official-api']);
+    expect(validated.fallbackPolicyId).toBe('pol-team-1');
+  });
+
+  it('create rejects fallbackEnabled=true without a non-empty family list or a policy', () => {
+    expectInvalid(() => validateCallerInput({ ...CREATE_BASE, fallbackEnabled: true }));
+    expectInvalid(() =>
+      validateCallerInput({ ...CREATE_BASE, fallbackEnabled: true, allowedFallbackFamilies: ['official-api'] })
+    );
+    expectInvalid(() =>
+      validateCallerInput({ ...CREATE_BASE, fallbackEnabled: true, fallbackPolicyId: 'pol-team-1' })
+    );
+    expectInvalid(() =>
+      validateCallerInput({
+        ...CREATE_BASE,
+        fallbackEnabled: true,
+        allowedFallbackFamilies: [],
+        fallbackPolicyId: 'pol-team-1',
+      })
+    );
+  });
+
+  it('create allows pre-provisioning families/policy while fallback stays disabled', () => {
+    const validated = validateCallerInput({
+      ...CREATE_BASE,
+      fallbackEnabled: false,
+      allowedFallbackFamilies: ['official-api'],
+      fallbackPolicyId: 'pol-team-1',
+    });
+    expect(validated.fallbackEnabled).toBe(false);
+    expect(validated.allowedFallbackFamilies).toEqual(['official-api']);
+    expect(validated.fallbackPolicyId).toBe('pol-team-1');
+  });
+
+  it('create accepts an explicit null policy id (未绑定)', () => {
+    expect(validateCallerInput({ ...CREATE_BASE, fallbackPolicyId: null }).fallbackPolicyId).toBeNull();
+  });
+
+  it.each([
+    'employee-bill', // 未知家族（FALLBACK_FAMILY_VALUES 只有 official-api）
+    'official api', // 空格
+    'OFFICIAL-API', // 大小写敏感
+    'official-api ', // 尾部空格
+    '',
+    42,
+    null,
+  ])('rejects family entry %j', (family) => {
+    expectInvalid(() => validateCallerInput({ ...CREATE_BASE, allowedFallbackFamilies: [family] }));
+  });
+
+  it('rejects a non-array families payload', () => {
+    expectInvalid(() => validateCallerInput({ ...CREATE_BASE, allowedFallbackFamilies: 'official-api' }));
+    expectInvalid(() => validateCallerInput({ ...CREATE_BASE, allowedFallbackFamilies: {} }));
+  });
+
+  it('rejects duplicate families', () => {
+    expectInvalid(() =>
+      validateCallerInput({ ...CREATE_BASE, allowedFallbackFamilies: ['official-api', 'official-api'] })
+    );
+  });
+
+  it('accepts policy ids across the ^pol-[a-z0-9-]{1,60}$ boundary', () => {
+    expect(validateCallerInput({ ...CREATE_BASE, fallbackPolicyId: 'pol-a' }).fallbackPolicyId).toBe('pol-a');
+    expect(validateCallerInput({ ...CREATE_BASE, fallbackPolicyId: `pol-${'a'.repeat(60)}` }).fallbackPolicyId).toBe(
+      `pol-${'a'.repeat(60)}`
+    );
+    expect(validateCallerInput({ ...CREATE_BASE, fallbackPolicyId: 'pol-team-01-x' }).fallbackPolicyId).toBe(
+      'pol-team-01-x'
+    );
+  });
+
+  it.each([
+    'policy-team', // 前缀不是 pol-
+    'pol', // 缺连字符
+    'POL-team', // 大写
+    'pol_team', // 下划线
+    'pol-', // pol- 后为空（{1,60} 下限）
+    `pol-${'a'.repeat(61)}`, // 超过 60 字符上限
+    'pol-team extra', // 空格
+    '', // 空串
+    42, // 非字符串
+  ])('rejects malformed fallbackPolicyId %j', (policyId) => {
+    expectInvalid(() => validateCallerInput({ ...CREATE_BASE, fallbackPolicyId: policyId }));
+  });
+
+  it('update accepts the triple partially and allows explicit clearing while disabled', () => {
+    expect(
+      validateCallerInput({ fallbackEnabled: false, allowedFallbackFamilies: [], fallbackPolicyId: null }, 'update')
+    ).toEqual({ fallbackEnabled: false, allowedFallbackFamilies: [], fallbackPolicyId: null });
+    expect(validateCallerInput({ fallbackPolicyId: 'pol-next-1' }, 'update')).toEqual({
+      fallbackPolicyId: 'pol-next-1',
+    });
+    expect(validateCallerInput({ allowedFallbackFamilies: ['official-api'] }, 'update')).toEqual({
+      allowedFallbackFamilies: ['official-api'],
+    });
+  });
+
+  it('update accepts enabling fallback only with the complete triple in the same patch', () => {
+    expect(
+      validateCallerInput(
+        { fallbackEnabled: true, allowedFallbackFamilies: ['official-api'], fallbackPolicyId: 'pol-team-1' },
+        'update'
+      )
+    ).toEqual({ ...GRANT_TRIPLE });
+  });
+
+  it('update rejects fallbackEnabled=true when families or policy are absent from the patch', () => {
+    expectInvalid(() => validateCallerInput({ fallbackEnabled: true }, 'update'));
+    expectInvalid(() => validateCallerInput({ fallbackEnabled: true, allowedFallbackFamilies: ['official-api'] }, 'update'));
+    expectInvalid(() => validateCallerInput({ fallbackEnabled: true, fallbackPolicyId: 'pol-team-1' }, 'update'));
+    expectInvalid(() =>
+      validateCallerInput(
+        { fallbackEnabled: true, allowedFallbackFamilies: [], fallbackPolicyId: 'pol-team-1' },
+        'update'
+      )
+    );
+  });
+
+  it('update still validates family entries and policy id shapes', () => {
+    expectInvalid(() => validateCallerInput({ allowedFallbackFamilies: ['employee-bill'] }, 'update'));
+    expectInvalid(() => validateCallerInput({ allowedFallbackFamilies: ['official-api', 'official-api'] }, 'update'));
+    expectInvalid(() => validateCallerInput({ fallbackPolicyId: 'policy-team' }, 'update'));
+    expectInvalid(() => validateCallerInput({ fallbackEnabled: 'yes' }, 'update'));
+  });
+});
+
+describe('validateFallbackFamilies / validateFallbackPolicyId（独立助手）', () => {
+  it('keeps the validated family list and rejects unknown or duplicate entries', () => {
+    expect(validateFallbackFamilies(['official-api'])).toEqual(['official-api']);
+    expect(validateFallbackFamilies([])).toEqual([]);
+    expectInvalid(() => validateFallbackFamilies(['channel2']));
+    expectInvalid(() => validateFallbackFamilies(['official-api', 'official-api']));
+    expectInvalid(() => validateFallbackFamilies('official-api'));
+  });
+
+  it('passes explicit null through and enforces the policy id shape', () => {
+    expect(validateFallbackPolicyId(null)).toBeNull();
+    expect(validateFallbackPolicyId('pol-abc-123')).toBe('pol-abc-123');
+    expectInvalid(() => validateFallbackPolicyId('pol-'));
+    expectInvalid(() => validateFallbackPolicyId(undefined));
+    expectInvalid(() => validateFallbackPolicyId(''));
+  });
+});
+
 describe('validateModelPatterns', () => {
   it('accepts exact names and trailing-star prefixes and returns the list', () => {
     expect(validateModelPatterns(['glm-5', 'glm-5*', 'gpt-4o'])).toEqual(['glm-5', 'glm-5*', 'gpt-4o']);
@@ -291,5 +458,20 @@ describe('callerAuditData（审计字段白名单）', () => {
       expect(serialized).not.toContain(forbidden);
     }
     expect(Object.keys(data).sort()).toEqual(['callerId', 'displayName'].sort());
+  });
+
+  it('carries the payg fallback grant triple into the snapshot when present', () => {
+    // 快照白名单显式登记三字段（service.ts CALLER_AUDIT_FIELDS），授权变更可审计追溯；
+    // 三字段均为布尔/字符串/字符串数组，无任何密钥语义。
+    const granted = {
+      ...record,
+      fallbackEnabled: true,
+      allowedFallbackFamilies: ['official-api'],
+      fallbackPolicyId: 'pol-team-1',
+    } as unknown as CallerRecord;
+    const data = callerAuditData(granted);
+    expect(data.fallbackEnabled).toBe(true);
+    expect(data.allowedFallbackFamilies).toEqual(['official-api']);
+    expect(data.fallbackPolicyId).toBe('pol-team-1');
   });
 });

@@ -1,0 +1,17 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [{ "functionCall": { "name": "get_weather", "args": { "city": "Paris", "unit": "celsius" } } }],
+        "role": "model"
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 45,
+    "candidatesTokenCount": 9,
+    "totalTokenCount": 54
+  }
+}

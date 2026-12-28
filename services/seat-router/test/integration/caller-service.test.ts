@@ -486,4 +486,117 @@ describe('CallerService', () => {
       expectNoLeak(row, [key.secret, expectedHash]);
     }
   });
+
+  describe('PAYG 兜底三字段贯穿（add-payg-fallback-guard tasks 3.1）', () => {
+    it('creates with library defaults, persists false/[]/null and audits them in after', async () => {
+      const created: CallerRecord = await service.createCaller(ADMIN, {
+        ...CREATE_BASE,
+        callerId: 'payg-default',
+      });
+
+      expect(created.fallbackEnabled).toBe(false);
+      expect(created.allowedFallbackFamilies).toEqual([]);
+      expect(created.fallbackPolicyId).toBeNull();
+
+      const reloaded = await callers.findById('payg-default');
+      expect(reloaded).toMatchObject({
+        fallbackEnabled: false,
+        allowedFallbackFamilies: [],
+        fallbackPolicyId: null,
+      });
+
+      const rows = await auditRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.afterData).toMatchObject({
+        fallbackEnabled: false,
+        allowedFallbackFamilies: [],
+        fallbackPolicyId: null,
+      });
+    });
+
+    it('creates with an explicit grant triple and persists all three fields', async () => {
+      const created = await service.createCaller(ADMIN, {
+        ...CREATE_BASE,
+        callerId: 'payg-grant',
+        fallbackEnabled: true,
+        allowedFallbackFamilies: ['official-api'],
+        fallbackPolicyId: 'pol-team-1',
+      });
+
+      expect(created.fallbackEnabled).toBe(true);
+      expect(created.allowedFallbackFamilies).toEqual(['official-api']);
+      expect(created.fallbackPolicyId).toBe('pol-team-1');
+      expect((await callers.findById('payg-grant'))).toMatchObject({
+        fallbackEnabled: true,
+        allowedFallbackFamilies: ['official-api'],
+        fallbackPolicyId: 'pol-team-1',
+      });
+
+      const rows = await auditRows();
+      expect(rows[0]?.afterData).toMatchObject({
+        fallbackEnabled: true,
+        allowedFallbackFamilies: ['official-api'],
+        fallbackPolicyId: 'pol-team-1',
+      });
+    });
+
+    it('audits the grant flip with old and new values in before/after', async () => {
+      await service.createCaller(ADMIN, { ...CREATE_BASE, callerId: 'payg-toggle' });
+      const updated = await service.updateCaller(ADMIN, 'payg-toggle', {
+        fallbackEnabled: true,
+        allowedFallbackFamilies: ['official-api'],
+        fallbackPolicyId: 'pol-team-1',
+      });
+
+      expect(updated.fallbackEnabled).toBe(true);
+      const rows = await auditRows();
+      expect(rows).toHaveLength(2);
+      expect(rows[1]).toMatchObject({ action: 'caller.update', callerId: 'payg-toggle' });
+      expect(rows[1]?.beforeData).toMatchObject({
+        fallbackEnabled: false,
+        allowedFallbackFamilies: [],
+        fallbackPolicyId: null,
+      });
+      expect(rows[1]?.afterData).toMatchObject({
+        fallbackEnabled: true,
+        allowedFallbackFamilies: ['official-api'],
+        fallbackPolicyId: 'pol-team-1',
+      });
+    });
+
+    it('clears the policy binding with explicit null and audits the transition（停用兜底清空）', async () => {
+      await service.createCaller(ADMIN, {
+        ...CREATE_BASE,
+        callerId: 'payg-clear',
+        fallbackEnabled: true,
+        allowedFallbackFamilies: ['official-api'],
+        fallbackPolicyId: 'pol-team-1',
+      });
+      const updated = await service.updateCaller(ADMIN, 'payg-clear', {
+        fallbackEnabled: false,
+        allowedFallbackFamilies: [],
+        fallbackPolicyId: null,
+      });
+
+      expect(updated.fallbackPolicyId).toBeNull();
+      expect(updated.allowedFallbackFamilies).toEqual([]);
+      expect((await callers.findById('payg-clear'))).toMatchObject({
+        fallbackEnabled: false,
+        allowedFallbackFamilies: [],
+        fallbackPolicyId: null,
+      });
+
+      const rows = await auditRows();
+      expect(rows[1]?.beforeData).toMatchObject({
+        fallbackEnabled: true,
+        allowedFallbackFamilies: ['official-api'],
+        fallbackPolicyId: 'pol-team-1',
+      });
+      expect(rows[1]?.afterData).toMatchObject({
+        fallbackEnabled: false,
+        allowedFallbackFamilies: [],
+        fallbackPolicyId: null,
+      });
+    });
+  });
 });

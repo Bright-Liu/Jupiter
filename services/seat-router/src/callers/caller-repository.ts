@@ -12,6 +12,10 @@ export interface CallerRecord {
   rpmLimit: number;
   maxConcurrency: number;
   allowedCidrs: string[];
+  /** PAYG 兜底显式授权三字段（add-payg-fallback-guard design.md §4.2），默认 false/[]/null。 */
+  fallbackEnabled: boolean;
+  allowedFallbackFamilies: string[];
+  fallbackPolicyId: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -24,6 +28,10 @@ export interface CallerCreateInput {
   rpmLimit: number;
   maxConcurrency: number;
   allowedCidrs: string[];
+  /** 兜底授权由校验层填默认值（false/[]/null）后传入，仓库层不做语义加工。 */
+  fallbackEnabled: boolean;
+  allowedFallbackFamilies: string[];
+  fallbackPolicyId: string | null;
 }
 
 /** update 允许修改的字段；caller_id 不可改，物理删除不存在（design.md：一期只停用）。 */
@@ -34,6 +42,10 @@ export interface CallerPatch {
   rpmLimit?: number;
   maxConcurrency?: number;
   allowedCidrs?: string[];
+  fallbackEnabled?: boolean;
+  allowedFallbackFamilies?: string[];
+  /** 显式传 null 即清空绑定（SQL NULL），fallbackEnabled=false 时的合法操作。 */
+  fallbackPolicyId?: string | null;
 }
 
 /** caller_models 的一行授权。 */
@@ -51,6 +63,9 @@ const CALLER_PATCH_COLUMNS = {
   rpmLimit: 'rpm_limit',
   maxConcurrency: 'max_concurrency',
   allowedCidrs: 'allowed_cidrs',
+  fallbackEnabled: 'fallback_enabled',
+  allowedFallbackFamilies: 'allowed_fallback_families',
+  fallbackPolicyId: 'fallback_policy_id',
 } as const;
 
 export type CallerPatchAssignment = readonly [column: string, value: unknown];
@@ -59,6 +74,8 @@ export type CallerPatchAssignment = readonly [column: string, value: unknown];
  * 校验 update patch 并产出 (列名, 参数值) 列表。
  * 非白名单字段（含自有 __proto__ 等键）与空 patch 都抛错；列名全部来自固定映射，
  * 值交给 $n 参数占位，绝不拼接进 SQL 文本。
+ * 值为 null（如显式清空 fallback_policy_id）时原样入列：Object.entries 保留 null，
+ * UPDATE 生成 `fallback_policy_id = $n` 并绑定 SQL NULL，即「显式置空」语义。
  */
 export function callerPatchAssignments(patch: CallerPatch): CallerPatchAssignment[] {
   const assignments: CallerPatchAssignment[] = [];
@@ -78,7 +95,8 @@ export function callerPatchAssignments(patch: CallerPatch): CallerPatchAssignmen
 }
 
 const CALLER_COLUMNS =
-  'caller_id, display_name, owner, status, rpm_limit, max_concurrency, allowed_cidrs, created_at, updated_at';
+  'caller_id, display_name, owner, status, rpm_limit, max_concurrency, allowed_cidrs, ' +
+  'fallback_enabled, allowed_fallback_families, fallback_policy_id, created_at, updated_at';
 
 interface CallerRow {
   caller_id: string;
@@ -88,6 +106,9 @@ interface CallerRow {
   rpm_limit: number;
   max_concurrency: number;
   allowed_cidrs: string[];
+  fallback_enabled: boolean;
+  allowed_fallback_families: string[];
+  fallback_policy_id: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -108,6 +129,9 @@ function toCaller(row: CallerRow): CallerRecord {
     rpmLimit: row.rpm_limit,
     maxConcurrency: row.max_concurrency,
     allowedCidrs: row.allowed_cidrs,
+    fallbackEnabled: row.fallback_enabled,
+    allowedFallbackFamilies: row.allowed_fallback_families,
+    fallbackPolicyId: row.fallback_policy_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -128,8 +152,9 @@ export class CallerRepository {
 
   async create(input: CallerCreateInput): Promise<CallerRecord> {
     const result = await this.pool.query<CallerRow>(
-      `INSERT INTO callers (caller_id, display_name, owner, status, rpm_limit, max_concurrency, allowed_cidrs)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO callers (caller_id, display_name, owner, status, rpm_limit, max_concurrency, allowed_cidrs,
+                            fallback_enabled, allowed_fallback_families, fallback_policy_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        RETURNING ${CALLER_COLUMNS}`,
       [
         input.callerId,
@@ -139,6 +164,9 @@ export class CallerRepository {
         input.rpmLimit,
         input.maxConcurrency,
         input.allowedCidrs,
+        input.fallbackEnabled,
+        input.allowedFallbackFamilies,
+        input.fallbackPolicyId,
       ]
     );
     const row = result.rows[0];

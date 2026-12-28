@@ -52,6 +52,29 @@ data:
   SCHEDULING_EVENT_RETENTION_DAYS: "90"
   SCHEDULING_EVENT_PRUNE_INTERVAL_MS: "86400000"
   SCHEDULING_EVENT_PRUNE_BATCH_SIZE: "1000"
+  # ---- PAYG 付费兜底（add-payg-fallback-guard）----
+  # PAYG = Pay As You Go（按量付费）。以下是官方 API 兜底的部署期缺省值；
+  # 运行期真正的开关在 DB（payg_settings.enabled），这里只是启动缺省与总闸。
+  # 总闸默认 false：默认部署对任何 Google 付费端点零请求（验收红线）。
+  PAYG_FALLBACK_ENABLED: "false"
+  # 官方 provider 二选一：gemini-dev（Gemini Developer API，API key 鉴权）或
+  # vertex（Vertex AI，服务账号 JSON 鉴权）。一期默认 gemini-dev；
+  # 换 vertex 时同时放开下方 VERTEX_PROJECT/VERTEX_LOCATION 两键。
+  PAYG_PROVIDER: "gemini-dev"
+  # 付费上游单次调用超时（毫秒）。必须小于上游/调用方超时预算
+  # （DISPATCH_ROUND_TIMEOUT_MS=90000，此处 60000 留足余量）。
+  PAYG_UPSTREAM_TIMEOUT_MS: "60000"
+  # 仅 PAYG_PROVIDER=vertex 时放开（项目与区域是标识不是凭据，可放 ConfigMap）：
+  # VERTEX_PROJECT: "<VERTEX_PROJECT>"
+  # VERTEX_LOCATION: "us-central1"
+  # ---- 出海代理（PAYG 上游经海外代理访问 googleapis.com）----
+  # Node 22.21+ 的全局 fetch 读取 NODE_USE_ENV_PROXY。已核对运行镜像基线：
+  # seat-router 与 assistant-adapter 的 Dockerfile 固定同一个 node:22-slim
+  # digest（sha256:c88745c…），2026-12-27 九江实测该基线 Pod 内 Node 为 22.24
+  # （deploy/k8s/README.md 验证状态节），≥22.21，代理变量生效。
+  NODE_USE_ENV_PROXY: "1"
+  # 集群内地址（PG/Redis/seat-agent/健康探测）必须直连，不绕代理。
+  NO_PROXY: "localhost,127.0.0.1,::1,.svc,.cluster.local"
 ---
 apiVersion: v1
 kind: Secret
@@ -76,6 +99,19 @@ stringData:
   # seat-agent 服务间 Bearer 令牌；与 seat-agent-secret 的 agent-service-token 同值。
   # 禁止提交真实值。
   SEAT_AGENT_SERVICE_TOKEN: "<SEAT_AGENT_SERVICE_TOKEN>"
+  # PAYG 官方 API 凭据占位（add-payg-fallback-guard）。真值绝不入库：只由用户在
+  # GCP 控制台创建后填进集群 Secret，仓库/日志/审计/台账不出现明文。二选一由
+  # PAYG_PROVIDER 决定——gemini-dev 用 GEMINI_API_KEY，vertex 用 VERTEX_SA_JSON；
+  # 两个占位键都保留，未用的一键留占位符不填真值即可。
+  # 生成与轮换步骤见 deploy/k8s/README.md 替换清单与 docs/auth-and-billing.md
+  # 「PAYG 付费兜底 runbook」节。
+  GEMINI_API_KEY: "<GEMINI_API_KEY>"
+  VERTEX_SA_JSON: "<VERTEX_SA_JSON>"
+  # 出海代理地址（PAYG 上游用）。与 assistant-adapter-secret 的 HTTPS_PROXY 同键
+  # 同值（九江现场为公司海外 Squid）；集群内地址必须已在 NO_PROXY。固化为集群内
+  # egress-proxy 隧道后，按 assistant-adapter 模式把 Deployment env 来源改到
+  # ConfigMap 并保留本键回滚（见 README「egress 加固 runbook」节）。
+  HTTPS_PROXY: "<HTTPS_PROXY>"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -160,6 +196,58 @@ spec:
                 configMapKeyRef:
                   name: seat-router-config
                   key: DISPATCH_ROUND_TIMEOUT_MS
+            # ---- PAYG 付费兜底（add-payg-fallback-guard）----
+            # 运行期真正的开关在 DB（payg_settings.enabled）；ConfigMap 缺省 false
+            # 只是启动缺省。凭据两个键都标 optional: true：未启用 PAYG 的现场可
+            # 整段删除 Secret 键，env 缺失即「凭据未配置」，provider 不装配、兜底
+            # fail-closed（默认部署零付费流量，验收红线）；开关为 false 时即使
+            # 占位符未替换也无任何上游请求。
+            - name: PAYG_FALLBACK_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: PAYG_FALLBACK_ENABLED
+            - name: PAYG_PROVIDER
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: PAYG_PROVIDER
+            - name: PAYG_UPSTREAM_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: PAYG_UPSTREAM_TIMEOUT_MS
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: seat-router-secret
+                  key: GEMINI_API_KEY
+                  optional: true
+            - name: VERTEX_SA_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: seat-router-secret
+                  key: VERTEX_SA_JSON
+                  optional: true
+            # ---- 出海代理（PAYG 上游访问 googleapis.com）----
+            # HTTPS_PROXY 同样 optional：不启用 PAYG 的现场可删除该键与 ConfigMap
+            # 的代理两键，退回无代理形态。
+            - name: NODE_USE_ENV_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: NODE_USE_ENV_PROXY
+            - name: NO_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: NO_PROXY
+            - name: HTTPS_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: seat-router-secret
+                  key: HTTPS_PROXY
+                  optional: true
             # 本副本标识（Downward API Pod 名）：DispatchService 写身份状态 busy 的 pod 值。
             - name: POD_ID
               valueFrom:

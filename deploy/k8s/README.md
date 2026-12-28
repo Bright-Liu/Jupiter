@@ -127,6 +127,12 @@ kubectl run pg-check -n <NAMESPACE> --rm -it --restart=Never \
    `PING`，不含迁移状态检查（shared/admission/src/health/routes.ts），探针
    挡不住「库通了但表还没建」的实例——所以顺序必须是「迁移 Job 成功 → 再
    apply Deployment」，不能反过来。
+4. PAYG 迁移（add-payg-fallback-guard）：迁移集含
+   `20261228000004_payg_fallback.js`（`callers` 表加 fallback 三列，新建
+   `payg_settings`/`payg_fallback_policies` 两表，默认 enabled=false）。
+   顺序同上：先 migrate Job 成功、再 rollout Deployment——PAYG 表先于新镜像
+   就位，旧镜像不读新列不受影响；反过来会出现新镜像查不到 `payg_settings`
+   的窗口（兜底配置读取失败按 fail closed 处理，但不应让它发生）。
 
 seat-ledger 不需要 Job：`startLedgerServer` 启动时自动跑迁移。代价是
 Deployment 必须维持 1 副本（多副本并发迁移未验证，模板注释已标注）。
@@ -506,6 +512,9 @@ rclone lsf s3:jupiter-identities/
 | `<GE_PROJECT_ID>` / `<GE_APP_ID>` | assistant-adapter.yaml | GE 项目与引擎 ID，属标识不是凭据；取值来源见 Virgo 号池设计的 GE 准备流程 |
 | `<GE_BEARER_TOKEN>` | assistant-adapter.yaml | GE 上游 Bearer 令牌，约 1 小时过期；续期步骤见「验证状态」节的试点限制；禁止入库 |
 | `<PROXY_USER>` / `<PROXY_PASSWORD>` / `<PROXY_HOST>` / `<PROXY_PORT>` | assistant-adapter.yaml | 出海 HTTP 代理的账号与地址；九江现场复用公司海外 Squid，凭证禁止入库。adapter 已切换集群内代理（harden-egress-network），本行仅回滚保留，勿删；清理归 tasks 3.6 |
+| `<GEMINI_API_KEY>` | seat-router.yaml | PAYG 付费兜底的官方 API 凭据（Gemini Developer API key）。用户本人在 Google 控制台创建（限制可用 API、项目与引用方，见 docs/auth-and-billing.md「PAYG 付费兜底 runbook」），只填进集群 Secret，真值绝不入库。轮换 = 控制台新建 key → 替换 Secret → `rollout restart deploy/seat-router` → 吊销旧 key。注意与 seat-agent.yaml 的 `<GEMINI_API_KEY_IF_USED>`（agy 授权占位）是两个不同键，互不相干 |
+| `<VERTEX_SA_JSON>` | seat-router.yaml | PAYG 付费兜底的官方 API 凭据（Vertex AI 服务账号 JSON 全文）。仅 `PAYG_PROVIDER: "vertex"` 时填真值，最小 IAM 角色（`roles/aiplatform.user`）；创建、轮换与吊销同上 runbook。gemini-dev 模式下保留占位符即可 |
+| `<HTTPS_PROXY>` | seat-router.yaml | PAYG 上游出海代理地址（URL 形态）。九江现场取公司海外 Squid，与 assistant-adapter-secret 的 `HTTPS_PROXY` 同值；凭证禁止入库。harden-egress-network 集群内隧道固化后，本键仅作回滚保留（同 adapter 的回滚模式）；不启用 PAYG 的现场可整段删除该键 |
 | `<SSH_PRIVATE_KEY_PLACEHOLDER>` | egress-tunnel.yaml | egress-tunnel SSH 私钥（ed25519，无 passphrase）。`deploy/egress-tunnel/gen-ssh-key.sh` 生成到 0700 临时目录，用 `kubectl create secret generic egress-tunnel-ssh --from-file=ssh-privatekey=<tmpdir>/...` 注入、不落渲染件；私钥严禁入库/入 openspec/入 Virgo/入记忆 |
 | `<SERVER_HOST_KEY_LINE>` | egress-tunnel.yaml | 出海服务器主机公钥 known_hosts 行：经跳转链路 `ssh-keyscan -p 22 43.163.112.48` 或在服务器读 `/etc/ssh/ssh_host_ed25519_key.pub`，指纹经第二通道核对后填入；主机公钥不是机密，可入 ConfigMap |
 | `<SQUID_LOOPBACK_PORT>` | egress-tunnel.yaml | 服务器环回 Squid 免认证端口：草案 1088，tasks 1.2 核对后填实——1087 已对环回免认证则复用 1087（同步改 authorized_keys 受限行 permitopen 与 Deployment args 的 -L 目标端口） |

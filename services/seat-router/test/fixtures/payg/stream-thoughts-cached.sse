@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"parts":[{"text":"Thinking"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":3,"thoughtsTokenCount":17,"cachedContentTokenCount":40,"totalTokenCount":160}}
+
+data: {"candidates":[{"content":{"parts":[{"text":" done."}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":30,"thoughtsTokenCount":17,"cachedContentTokenCount":40,"totalTokenCount":187}}
+

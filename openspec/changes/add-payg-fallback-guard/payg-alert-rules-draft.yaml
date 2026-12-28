@@ -1,0 +1,67 @@
+# PAYG 告警规则草案（add-payg-fallback-guard 任务 4.6 交付物）。
+#
+# 归属：本文件是草案，交付 add-observability-stack change 合并；本 change 不创建
+# deploy/monitoring 目录，不 apply 本文件。规则文件随监控 change 落库后由此处删除
+# 或标记已被采用。
+# 指标口径：四个指标名与 shared/contracts/src/metrics.ts 的 METRIC_CATALOG
+# 登记一致（jupiter_payg_enabled、jupiter_payg_budget_usage_ratio、
+# jupiter_payg_alerts_total、jupiter_payg_kill_switch）；
+# 标签值只用 policy_id、period(day|month) 与有界枚举。
+# 级别词汇：沿用 design 8.3 与控制台告警清单的 crit/high/warn 三级
+# （web/console/src/pages/alerts/data.ts）。
+# 阈值冻结：80%（policy.alert_threshold_pct 缺省）、10 分钟持续、5 分钟 increase 窗口。
+# 术语：PAYG = Pay As You Go（按量付费）；kill switch = 紧急全停标志，置位后
+# 所有副本立即拒绝新的付费调用。
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: jupiter-payg-alerts
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+    # Prometheus Operator 按实际部署的 ruleSelector 收取，归 add-observability-stack 调整。
+spec:
+  groups:
+    - name: jupiter-payg
+      rules:
+        # 显式批准后的开启属预期；告警保留为提醒与审计信号（design 8.3）。
+        - alert: PAYGSwitchEnabled
+          expr: jupiter_payg_enabled == 1
+          for: 10m
+          labels:
+            severity: high
+          annotations:
+            summary: PAYG 付费兜底开关处于打开状态已持续 10 分钟
+            action: >-
+              核对书面批准与预算（docs/auth-and-billing.md PAYG runbook 第 4 节）；
+              无批准记录立即关闭
+        # 预算用量比达到 80%：提醒先行，硬停在 100%。
+        - alert: PAYGBudgetNearLimit
+          expr: jupiter_payg_budget_usage_ratio >= 0.8
+          labels:
+            severity: warn
+          annotations:
+            summary: >-
+              PAYG 预算用量比达 80%
+              （policy_id={{ $labels.policy_id }} period={{ $labels.period }}）
+            action: 核查当日消耗来源；必要时调额或提前置 kill switch
+        # 硬停即 100% 后预算拒绝开始发生；复用 hard_stop 告警计数，5 分钟窗口。
+        - alert: PAYGBudgetHardStopped
+          expr: increase(jupiter_payg_alerts_total{type="hard_stop"}[5m]) > 0
+          labels:
+            severity: crit
+          annotations:
+            summary: PAYG 预算触顶，出现按量调用被硬停拒绝
+            action: >-
+              检查消耗/调额/kill switch
+              （docs/auth-and-billing.md PAYG runbook 第 5、7 节）
+        # kill switch 置位：crit。应急置位（如预算异常人工全停）同样触发，用于确认有人跟进。
+        - alert: PAYGKillSwitchSet
+          expr: jupiter_payg_kill_switch == 1
+          labels:
+            severity: crit
+          annotations:
+            summary: PAYG kill switch 处于置位状态，付费兜底全停
+            action: >-
+              核实置位原因与审计
+              （GET /admin/v1/audit?action=payg_kill_switch_set）；确认后人工解除
