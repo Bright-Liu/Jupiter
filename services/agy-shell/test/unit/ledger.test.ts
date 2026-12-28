@@ -412,3 +412,29 @@ test('e) createLogSink：每条日志带 ledger_event_local 事件名与 persist
     expect(parsed.persisted).toBe(false);
   }
 });
+
+// add-multimodal-image-input tasks 2.6：modality_counts 进 end 事件映射（strict 校验）。
+test('b2) toChannel2FinishItem：modality_counts 携带进 result 且过 strict 校验', () => {
+  const event = successEndEvent({
+    usage: { status: 'ok', normalized: {
+      prompt_tokens: 120, candidates_tokens: 50, thoughts_tokens: 10, cached_tokens: 20, total_tokens: 180, quotatype: 'arjuna',
+    }, raw: { inputTokens: 100, outputTokens: 50, thoughtTokens: 10, cachedReadTokens: 20, totalTokens: 180 } },
+    modalityCounts: { images: 2, image_format_buckets: { png: 2 }, image_size_buckets: { lt_100k: 2 } },
+  });
+  const item = toChannel2FinishItem(event, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null });
+  expect(channel2FinishItemSchema.safeParse(item).success).toBe(true);
+  expect(item.result.modality_counts).toEqual({
+    images: 2,
+    image_format_buckets: { png: 2 },
+    image_size_buckets: { lt_100k: 2 },
+  });
+  // 隐私红线：条目不含 base64/URL。
+  expect(JSON.stringify(item)).not.toContain('base64');
+  expect(JSON.stringify(item)).not.toContain('http');
+});
+
+test('b3) toChannel2FinishItem：无 modalityCounts 时字段缺席（旧事件兼容）', () => {
+  const event = successEndEvent({ usage: { status: 'ok' } });
+  const item = toChannel2FinishItem(event, { callerId: 'seat-agent', scope: 'local', pod: null, slot: null });
+  expect(item.result.modality_counts).toBeUndefined();
+});

@@ -31,6 +31,7 @@ import {
   type Channel2FinishItem,
 } from '@jupiter/contracts';
 import type { StartAttemptInput } from '@jupiter/ledger-client';
+import type { ModalityCounts } from '@jupiter/contracts';
 import type { NormalizedUsage } from './usage.js';
 import type { Logger } from './logger.js';
 
@@ -57,6 +58,12 @@ export interface AgyRuntimeEvent {
   finishedAt: string;
   usageMissingReason?: string;
   usageSource: 'final' | 'intermediate';
+  /**
+   * 多模态输入计量（add-multimodal-image-input tasks 2.6，design D7）：
+   * 只存图片数与格式/大小桶（契约 ModalityCounts 形态），绝不存 URL/base64/提示正文。
+   * end 事件语义生效；start 事件不携带。
+   */
+  modalityCounts?: ModalityCounts;
 }
 
 export interface LedgerSink {
@@ -204,6 +211,7 @@ export function toChannel2FinishItem(event: AgyRuntimeEvent, ctx: LedgerCallCont
       attempt_no: 1,
       first_chunk_ms: event.firstChunkMs ?? null,
       total_ms: event.totalMs ?? null,
+      ...(event.modalityCounts !== undefined ? { modality_counts: event.modalityCounts } : {}),
     },
     time: {
       received_at: event.receivedAt,

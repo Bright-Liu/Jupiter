@@ -9,6 +9,11 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import {
+  imageFormatBucketOf,
+  imageSizeBucketOf,
+  type ModalityCounts,
+} from '@jupiter/contracts';
 import type {
   ContentBlock,
   GenerateOptions,
@@ -226,6 +231,45 @@ export function validateImageInputs(
     }
   }
   return null;
+}
+
+/**
+ * 台账 modality_counts 构造（add-multimodal-image-input tasks 2.6，design D7）：
+ * 遍历请求 user 消息的 image_url parts，按 MIME/解码字节落桶。只产生计数，
+ * 不携带 URL/base64/提示正文；无图返回 undefined（end 事件不写字段）。
+ * 调用前提：validateImageInputs 已通过（全部 part 合法）。
+ */
+export function buildRequestModalityCounts(req: ChatCompletionRequest): RequestModalityStats | undefined {
+  const counts: Omit<RequestModalityStats, 'perImage'> = {
+    images: 0,
+    image_format_buckets: {} as Record<string, number>,
+    image_size_buckets: {} as Record<string, number>,
+  };
+  const perImage: Array<{ format: string; sizeBucket: string }> = [];
+  let seen = 0;
+  for (const message of req.messages) {
+    if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type !== 'image_url') continue;
+      const verdict = validateImageUrlPart(part);
+      if (verdict instanceof ImageInputError) continue;
+      seen += 1;
+      counts.images += 1;
+      const format = imageFormatBucketOf(verdict.mime);
+      counts.image_format_buckets[format] = (counts.image_format_buckets[format] ?? 0) + 1;
+      const size = imageSizeBucketOf(Math.floor((verdict.base64.length * 3) / 4));
+      counts.image_size_buckets[size] = (counts.image_size_buckets[size] ?? 0) + 1;
+      perImage.push({ format, sizeBucket: size });
+    }
+  }
+  return seen > 0
+    ? { ...counts, perImage }
+    : undefined;
+}
+
+/** 请求级计量：聚合桶（进台账）+ 逐张 (format,size) 对（进指标标签）。 */
+export interface RequestModalityStats extends ModalityCounts {
+  perImage: ReadonlyArray<{ format: string; sizeBucket: string }>;
 }
 
 /** 把合法的 image_url part 合成为 vendor 图像块，并把 base64 登记进 imageStore。 */

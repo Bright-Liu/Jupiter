@@ -58,6 +58,7 @@ import {
   streamTurnAsSse,
   buildAssistantMessage,
   validateImageInputs,
+  buildRequestModalityCounts,
   type ChatCompletionRequest,
   type ImageByteStore,
   type SessionStore,
@@ -294,6 +295,8 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
         return;
       }
     }
+    // modality_counts（tasks 2.6）：校验全过后按请求构造一次，end 事件与指标共用。
+    const requestModalityCounts = buildRequestModalityCounts(parsed);
 
     try {
       breaker.check();
@@ -392,6 +395,20 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
         usageMissingReason = turnUsage.reason ?? 'unknown';
         metrics.counter('jupiter_agy_usage_missing_total');
       }
+      // 多模态逐张计数（add-multimodal-image-input tasks 2.6，design D7）：
+      // label 全部来自有界枚举（channel/format/size_bucket/result/reason），
+      // 拒绝路径的计数由校验分支自行以 result=rejected + reason 记录。
+      if (requestModalityCounts !== undefined) {
+        for (const image of requestModalityCounts.perImage) {
+          metrics.counter('jupiter_multimodal_images_total', {
+            channel: 'channel2',
+            format: image.format,
+            size_bucket: image.sizeBucket,
+            result: 'accepted',
+            reason: 'none',
+          });
+        }
+      }
       // Task 6 台账 end 事件：usage 原样传（含 raw），sink 写入边界统一剥离；
       // usageSource 按 OpenAI finish 形态判定——tool_calls 收尾（ACP 挂起）为 vendor
       // 中间步估算，标 'intermediate'，stop/length/error 终局标 'final'（审查裁决 2）。
@@ -410,6 +427,7 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
         firstChunkMs,
         totalMs: event.totalMs,
         ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
+        ...(requestModalityCounts !== undefined ? { modalityCounts: requestModalityCounts } : {}),
         receivedAt: receivedAtIso,
         startedAt: new Date(round.startedAt).toISOString(),
         finishedAt: finishedAtIso,
