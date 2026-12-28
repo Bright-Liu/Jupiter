@@ -25,7 +25,11 @@ const REDACTED = '[REDACTED]';
  * - `X-Goog-User-Project: <v>`：GCP 计费项目号请求头，兼容 JSON 里的引号写法；
  * - `AIza` 前缀 30 位以上：Google API Key；
  * - `refresh_token` 赋值形（`=` 或 JSON `:` 接值）：OAuth 刷新令牌；
- * - `projects/<纯数字>`：资源名内的 GCP 数字项目号（`proj-1` 等非纯数字不受影响）。
+ * - `client_secret` / `access_token` 赋值形：token 端点请求体与 Google 响应/错误体
+ *   （add-ge-credential-refresh tasks 1.4）；
+ * - `projects/<纯数字>`：资源名内的 GCP 数字项目号（`proj-1` 等非纯数字不受影响）；
+ * - 裸形态兜底：`GOCSPX-` 开头的 client secret 与 `1//0` 开头的刷新令牌
+ *   （无赋值前缀、错误描述或日志回显时命中；放最后，先让赋值模式归并）。
  */
 const LINE_PATTERNS: readonly RegExp[] = [
   /authorization\s*:\s*bearer\s+[A-Za-z0-9\-._~+/=]+/gi,
@@ -35,7 +39,12 @@ const LINE_PATTERNS: readonly RegExp[] = [
   /x-goog-user-project["']?\s*:\s*["']?[A-Za-z0-9._\-]+/gi,
   /AIza[0-9A-Za-z_-]{30,}/g,
   /refresh_token["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]+/gi,
+  /client_secret["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]+/gi,
+  /access_token["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]+/gi,
   /projects\/[0-9]+/gi,
+  // 裸形态最小长度：GOCSPX- 后 8 位、1//0 后 10 位——短值不替换，避免误伤普通词句。
+  /\bGOCSPX-[A-Za-z0-9_\-]{8,}/g,
+  /\b1\/\/0[A-Za-z0-9._~+/=-]{10,}/g,
 ];
 
 /**

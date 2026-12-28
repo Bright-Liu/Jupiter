@@ -163,3 +163,94 @@ describe('redactText', () => {
     expect(redactText(text)).toBe(text);
   });
 });
+
+/**
+ * GE OAuth 凭据脱敏（add-ge-credential-refresh tasks 1.4）。
+ * 口径：先补失败测试再扩展 src/redact.ts；覆盖 client_secret 表单/JSON 赋值、
+ * token 端点完整表单体、嵌套 JSON、非 ya29 形态 access_token 赋值、Google
+ * 错误描述回显的裸令牌形态（1//0 开头刷新令牌与 GOCSPX- 客户端密钥）。
+ * 夹具全部为合成假值，不含任何真实凭据片段。
+ */
+describe('redactText GE OAuth 凭据形态（tasks 1.4）', () => {
+  const fakeSecret = 'GOCSPX-synthetic0123456789';
+  const fakeRefresh = '1//0synthetic-refresh-token-abc';
+  const fakeAccess = 'f.synthetic-access-token-123';
+
+  it('client_secret 表单赋值（= 写法）被替换，client_id 等非密字段保留', () => {
+    const out = redactText(
+      `token request client_id=123456.apps.googleusercontent.com&client_secret=${fakeSecret}&grant_type=refresh_token`,
+    );
+
+    expect(out).not.toContain(fakeSecret);
+    expect(out).toContain('[REDACTED]');
+    expect(out).toContain('client_id=123456.apps.googleusercontent.com');
+    expect(out).toContain('grant_type=refresh_token');
+  });
+
+  it('client_secret JSON 冒号赋值被替换（含引号包裹值）', () => {
+    const out = redactText(`{"error":"config","client_secret": "${fakeSecret}"}`);
+
+    expect(out).not.toContain(fakeSecret);
+    expect(out).toContain('[REDACTED]');
+  });
+
+  it('嵌套 JSON 内的 client_secret 与 refresh_token 逐层被替换', () => {
+    const out = redactText(
+      `{"credentials":{"client_secret":"${fakeSecret}","refresh_token":"${fakeRefresh}"}}`,
+    );
+
+    expect(out).not.toContain(fakeSecret);
+    expect(out).not.toContain(fakeRefresh);
+    expect(out.match(/\[REDACTED\]/g)).toHaveLength(2);
+  });
+
+  it('token 端点完整表单体：凭据片段全部消失，键名与非密字段保留', () => {
+    const body = `grant_type=refresh_token&client_id=123456.apps.googleusercontent.com&client_secret=${fakeSecret}&refresh_token=${fakeRefresh}`;
+    const out = redactText(`POST ${'https://oauth2.googleapis.com/token'} body ${body}`);
+
+    expect(out).not.toContain(fakeSecret);
+    expect(out).not.toContain(fakeRefresh);
+    expect(out).toContain('grant_type=refresh_token&client_id=');
+    expect(out).not.toContain('ya29.');
+  });
+
+  it('access_token JSON 赋值（非 ya29 前缀形态）被替换', () => {
+    const out = redactText(`{"access_token":"${fakeAccess}","expires_in":3600}`);
+
+    expect(out).not.toContain(fakeAccess);
+    expect(out).toContain('[REDACTED]');
+    expect(out).toContain('"expires_in"');
+  });
+
+  it('错误描述裸露的 1//0 开头刷新令牌形态被替换', () => {
+    const out = redactText(`invalid grant for token ${fakeRefresh} (audience mismatch)`);
+
+    expect(out).not.toContain(fakeRefresh);
+    expect(out).toContain('[REDACTED]');
+    expect(out).toContain('audience mismatch');
+  });
+
+  it('裸露的 GOCSPX- 客户端密钥形态被替换', () => {
+    const out = redactText(`config dump contains ${fakeSecret} end`);
+
+    expect(out).not.toContain(fakeSecret);
+    expect(out).toContain('[REDACTED]');
+    expect(out).toContain('config dump contains');
+    expect(out).toContain('end');
+  });
+
+  it('短值不误伤：1//0 后不足 10 位与 GOCSPX- 后不足 8 位原样保留', () => {
+    const text = 'ratio 1//0a and marker GOCSPX-x kept';
+
+    expect(redactText(text)).toBe(text);
+  });
+
+  it('ya29. 与既有 refresh_token 赋值正则仍覆盖 Google 标准样例（回归）', () => {
+    const out = redactText(
+      'resp {"access_token":"ya29.synthetic-abcdef","refresh_token":"1//0regression-test"}',
+    );
+
+    expect(out).not.toContain('ya29.synthetic-abcdef');
+    expect(out).not.toContain('1//0regression-test');
+  });
+});
