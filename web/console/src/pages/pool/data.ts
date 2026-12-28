@@ -1,11 +1,30 @@
 import type { IdentityState } from '@jupiter/contracts';
 
-import type { PoolData } from '../../api/index.js';
-import { registerMock } from '../../api/index.js';
+import {
+  getApiMode,
+  registerMock,
+  type IdentityAdminRow,
+  type IdentityAggregateRow,
+  type PoolData,
+  type SchedulingEventRow,
+  type SchedulingEventsQuery,
+  type SchedulingStateQuery,
+  type SchedulingStateRow,
+} from '../../api/index.js';
 
 /**
  * 坐席池页 fixtures（假数据，形态对齐原型 tab-pool 六子视图）。
  * 身份状态一律用 contracts 七态枚举值，展示名取 IDENTITY_STATE_LABELS。
+ *
+ * complete-console-operations task 2.2：在岗/冷却中/冻结三子视图与生命周期事件改走
+ * 服务端分页数据集（api/console-data.ts 的 loadPoolState/loadPoolIdentities/
+ * loadPoolDaily/loadPoolLifecycleEvents）。本文件在 POOL fixtures 上派生四个数据集
+ * 的 mock 模拟器：过滤、identity_id/event_id 排序、limit/offset 切片、total 与空结果
+ * 语义与 seat-router 的 scheduling-schemas.ts 同口径（参考 api/ledger-mock.ts 的
+ * simulateAttemptsQuery），mock/live 是同一查询模型，POOL 数值不改。
+ *
+ * 另导出两个 gap loader（live 无端点返回 null，页面渲染块级占位；mock 返回 fixtures
+ * 派生值）：CD 截止分布与日池 cap。getApiMode 只在数据层出现，页面组件不读模式。
  */
 
 /** 原型在岗列表 6 行 + 补充演示行，保证分页可翻页。 */
@@ -137,3 +156,234 @@ export const POOL: PoolData = {
 };
 
 registerMock('pool', async () => POOL);
+
+// ---------- 数据集模拟器（task 2.2：mock/live 同构，语义对齐 scheduling-schemas.ts） ----------
+
+/** fixtures 紧凑时刻（'12-29 09:14'）→ 本年 ISO 串；仅 mock 派生用，fixtures 数值不改。 */
+function fixtureIso(compact: string): string {
+  const [md, hm] = compact.split(' ');
+  const [mm, dd] = (md ?? '').split('-');
+  return hm !== undefined ? `2026-${mm}-${dd}T${hm}:00.000Z` : compact;
+}
+
+/** 身份登记行上没有 fixtures 来源的字段取演示占位值（与 testing/fakeAdminApi 种子同风格）。 */
+function mockIdentityBase(id: string): Pick<IdentityAdminRow, 'channel' | 'projectRef' | 'credentialRef' | 'allowedModels' | 'maxConcurrency' | 'createdAt' | 'updatedAt'> {
+  return {
+    channel: 'channel2',
+    projectRef: 'projects/jupiter-seat',
+    credentialRef: `kms://seats/${id}`,
+    allowedModels: ['agy-gemini-5-flash'],
+    maxConcurrency: 2,
+    createdAt: '2026-12-18T01:00:00.000Z',
+    updatedAt: '2026-12-26T06:00:00.000Z',
+  };
+}
+
+/**
+ * 调度状态视图 fixtures：POOL.active（占槽位四态）、POOL.cooldown（state=cooldown）、
+ * POOL.frozen（state=frozen）派生；DTO 有而 fixtures 无的列投影为 null（页面显示「—」，
+ * 不编造）。dailyPool 行是一次性日池计数，不进调度状态视图。
+ */
+const MOCK_STATE_ROWS: SchedulingStateRow[] = [
+  ...POOL.active.map((r): SchedulingStateRow => ({
+    identityId: r.id,
+    channel: 'channel2',
+    state: r.state,
+    pod: r.pod,
+    inflight: r.sessions,
+    maxConcurrency: null,
+    allowedModels: null,
+    cooldownUntil: null,
+    quotaExhausted: r.verdict.includes('用完'),
+    lastErrorClass: r.state === 'rate_limited' ? 'RATE_LIMIT_EXCEEDED' : null,
+  })),
+  ...POOL.cooldown.map((r): SchedulingStateRow => ({
+    identityId: r.id,
+    channel: 'channel2',
+    state: 'cooldown',
+    pod: null,
+    inflight: null,
+    maxConcurrency: null,
+    allowedModels: null,
+    cooldownUntil: fixtureIso(r.cooldownUntil),
+    quotaExhausted: r.reason.startsWith('用完'),
+    lastErrorClass: null,
+  })),
+  ...POOL.frozen.map((r): SchedulingStateRow => ({
+    identityId: r.id,
+    channel: 'channel2',
+    state: 'frozen',
+    pod: null,
+    inflight: null,
+    maxConcurrency: null,
+    allowedModels: null,
+    cooldownUntil: null,
+    quotaExhausted: null,
+    lastErrorClass: null,
+  })),
+];
+
+/** 身份全量 fixtures：/admin/v1/identities 无过滤参数，返回全部登记身份（含运行态合并列）。 */
+const MOCK_IDENTITIES: IdentityAdminRow[] = [
+  ...POOL.active.map((r): IdentityAdminRow => ({
+    ...mockIdentityBase(r.id),
+    identityId: r.id,
+    enabled: true,
+    tosFrozen: false,
+    cooldownUntil: null,
+    quotaExhausted: r.verdict.includes('用完'),
+    notes: null,
+    state: r.state,
+    pod: r.pod,
+    inflight: r.sessions,
+  })),
+  ...POOL.reserve.map((r): IdentityAdminRow => ({
+    ...mockIdentityBase(r.id),
+    identityId: r.id,
+    enabled: true,
+    tosFrozen: false,
+    cooldownUntil: null,
+    quotaExhausted: false,
+    notes: null,
+    state: 'reserve',
+    pod: null,
+    inflight: null,
+  })),
+  ...POOL.cooldown.map((r): IdentityAdminRow => ({
+    ...mockIdentityBase(r.id),
+    identityId: r.id,
+    enabled: true,
+    tosFrozen: false,
+    cooldownUntil: fixtureIso(r.cooldownUntil),
+    quotaExhausted: r.reason.startsWith('用完'),
+    notes: null,
+    state: 'cooldown',
+    pod: null,
+    inflight: null,
+  })),
+  ...POOL.frozen.map((r): IdentityAdminRow => ({
+    ...mockIdentityBase(r.id),
+    identityId: r.id,
+    enabled: false,
+    tosFrozen: r.type === 'tos',
+    cooldownUntil: null,
+    quotaExhausted: false,
+    notes: r.reason,
+    state: 'frozen',
+    pod: null,
+    inflight: null,
+  })),
+];
+
+/** 冻结事件 fixtures：POOL.frozen 派生（触发时间/原因供冻结行关联，after_state=frozen）。 */
+const MOCK_EVENTS: SchedulingEventRow[] = POOL.frozen.map((r, i): SchedulingEventRow => ({
+  eventId: i + 1,
+  ts: fixtureIso(r.triggeredAt),
+  identityId: r.id,
+  callerId: null,
+  kind: r.type === 'tos' ? 'tos_403' : 'admin_locked',
+  reason: r.reason,
+  correlationId: `req_mock_ev${i + 1}`,
+  actor: r.type === 'tos' ? 'fault-handler' : 'admin:0a1b2c3d',
+  sourceIp: null,
+  beforeState: 'busy',
+  afterState: 'frozen',
+  details: {},
+}));
+
+/** 日池台账聚合 fixtures：POOL.dailyPool 派生（used→queryCount、sessions→attempts、rate429→429）。 */
+const MOCK_DAILY: IdentityAggregateRow[] = POOL.dailyPool.map((r): IdentityAggregateRow => ({
+  identityId: r.id,
+  ledgerKind: 'daily',
+  windowStart: '2026-12-28T00:00:00.000Z',
+  model: 'agy-gemini-5-flash',
+  attemptsCount: r.sessions,
+  successCount: Math.max(0, r.sessions - r.rate429),
+  failedCount: r.rate429,
+  queryCount: r.used,
+  status429Count: r.rate429,
+  status403Count: 0,
+  promptTokens: '0',
+  candidatesTokens: '0',
+  thoughtsTokens: '0',
+  cachedTokens: '0',
+  totalTokens: '0',
+  lastUsedAt: null,
+}));
+
+/**
+ * pool:state 模拟器：identity_id/state/channel 精确过滤 + identity_id 升序 +
+ * limit/offset 切片与 total（服务端 zod：limit 1..200 缺省 50）。
+ */
+export function simulatePoolState(
+  rows: SchedulingStateRow[],
+  query: SchedulingStateQuery,
+): { rows: SchedulingStateRow[]; total: number } {
+  const filtered = rows.filter((row) => {
+    if (query.identityId !== undefined && row.identityId !== query.identityId) return false;
+    if (query.state !== undefined && row.state !== query.state) return false;
+    if (query.channel !== undefined && row.channel !== query.channel) return false;
+    return true;
+  });
+  const sorted = [...filtered].sort((a, b) => (a.identityId < b.identityId ? -1 : a.identityId > b.identityId ? 1 : 0));
+  const limit = Math.min(Math.max(1, Math.trunc(query.limit)), 200);
+  const offset = Math.max(0, Math.trunc(query.offset));
+  return { rows: sorted.slice(offset, offset + limit), total: filtered.length };
+}
+
+/** pool:events 模拟器：identity_id/kind 精确过滤 + event_id 升序 + limit/offset 切片与 total。 */
+export function simulatePoolEvents(
+  rows: SchedulingEventRow[],
+  query: SchedulingEventsQuery,
+): { events: SchedulingEventRow[]; total: number } {
+  const filtered = rows.filter((row) => {
+    if (query.identityId !== undefined && row.identityId !== query.identityId) return false;
+    if (query.kind !== undefined && row.kind !== query.kind) return false;
+    return true;
+  });
+  const sorted = [...filtered].sort((a, b) => a.eventId - b.eventId);
+  const limit = Math.min(Math.max(1, Math.trunc(query.limit)), 200);
+  const offset = Math.max(0, Math.trunc(query.offset));
+  return { events: sorted.slice(offset, offset + limit), total: filtered.length };
+}
+
+registerMock('pool:state', async (query) => simulatePoolState(MOCK_STATE_ROWS, (query ?? {}) as SchedulingStateQuery));
+registerMock('pool:identities', async () => MOCK_IDENTITIES);
+registerMock('pool:daily', async () => MOCK_DAILY);
+registerMock('pool:events', async (query) => simulatePoolEvents(MOCK_EVENTS, (query ?? {}) as SchedulingEventsQuery));
+
+// ---------- gap loaders（live 无端点返回 null → 页面渲染块级占位；mock 返回 fixtures 派生值） ----------
+
+/** 生命周期块 · CD 截止分布与「按项目算信号」的数据形状。 */
+export interface PoolCdGap {
+  cdDistribution: PoolData['lifecycle']['cdDistribution'];
+  uniformCdSignal: boolean;
+}
+
+/**
+ * CD 截止时刻分布（design 4.2）：全量聚合端点缺失期间 live 返回显式 null，页面渲染
+ * MissingDataSource（承接 complete-ledger-pipeline / add-seat-pool-scheduling），
+ * 禁止用 state/events 单页数据计算「全部同一时刻」这类总体结论；mock 仍由
+ * POOL.lifecycle 供数，保证原型评审不丢。
+ */
+export function loadPoolCdGap(): Promise<PoolCdGap | null> {
+  if (getApiMode() === 'live') {
+    return Promise.resolve(null);
+  }
+  return Promise.resolve({
+    cdDistribution: POOL.lifecycle.cdDistribution,
+    uniformCdSignal: POOL.lifecycle.uniformCdSignal,
+  });
+}
+
+/**
+ * 日池单身份上限（capacity config.daily_pool.dailyCap 的投影源）：本页未接 capacity
+ * summary 数据集，live 无来源返回 null（cap 列显示「—」并注 E8）；mock 取 POOL.dailyPool
+ * fixtures 的 cap。
+ */
+export function loadPoolDailyCap(): Promise<Record<string, number> | null> {
+  if (getApiMode() === 'live') {
+    return Promise.resolve(null);
+  }
+  return Promise.resolve(Object.fromEntries(POOL.dailyPool.map((r) => [r.id, r.cap])));
+}
