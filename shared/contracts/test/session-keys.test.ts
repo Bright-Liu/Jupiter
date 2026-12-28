@@ -4,9 +4,11 @@ import {
   buildIdentityInflightKey,
   buildIdentityRateLimitKey,
   buildIdentityStateKey,
+  buildPodHeartbeatKey,
   buildStickyKey,
   computeSessionDigest,
   parseIdentityKey,
+  parsePodHeartbeatKey,
   parseStickyKey,
 } from '../src/session-keys.js';
 
@@ -63,5 +65,29 @@ describe('身份缓存键', () => {
     expect(() => buildIdentityStateKey('agy:001')).toThrow();
     expect(parseIdentityKey(`identity:${IDENTITY}:unknown`)).toBeUndefined();
     expect(parseIdentityKey('identity:only-two')).toBeUndefined();
+  });
+});
+
+describe('副本心跳键（harden-dispatch-state-machine tasks 1.2）', () => {
+  const POD = 'seat-router-7f3c';
+
+  it('构造后解析往返一致，第三段固定 heartbeat', () => {
+    const key = buildPodHeartbeatKey(POD);
+    expect(key).toBe(`pod:${POD}:heartbeat`);
+    expect(parsePodHeartbeatKey(key)).toEqual({ podId: POD });
+  });
+
+  it('非法 Pod 标识构造失败：注入分隔符、空串、超长', () => {
+    expect(() => buildPodHeartbeatKey('pod:bad')).toThrow();
+    expect(() => buildPodHeartbeatKey('')).toThrow();
+    expect(() => buildPodHeartbeatKey('p'.repeat(65))).toThrow();
+  });
+
+  it('结构残缺或段非法的键解析返回 undefined', () => {
+    expect(parsePodHeartbeatKey('pod:only-two')).toBeUndefined();
+    expect(parsePodHeartbeatKey(`pod:${POD}:other`)).toBeUndefined();
+    expect(parsePodHeartbeatKey(`other:${POD}:heartbeat`)).toBeUndefined();
+    expect(parsePodHeartbeatKey(`pod:${POD}:heartbeat:extra`)).toBeUndefined();
+    expect(parsePodHeartbeatKey('pod:pod:bad:heartbeat')).toBeUndefined();
   });
 });

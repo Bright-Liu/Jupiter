@@ -30,13 +30,21 @@ import { createAnthropicMessagesHandler } from './routes/anthropic-messages.js';
 import { registerModelsRoutes } from './routes/models.js';
 import { CandidateSelector } from './scheduling/candidate-selector.js';
 import { DispatchService } from './scheduling/dispatch-service.js';
+import { SchedulingEventPruner } from './scheduling/event-pruner.js';
 import { IdentityFaultRepository, SchedulingBreakerStore } from './scheduling/breaker-store.js';
 import { FaultHandler } from './scheduling/fault-handler.js';
 import { IdentityRepository } from './scheduling/identity-repository.js';
 import { IdentityStateStore } from './scheduling/identity-state-store.js';
 import { ModelBlockStore } from './scheduling/model-block-store.js';
+import {
+  bindHealthyPodsProbe,
+  PodHeartbeatProbe,
+  PodHeartbeatWriter,
+} from './scheduling/pod-heartbeat.js';
 import { PolicyRepository } from './scheduling/policy-repository.js';
+import { DispatchReliabilityMetrics } from './scheduling/reliability-metrics.js';
 import { SchedulingEventRepository } from './scheduling/scheduling-event-repository.js';
+import { StateReconciler } from './scheduling/state-reconciler.js';
 import { HttpSeatAgent } from './scheduling/seat-agent-http.js';
 import { StickyManager } from './scheduling/sticky-manager.js';
 
@@ -65,6 +73,17 @@ export interface ShutdownRedis {
   disconnect(): void;
 }
 
+/**
+ * 派发栈后台运行时（harden-dispatch-state-machine D2/D6）：对账循环、副本心跳与
+ * 事件清理的定时器集合与其专用 Redis 连接。关停序列先 stop 全部定时器再 quit 连接。
+ */
+export interface SchedulingBackgroundComponents {
+  /** 停掉派发栈全部后台定时器（对账/心跳/事件清理）；幂等。 */
+  stop(): void;
+  /** 对账循环与心跳写入/探针共用的调度侧 Redis 连接；未启用任何后台循环时缺省。 */
+  redis?: ShutdownRedis;
+}
+
 /** 优雅关停所需组件：HTTP 应用、准入与 capacity 两条 Redis 连接、数据库连接池。 */
 export interface ShutdownComponents {
   app: Pick<FastifyInstance, 'close'>;
@@ -74,6 +93,8 @@ export interface ShutdownComponents {
   capacityRedis: ShutdownRedis;
   /** 通道二派发栈专属 Redis（IdentityStateStore 独占，add-seat-dispatch）；未装配派发时缺省。 */
   schedulingRedis?: ShutdownRedis;
+  /** 派发栈后台循环（对账/心跳/事件清理）与其专用连接；未装配派发时缺省。 */
+  schedulingBackground?: SchedulingBackgroundComponents;
   pool: Pool;
   logger: ShutdownLogger;
 }
@@ -81,11 +102,15 @@ export interface ShutdownComponents {
 /**
  * 创建幂等的关停序列（runShutdown）。
  *
- * 顺序：app.close() → 准入 Redis quit → capacity Redis quit → closeDb(pool)
- * （db/client.ts 现成的池关闭函数：等在途查询结束、关闭全部空闲连接）。
- * app.close() 停收新请求并等在途请求自然完成；这里不设在途等待上限，兜底交给
- * 容器运行时：k8s 默认 terminationGracePeriodSeconds=30s，宽限期到点 SIGKILL 强杀。
- * 需要更长排空窗口时在部署清单调大宽限期，不在本服务代码内实现。
+ * 顺序：app.close() → 派发栈后台定时器 clearInterval（对账/心跳/事件清理）→
+ * 准入 Redis quit → capacity Redis quit → 派发栈 Redis quit → 后台循环 Redis quit →
+ * closeDb(pool)（db/client.ts 现成的池关闭函数：等在途查询结束、关闭全部空闲连接）。
+ * app.close() 停收新请求并等在途请求自然完成（在途回合的续期定时器挂在回合终态，
+ * 不受后台定时器清理影响）；后台定时器在在途排空后停表，再逐条关 Redis——
+ * clearInterval 先于 Redis quit（harden-dispatch-state-machine D2 停机范式）。
+ * 这里不设在途等待上限，兜底交给容器运行时：k8s 默认
+ * terminationGracePeriodSeconds=30s，宽限期到点 SIGKILL 强杀。需要更长排空窗口时
+ * 在部署清单调大宽限期，不在本服务代码内实现。
  *
  * 单条 Redis quit 失败（连接已坏时 ioredis 会拒绝 quit）只记 warn 并立即
  * disconnect，不阻断后续组件关停。幂等：stopped 标志保证重复调用（双信号、
@@ -97,10 +122,14 @@ export function createShutdownRunner(components: ShutdownComponents): () => Prom
     if (stopped) return;
     stopped = true;
     await components.app.close();
+    components.schedulingBackground?.stop();
     await closeRedisGracefully(components.admissionRedis, components.logger);
     await closeRedisGracefully(components.capacityRedis, components.logger);
     if (components.schedulingRedis !== undefined) {
       await closeRedisGracefully(components.schedulingRedis, components.logger);
+    }
+    if (components.schedulingBackground?.redis !== undefined) {
+      await closeRedisGracefully(components.schedulingBackground.redis, components.logger);
     }
     await closeDb(components.pool);
   };
@@ -204,17 +233,49 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
   // 三者齐备才装配；任一缺省 `/v1/chat/completions` 维持 501 占位（部署顺序与回滚开关落在装配层）。
   let dispatchHandler: ReturnType<typeof assembleDispatchStack> | undefined;
   let schedulingRedis: ShutdownRedis | undefined;
+  let schedulingBackground: SchedulingBackgroundComponents | undefined;
   if (config.seatAgentUrl !== undefined && config.seatAgentToken !== undefined && config.podId !== undefined) {
     const dispatchRedis = createAdmissionRedis(config.redisUrl, logger);
     schedulingRedis = dispatchRedis;
-    dispatchHandler = assembleDispatchStack({
+    // 可靠性指标（harden-dispatch-state-machine D7）：与既有指标同口输出（ServiceMetrics.registry）。
+    const reliabilityMetrics = new DispatchReliabilityMetrics({ registry: metrics.registry });
+    // 对账循环与心跳写入/探针的调度侧第 4 条 Redis 连接（一 store 一连接约定不受影响：
+    // 本连接只做 SET/SCAN/DEL 单命令，不产生 MULTI/EXEC）。
+    const reconcileRedis = createAdmissionRedis(config.redisUrl, logger);
+    const stack = assembleDispatchStack({
       pool,
       redis: dispatchRedis,
+      reconcileRedis,
       seatAgentUrl: config.seatAgentUrl,
       seatAgentToken: config.seatAgentToken,
       podId: config.podId,
       roundTimeoutMs: config.dispatchRoundTimeoutMs,
+      logger,
+      metrics: reliabilityMetrics,
+      reconcile: {
+        enabled: config.schedulingReconcileEnabled,
+        intervalMs: config.schedulingReconcileIntervalMs,
+      },
+      podHeartbeat: {
+        enabled: config.schedulingPodHeartbeatEnabled,
+        intervalMs: config.schedulingPodHeartbeatIntervalMs,
+        ttlMs: config.schedulingPodHeartbeatTtlMs,
+      },
+      lease: {
+        ttlMs: config.dispatchLeaseTtlMs,
+        renewEnabled: config.dispatchLeaseRenewEnabled,
+        renewIntervalMs: config.dispatchLeaseRenewIntervalMs,
+      },
+      stickyRenewEnabled: config.schedulingStickyRenewEnabled,
+      eventRetention: {
+        enabled: config.schedulingEventRetentionEnabled,
+        days: config.schedulingEventRetentionDays,
+        intervalMs: config.schedulingEventPruneIntervalMs,
+        batchSize: config.schedulingEventPruneBatchSize,
+      },
     });
+    dispatchHandler = stack;
+    schedulingBackground = stack.background;
   }
   // 推理路由：完整准入链（caller auth → model auth → RPM → 并发租约），准入后按装配走真实分发或 501 占位。
   registerInferenceRoutes(app, {
@@ -229,6 +290,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
     admissionRedis: redis,
     capacityRedis,
     schedulingRedis,
+    schedulingBackground,
     pool,
     logger,
   });
@@ -236,25 +298,49 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
 }
 
 /**
- * 通道二派发栈装配（add-seat-dispatch）：调度侧 DispatchService 全依赖 + FaultHandler
- * 故障处置 + HTTP 真实客户端，产出 chat completions 处理器。
+ * 通道二派发栈装配（add-seat-dispatch + harden-dispatch-state-machine）：调度侧
+ * DispatchService 全依赖 + FaultHandler 故障处置 + HTTP 真实客户端 + 后台可靠性循环
+ * （周期对账 / 副本心跳 / 事件保留期清理），产出 chat completions 处理器与后台运行时句柄。
  *
  * 连接纪律：IdentityStateStore 独占本栈专属 Redis 连接（一 store 一连接装配约定，与
- * capacity 的第三条连接同款）；PG 仓库共享连接池。健康 Pod 集合 v1 由身份状态扫描派生
- * （warm_idle/busy 上的 distinct pod）：单池节点试点下冷池自然可用（无状态即规则 9 不触发）；
- * 死节点残留 busy 的误判窗口由上游失败处置兜住，权威健康判定归 E4/E7 容量波扩展。
+ * capacity 的第三条连接同款）；PG 仓库共享连接池。健康 Pod 集合 v1：心跳开关开启时由
+ * 副本心跳键 SCAN 得到（design D2，滚动更新免配置、死副本 TTL 后自动消失）；开关关闭
+ * 回退身份状态扫描派生（warm_idle/busy 上的 distinct pod，旧行为）。对账循环为
+ * reconciler 复用其自身 Redis 句柄做 SCAN/DEL 与心跳 SET/SCAN（全部单命令，不产生
+ * MULTI/EXEC），不动 store 专属连接。
+ *
+ * 对账循环（design D2）：装配后立即调度首轮（不 await、不阻塞 app.listen），其后
+ * setInterval 按 SCHEDULING_RECONCILE_INTERVAL_MS 运行；单飞标志保证上一轮未完成时
+ * 跳过本轮并 warn；每完成一轮 reliability rounds +1；异常 catch 记结构化 warn 与
+ * 失败计数（rounds 不增长即失败面），绝不让后台异常变成 unhandled rejection。
+ * 开关 SCHEDULING_RECONCILE_ENABLED=false 时不创建任何定时器与首轮。
  */
 function assembleDispatchStack(deps: {
   pool: Pool;
   /** 本栈专属 ioredis 连接（IdentityStateStore 独占）；关停由调用方纳入序列。 */
   redis: Redis;
+  /** 对账循环与心跳写入/探针共用的调度侧第 4 条 Redis 连接（只做单命令）。 */
+  reconcileRedis: Redis;
   seatAgentUrl: string;
   seatAgentToken: string;
   podId: string;
   roundTimeoutMs: number;
-}): { chat: InferenceRouteDeps['dispatch']; messages: InferenceRouteDeps['anthropicDispatch'] } {
+  /** 结构化日志（对账/心跳/清理轮次与失败告警）。 */
+  logger: { warn(obj: Record<string, unknown>, message: string): void; info(obj: Record<string, unknown>, message: string): void };
+  /** 可靠性指标（对账轮次/动作计数；租约与粘滞续期计数）。 */
+  metrics: DispatchReliabilityMetrics;
+  reconcile: { enabled: boolean; intervalMs: number };
+  podHeartbeat: { enabled: boolean; intervalMs: number; ttlMs: number };
+  lease: { ttlMs: number; renewEnabled: boolean; renewIntervalMs: number };
+  stickyRenewEnabled: boolean;
+  eventRetention: { enabled: boolean; days: number; intervalMs: number; batchSize: number };
+}): {
+  chat: InferenceRouteDeps['dispatch'];
+  messages: InferenceRouteDeps['anthropicDispatch'];
+  background: SchedulingBackgroundComponents;
+} {
   const identityRepository = new IdentityRepository(deps.pool);
-  const dispatchStore = new IdentityStateStore({ redis: deps.redis });
+  const dispatchStore = new IdentityStateStore({ redis: deps.redis, metrics: deps.metrics });
   const schedulingEvents = new SchedulingEventRepository(deps.pool);
   const breakerStore = new SchedulingBreakerStore(deps.pool);
   const faultRepository = new IdentityFaultRepository(deps.pool);
@@ -270,7 +356,8 @@ function assembleDispatchStack(deps: {
     modelBlocks: modelBlockStore,
   });
 
-  const deriveHealthyPods = async (): Promise<ReadonlySet<string>> => {
+  /** 旧健康集合来源（心跳关闭时的回滚路径）：身份状态扫描派生（保持旧行为）。 */
+  const deriveHealthyPodsFromStates = async (): Promise<ReadonlySet<string>> => {
     const records = await identityRepository.list();
     const pods = new Set<string>();
     for (const record of records) {
@@ -286,12 +373,27 @@ function assembleDispatchStack(deps: {
     return pods;
   };
 
+  // 副本心跳（design D2）：开启则启动写入器并用心跳键探针；关闭则回退状态扫描探针。
+  const heartbeatWriter = deps.podHeartbeat.enabled
+    ? new PodHeartbeatWriter({
+        redis: deps.reconcileRedis,
+        podId: deps.podId,
+        intervalMs: deps.podHeartbeat.intervalMs,
+        ttlMs: deps.podHeartbeat.ttlMs,
+        logger: deps.logger,
+      })
+    : undefined;
+  heartbeatWriter?.start();
+  const heartbeatProbe =
+    heartbeatWriter !== undefined ? new PodHeartbeatProbe({ redis: deps.reconcileRedis, logger: deps.logger }) : undefined;
+  const healthyPodsProbe = bindHealthyPodsProbe(heartbeatProbe, deriveHealthyPodsFromStates);
+
   const selector = new CandidateSelector({
     identities: identityRepository,
     store: dispatchStore,
     breakers: breakerStore,
     modelBlocks: modelBlockStore,
-    healthyPods: deriveHealthyPods,
+    healthyPods: healthyPodsProbe,
   });
   const sticky = new StickyManager({ store: dispatchStore, events: schedulingEvents });
   const agent = new HttpSeatAgent({
@@ -306,8 +408,78 @@ function assembleDispatchStack(deps: {
     events: schedulingEvents,
     agent,
     podId: deps.podId,
+    leaseTtlMs: deps.lease.ttlMs,
+    leaseRenewEnabled: deps.lease.renewEnabled,
+    leaseRenewIntervalMs: deps.lease.renewIntervalMs,
+    stickyRenewEnabled: deps.stickyRenewEnabled,
+    metrics: deps.metrics,
+    logger: deps.logger,
     onUpstreamError: createUpstreamFaultDisposition({ handler: faultHandler, policy: policyRepository }),
   });
+
+  // ---- 后台可靠性循环（对账 + 事件保留期清理） ----
+
+  const reconciler = new StateReconciler({
+    identities: identityRepository,
+    policy: policyRepository,
+    store: dispatchStore,
+    redis: deps.reconcileRedis,
+    metrics: deps.metrics,
+  });
+
+  let reconcileInFlight = false;
+  const runReconcileOnce = async (trigger: 'startup' | 'interval'): Promise<void> => {
+    if (reconcileInFlight) {
+      deps.logger.warn({ trigger }, 'scheduling reconcile round skipped; previous round still running');
+      return;
+    }
+    reconcileInFlight = true;
+    try {
+      const healthyPods = await healthyPodsProbe();
+      await reconciler.reconcile(Date.now(), { healthyPods });
+      deps.metrics.incReconcileRound();
+    } catch (error) {
+      // 失败计数面：rounds 不增长 + 结构化 warn（不含令牌/连接串），绝不拖垮进程。
+      deps.logger.warn({ err: error, trigger }, 'scheduling reconcile round failed');
+    } finally {
+      reconcileInFlight = false;
+    }
+  };
+
+  let reconcileTimer: NodeJS.Timeout | undefined;
+  if (deps.reconcile.enabled) {
+    // 立即调度首轮：不 await、不阻塞 app.listen；异常已在 runReconcileOnce 内收敛。
+    void runReconcileOnce('startup');
+    reconcileTimer = setInterval(() => {
+      void runReconcileOnce('interval');
+    }, deps.reconcile.intervalMs);
+    reconcileTimer.unref();
+  }
+
+  const eventPruner = deps.eventRetention.enabled
+    ? new SchedulingEventPruner({
+        events: schedulingEvents,
+        retentionDays: deps.eventRetention.days,
+        batchSize: deps.eventRetention.batchSize,
+        intervalMs: deps.eventRetention.intervalMs,
+        metrics: deps.metrics,
+        logger: deps.logger,
+      })
+    : undefined;
+  eventPruner?.start();
+
+  const background: SchedulingBackgroundComponents = {
+    stop: () => {
+      heartbeatWriter?.stop();
+      if (reconcileTimer !== undefined) {
+        clearInterval(reconcileTimer);
+        reconcileTimer = undefined;
+      }
+      eventPruner?.stop();
+    },
+    redis: deps.reconcileRedis,
+  };
+
   // 同一 DispatchService 两个协议面（add-anthropic-messages-api D1）：chat 字节直通、
   // messages 转换翻译；准入、租约、粘滞与取消链完全共享。
   return {
@@ -319,6 +491,7 @@ function assembleDispatchStack(deps: {
       dispatch: dispatchService,
       roundTimeoutMs: deps.roundTimeoutMs,
     }),
+    background,
   };
 }
 

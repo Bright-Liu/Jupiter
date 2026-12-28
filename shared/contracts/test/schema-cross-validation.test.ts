@@ -15,6 +15,7 @@ import {
   identityKeyComponentSchema,
   identityStateSchema,
   ledgerIngestEnvelopeSchema,
+  podKeyComponentSchema,
   sessionDigestSchema,
 } from '../src/index.js';
 
@@ -147,6 +148,7 @@ describe('schema cross-validation（design.md D6）', () => {
 const sessionKeyComponentsZod = z.object({
   callerId: callerKeyComponentSchema,
   identityId: identityKeyComponentSchema,
+  podId: podKeyComponentSchema.optional(),
   sessionDigest: sessionDigestSchema,
 });
 

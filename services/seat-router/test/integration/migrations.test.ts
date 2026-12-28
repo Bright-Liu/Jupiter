@@ -335,3 +335,48 @@ describe('migrations (seat_control schema)', () => {
     }
   });
 });
+
+describe('scheduling_events 索引迁移（真实 PG，harden-dispatch-state-machine 9.1）', () => {
+  let adminIdx: Client;
+  let databaseUrlIdx: string;
+  let poolIdx: Pool;
+
+  beforeAll(async () => {
+    databaseUrlIdx = integrationDatabaseUrl();
+    adminIdx = await createAdminClient(databaseUrlIdx);
+    await dropSeatControlSchema(adminIdx);
+    poolIdx = await createDb({ databaseUrl: databaseUrlIdx });
+  });
+
+  afterAll(async () => {
+    if (poolIdx !== undefined) await closeDb(poolIdx);
+    await adminIdx?.end();
+  });
+
+  it('迁移成功后 pg_indexes 能查到两个复合索引，列序与 design D6 一致', async () => {
+    await runMigrations({ databaseUrl: databaseUrlIdx });
+
+    const { rows } = await poolIdx.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+       WHERE schemaname = 'seat_control' AND tablename = 'scheduling_events'
+         AND indexname IN ('idx_scheduling_events_identity_event', 'idx_scheduling_events_kind_event')
+       ORDER BY indexname`
+    );
+    expect(rows).toHaveLength(2);
+    const defs = rows.map((row) => row.indexdef).join('\n');
+    expect(defs).toContain('(identity_id, event_id)');
+    expect(defs).toContain('(kind, event_id)');
+  });
+
+  it('重复执行迁移幂等（runMigrations 报告无 pending，CREATE INDEX IF NOT EXISTS 兜底）', async () => {
+    const applied = await runMigrations({ databaseUrl: databaseUrlIdx });
+    expect(applied).toHaveLength(0);
+
+    const { rows } = await poolIdx.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes
+       WHERE schemaname = 'seat_control' AND tablename = 'scheduling_events'
+         AND indexname IN ('idx_scheduling_events_identity_event', 'idx_scheduling_events_kind_event')`
+    );
+    expect(rows).toHaveLength(2);
+  });
+});

@@ -36,7 +36,7 @@ export interface BindOptions {
   callerId: string;
 }
 
-/** 会话粘滞管理器：resolveBinding / bind / clear 三个操作，键为 resolveSessionKey 产物。 */
+/** 会话粘滞管理器：resolveBinding / touch / bind / clear 四个操作，键为 resolveSessionKey 产物。 */
 export class StickyManager {
   private readonly store: IdentityStateStore;
   private readonly events: SchedulingEventRepository;
@@ -49,6 +49,15 @@ export class StickyManager {
   /** 读当前粘滞绑定；无绑定（或脏数据、TTL 过期后被 Redis 回收）返回 null。 */
   async resolveBinding(key: SchedulingSessionKey): Promise<StickyBinding | null> {
     return this.store.getStickyBinding(key.callerId, key.sessionDigest);
+  }
+
+  /**
+   * 命中续期（harden-dispatch-state-machine D4 / tasks.md 7.2）：对既有绑定键 PEXPIRE
+   * 只延寿不改值。薄方法委托存储；不修改 binding 对象、不推进 generation、不记
+   * sticky_rebind 事件；键不存在时存储层视为 no-op。
+   */
+  async touch(key: SchedulingSessionKey): Promise<void> {
+    await this.store.renewStickyBinding(key.callerId, key.sessionDigest);
   }
 
   /**

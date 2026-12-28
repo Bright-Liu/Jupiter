@@ -313,8 +313,39 @@ initContainer 拉取，不再依赖任何节点本地目录。具体操作见下
   `http://seat-agent.<NAMESPACE>.svc.cluster.local:8790`，换命名空间时同步改。
 - seat-router.yaml Secret `SEAT_AGENT_SERVICE_TOKEN`：与 seat-agent-secret 的
   `agent-service-token` 必须同值（不一致时派发调用被 401 拒绝，表现为 502）。
-- 本地回合超时 `DISPATCH_ROUND_TIMEOUT_MS` 默认 90000，必须小于并发租约 TTL
-  （源码 DEFAULT_LEASE_TTL_MS=120000）。
+- 本地回合超时 `DISPATCH_ROUND_TIMEOUT_MS` 默认 90000。租约续期开启（默认）时无强制
+  约束；关闭续期时启动校验强制其严格小于并发租约 TTL `DISPATCH_LEASE_TTL_MS`
+  （默认 120000），违规服务拒绝启动。
+
+### 调度可靠性环境变量（harden-dispatch-state-machine design D8）
+
+全部带默认值，ConfigMap 未列出时按默认运行；下表供核对与调优。非法值或跨字段冲突
+时启动失败，错误消息只含变量名不含变量值。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `SCHEDULING_RECONCILE_ENABLED` | `true` | 周期对账循环总开关：关闭后死节点重置、限速到期迁回与 PG 恢复都不周期运行 |
+| `SCHEDULING_RECONCILE_INTERVAL_MS` | `60000` | 对账周期，最小 10000 |
+| `SCHEDULING_POD_HEARTBEAT_ENABLED` | `true` | 副本心跳开关：关闭后健康 Pod 集合回退为身份状态扫描（旧行为），且不写心跳键 |
+| `SCHEDULING_POD_HEARTBEAT_INTERVAL_MS` | `15000` | 心跳写入周期，最小 1000 |
+| `SCHEDULING_POD_HEARTBEAT_TTL_MS` | `45000` | 心跳键 TTL，必须不小于写入间隔（建议 3 倍） |
+| `DISPATCH_LEASE_TTL_MS` | `120000` | 并发租约 TTL，最小 10000 |
+| `DISPATCH_LEASE_RENEW_ENABLED` | `true` | 回合租约续期开关：关闭时启动强制 `DISPATCH_ROUND_TIMEOUT_MS < DISPATCH_LEASE_TTL_MS` |
+| `DISPATCH_LEASE_RENEW_INTERVAL_MS` | `40000` | 续期周期，默认 floor(TTL/3)，必须满足 0 < 值 < TTL |
+| `SCHEDULING_STICKY_RENEW_ENABLED` | `true` | 粘滞绑定命中续期开关：关闭后回到不续期旧行为 |
+| `SCHEDULING_EVENT_RETENTION_ENABLED` | `false` | 调度事件保留期清理总开关，默认不删任何事件（留存天数待用户确认，开放问题 Q1） |
+| `SCHEDULING_EVENT_RETENTION_DAYS` | `90` | 事件保留天数，1-3650 |
+| `SCHEDULING_EVENT_PRUNE_INTERVAL_MS` | `86400000` | 事件清理周期，最小 3600000 |
+| `SCHEDULING_EVENT_PRUNE_BATCH_SIZE` | `1000` | 单批 DELETE 上限，1-10000 |
+
+关闭续期时的排障说明（启动失败 ConfigError 提到
+`DISPATCH_ROUND_TIMEOUT_MS`/`DISPATCH_LEASE_TTL_MS`/`DISPATCH_LEASE_RENEW_ENABLED`
+时）：该组合不安全——长回合的租约会在回合中途过期，并发计数失守。两条解法，改其一即可：
+
+1. 保持 `DISPATCH_LEASE_RENEW_ENABLED=true`（推荐）：续期把租约 TTL 顺延到回合结束，
+   回合超时可以大于租约 TTL。
+2. 把 `DISPATCH_ROUND_TIMEOUT_MS` 调到严格小于 `DISPATCH_LEASE_TTL_MS`（默认 90000
+   < 120000 即满足）。
 
 ## 授权态存储（共享 MinIO 备份恢复式，add-identity-state-store）
 

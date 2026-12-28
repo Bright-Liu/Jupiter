@@ -1,0 +1,12 @@
+{
+  "id": "pod-heartbeat-key-components-valid",
+  "kind": "schema",
+  "target": "sessionKeyComponentsSchema",
+  "input": {
+    "callerId": "newapi-jiujiang",
+    "identityId": "agy-pool-001",
+    "podId": "seat-router-7f3c",
+    "sessionDigest": "259e44c436f46ac959ceb5f8f82a7a20"
+  },
+  "expected": "accept"
+}

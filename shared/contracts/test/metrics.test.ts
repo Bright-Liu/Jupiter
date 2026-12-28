@@ -45,4 +45,23 @@ describe('指标注册表', () => {
     expect(identityStateLabelSchema.safeParse('warm_idle').success).toBe(true);
     expect(identityStateLabelSchema.safeParse('dead').success).toBe(false);
   });
+
+  it('harden-dispatch-state-machine 新增 6 个可靠性指标已登记且标签正确', () => {
+    const expected = [
+      { name: 'jupiter_dispatch_reconcile_rounds_total', labels: [] },
+      { name: 'jupiter_dispatch_reconcile_actions_total', labels: ['action'] },
+      { name: 'jupiter_dispatch_lease_renewals_total', labels: ['result'] },
+      { name: 'jupiter_dispatch_lease_cleanup_total', labels: ['trigger'] },
+      { name: 'jupiter_dispatch_event_prune_total', labels: [] },
+      { name: 'jupiter_sticky_renewals_total', labels: ['result'] },
+    ] as const;
+    for (const { name, labels } of expected) {
+      expect(metricNameSchema.safeParse(name).success, name).toBe(true);
+      const definition = findMetricDefinition(name);
+      expect(definition, name).toBeDefined();
+      expect(definition?.type).toBe('counter');
+      expect(definition?.labels).toEqual(labels);
+      expect(definition?.source).toContain('harden-dispatch-state-machine');
+    }
+  });
 });
