@@ -21,7 +21,7 @@
 
 ## 4. 镜像与集群上线（外部依赖：九江现场）
 
-- [ ] 4.1 `deploy/scripts/buildx-push.sh` 构建并推送 seat-agent、agy-shell、seat-router 三镜像（git-sha tag）。预期 Harbor 可拉取同 tag 三镜像。
+- [x] 4.1 `deploy/scripts/buildx-push.sh` 构建并推送 seat-agent、agy-shell、seat-router 三镜像（git-sha tag）。预期 Harbor 可拉取同 tag 三镜像。
 - [ ] 4.2 BLOCKED-ON-现场：池节点主机前置就位（目录属主与权限、agy 发布物），身份凭据由用户提供并灌入身份目录。预期节点侧 `agy` 可执行且收据版本与 version-pin 校验一致。
 - [ ] 4.3 应用 seat-agent Secret（实值）+ Deployment + Service。预期 Pod ready、`/healthz` 200、运行树灌入成功（agy-shell 探活 200）。
 - [ ] 4.4 seat-router 滚动更新（携带新配置）。预期 rollout 完成且启动日志无配置错误。
