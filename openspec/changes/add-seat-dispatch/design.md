@@ -4,7 +4,7 @@
 
 - 调度侧主干已合并：`services/seat-router/src/scheduling/dispatch-service.ts` 完成「准入后 → 选身份 → 粘滞 → 占用 → 派发 → 释放」全链路，唯一注入桩是 `FakeSeatAgent`（`scheduling/seat-agent.ts`）。
 - 执行面已交付：seat-agent（`POST /v1/identities/:identityId/rounds` 透传 agy-shell OpenAI 兼容接口，SSE 直通、取消、排空、Bearer 服务令牌）与 agy-shell（每身份独立 agy 进程、ACP 流式）在 add-agy-runtime 归档交付，本 change 零改动。
-- 部署物已交付但未上线：`deploy/k8s/seat-agent.yaml`（Secret + Deployment，hostPath 身份卷与 agy 二进制、initContainer 灌运行树）、`deploy/scripts/buildx-push.sh`（linux/amd64 交叉构建）、网络策略已含 `allow-seat-router-to-seat-agent`（8790）。
+- 部署物已交付但未上线：`deploy/k8s/seat-agent.yaml`（Secret + Deployment，hostPath 身份卷、initContainer 灌运行树；agy 二进制原设计 hostPath 供给，apply 期改为镜像内置见 D7）、`deploy/scripts/buildx-push.sh`（linux/amd64 交叉构建）、网络策略已含 `allow-seat-router-to-seat-agent`（8790）。
 - 已知落地偏差：`seat-agent.yaml` 缺 Service 对象（其余五个组件模板均有，k8s-deployment 既有规格本就要求 Deployment 与 Service 模板成对）。
 - 推理路由现状：`server.ts:182` 只挂 501 占位；FaultHandler/classifier 已实现未接线（add-seat-pool-scheduling tasks.md:24 显式遗留，指明「接线归后续 seat-agent 真实客户端接入任务」，即本 change）。
 - 生产约束：通道一「璇助理」走 adapter 独立链路，与本 change 全隔离，任何回滚不影响其可用性。
@@ -50,6 +50,15 @@ dispatch → `POST /v1/identities/:identityId/rounds`，体为 `{correlation_id,
 
 - `healthyPods`（候选过滤规则 9 依赖）此前只有测试桩，无生产实现。v1 由身份状态扫描派生：遍历身份库，收集 warm_idle/busy 状态上的 distinct pod。单池节点试点下冷池自然可用（无状态条目时规则 9 不触发）；死节点残留 busy 的误判窗口由上游失败处置兜住，权威健康判定归 E4/E7 容量波扩展。
 - `POD_ID` 经 k8s Downward API `metadata.name` 注入（见 D4），DispatchService 写身份状态 busy 的归属值与 SLOT_CAPACITY_PODS 的 pod 名段同口径。
+
+### D7 agy 发布物内置于 seat-agent 镜像（apply 期修订，2026-12-28 用户拍板）
+
+原部署设计要求池节点主机在 `/opt/agy` 预放 agy 二进制与安装收据（hostPath 挂载）。用户否决该方案，改为镜像内置：升级 agy = 改 Dockerfile `AGY_*` ARG 重建镜像滚动，主机零预置。
+
+- Dockerfile 新增 `agy-install` 阶段：按 ARG 指定的 URL 下载 linux-x64 发布物，`sha256sum` 对 tar 包强校验，解包单文件 `antigravity` 到 `/opt/agy`，并对解包后二进制算摘要写收据 `/opt/agy/receipt.json`（与 version-pin `writeReceipt` 同构：`{version, sha256, installed_at}`）。收据摘要必须是解包后二进制的摘要——`verifyAgyBinary` 启动校验算的是磁盘文件本身，不是 tar 包。
+- 默认发布物取自知识库 paseo-agy-acp `ensure-managed-kernel.ts` 记录：版本 `1.6.2-5702762789470208`，sha256 `5d27b2b2…190736a`（知识库正文写的 1.5.29 已过时，以 OSS 仓库源码为准）。
+- `deploy/k8s/seat-agent.yaml` 删除 `agy-bin` hostPath 卷与挂载，`AGY_AGENT_AGY_BIN=/opt/agy/antigravity`、`AGY_AGENT_RECEIPT_PATH=/opt/agy/receipt.json` 直接用镜像内路径；身份授权态仍走 `/data/identities` hostPath（身份数据不进镜像）。
+- 取舍：镜像变大（解包后约 670MB），换主机零预置与版本随镜像可追溯；出海下载只发生在构建机，集群侧零外网需求。
 
 ## Risks / Trade-offs
 

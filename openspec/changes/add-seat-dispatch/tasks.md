@@ -21,8 +21,8 @@
 
 ## 4. 镜像与集群上线（外部依赖：九江现场）
 
-- [x] 4.1 `deploy/scripts/buildx-push.sh` 构建并推送 seat-agent、agy-shell、seat-router 三镜像（git-sha tag）。预期 Harbor 可拉取同 tag 三镜像。
-- [ ] 4.2 BLOCKED-ON-现场：池节点主机前置就位（目录属主与权限、agy 发布物），身份凭据由用户提供并灌入身份目录。预期节点侧 `agy` 可执行且收据版本与 version-pin 校验一致。
+- [x] 4.1 `deploy/scripts/buildx-push.sh` 构建并推送 seat-agent、agy-shell、seat-router 三镜像（git-sha tag）。预期 Harbor 可拉取同 tag 三镜像。（注：4.1 后 agy 供给方案变更为镜像内置，seat-agent 镜像按 4.2 附注重建重推）
+- [ ] 4.2 BLOCKED-ON-现场：池节点主机前置就位（目录属主与权限），身份凭据由用户提供并灌入身份目录。agy 发布物不再要求主机预置——已内置于 seat-agent 镜像（2026-12-28 用户拍板：Dockerfile agy-install 层下载 1.6.2-5702762789470208 linux-x64 发布物、sha256 强校验、构建期写 version-pin 收据；升级 agy = 改 `AGY_*` ARG 重建镜像滚动）。预期镜像内 `/opt/agy/antigravity` 可执行且收据摘要与二进制一致（version-pin 校验通过）。
 - [ ] 4.3 应用 seat-agent Secret（实值）+ Deployment + Service。预期 Pod ready、`/healthz` 200、运行树灌入成功（agy-shell 探活 200）。
 - [ ] 4.4 seat-router 滚动更新（携带新配置）。预期 rollout 完成且启动日志无配置错误。
 - [ ] 4.5 注册最小身份池：`POST /admin/v1/identities` 登记 ≥1 身份并触发 seat-agent start。预期管理 API 返回身份记录、`/healthz` healthy ≥ 1、身份状态 ready。

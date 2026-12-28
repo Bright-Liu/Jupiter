@@ -25,6 +25,44 @@
 #                     使上述相对 symlink 成立，且 AGY_AGENT_SHELL_ENTRY 缺省解析
 #                     （dist/config.js 的 ../../agy-shell/dist/main.js，src/config.ts
 #                     defaultShellEntry「同层部署」注释）正好落在挂载点，见 runbook。
+#   agy-install     — 下载 agy CLI 发布物（linux-x64）到镜像内 /opt/agy，并按
+#                     version-pin.ts 的收据格式写安装收据 receipt.json。镜像内置方案
+#                     （add-seat-dispatch 4.2，2026-12-28 用户拍板，推翻 hostPath
+#                     /opt/agy）：升级 agy = 改下面三个 ARG 重建镜像滚动即可。
+#
+# agy 发布物 ARG（默认值 = 知识库 paseo-agy-acp ensure-managed-kernel.ts 记录的
+# OFFICIAL_KERNEL_VERSION 1.6.2 对应 linux-x64 发布物；tar 包内是单文件 antigravity）：
+#   AGY_VERSION        版本串，写进收据 version 字段（诊断信息）
+#   AGY_TARBALL_URL    发布物下载地址
+#   AGY_TARBALL_SHA256 发布物 tar 包摘要，构建期强校验，不符即失败
+# 构建机若需代理出海：--build-arg HTTPS_PROXY=…（BuildKit 预定义代理参数会注入 RUN 环境）。
+ARG AGY_VERSION=1.6.2-5702762789470208
+ARG AGY_TARBALL_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-x64/cli_linux_x64.tar.gz
+ARG AGY_TARBALL_SHA256=5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a
+
+FROM debian:bookworm-slim AS agy-install
+ARG AGY_VERSION
+ARG AGY_TARBALL_URL
+ARG AGY_TARBALL_SHA256
+# 下载（curl + sha256sum 复核）→ 解包单文件 antigravity → 对解包后二进制算摘要写收据
+# （writeReceipt 同构：{version, sha256, installed_at}；readReceipt 只强校验 sha256 字段，
+# version 允许任意字符串，installed_at 是诊断信息）。收据摘要是「解包后二进制」的摘要，
+# 不是 tar 包摘要——verifyAgyBinary 启动校验算的是磁盘文件（二进制）本身。
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends curl ca-certificates; \
+    curl -fsSL --retry 3 -o /tmp/agy.tar.gz "${AGY_TARBALL_URL}"; \
+    echo "${AGY_TARBALL_SHA256}  /tmp/agy.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/agy; \
+    tar -xzf /tmp/agy.tar.gz -C /opt/agy; \
+    rm -f /tmp/agy.tar.gz; \
+    chmod 755 /opt/agy/antigravity; \
+    printf '{"version":"%s","sha256":"%s","installed_at":"%s"}\n' \
+      "${AGY_VERSION}" \
+      "$(sha256sum /opt/agy/antigravity | cut -d" " -f1)" \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      > /opt/agy/receipt.json; \
+    cat /opt/agy/receipt.json
 
 FROM node:22-bookworm-slim AS contracts-build
 WORKDIR /srv/shared/contracts
@@ -56,6 +94,8 @@ WORKDIR /srv/services/seat-agent
 COPY --from=runtime-deps /srv /srv
 COPY --from=contracts-build /srv/shared/contracts/dist /srv/shared/contracts/dist
 COPY --from=build /srv/services/seat-agent/dist ./dist
+# agy CLI 与安装收据进镜像（只读根文件系统下只读使用，无写需求）。
+COPY --from=agy-install /opt/agy /opt/agy
 
 ENV NODE_ENV=production
 USER node
@@ -67,6 +107,8 @@ RUN node --input-type=module -e "await import('@jupiter/contracts'); await impor
 # AGY_AGENT_SHELL_ENTRY 指定（缺省解析兄弟目录 services/agy-shell/dist/main.js），
 # 部署时须把 agy-shell 的 dist 与 node_modules 挂到 /srv/services/agy-shell，
 # 具体挂载方案与升级陷阱见 services/seat-agent/docs/runbook.md。
+# 对比：agy CLI 本体与安装收据已内置在镜像 /opt/agy（agy-install 层），
+# 部署不再依赖主机 /opt/agy（deploy/k8s/seat-agent.yaml 已删 hostPath）。
 # seat-agent 自身管理接口缺省端口 8790（AGENT_PORT）；未配置 AGENT_SERVICE_TOKEN 时
 # 强制 127.0.0.1 监听，EXPOSE 不代表可从宿主直达。其拉起的 agy-shell 子进程一律
 # AGY_SHELL_PORT=0 内核分配端口（src/shell-process.ts），不走本容器的 EXPOSE。

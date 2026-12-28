@@ -15,8 +15,10 @@
 #
 # 主机前置（九江现场，README 有步骤）：
 # - /data/identities 存在且属主 uid 1000、权限 0700（hostPath 不受 fsGroup 管，
-#   k8s 不会代为 chown，runbook §4）；
-# - /opt/agy 放 agy 发布物（二进制 + 安装收据）。
+#   k8s 不会代为 chown，runbook §4）。
+# agy 供给：agy CLI 与安装收据已内置在 seat-agent 镜像 /opt/agy（Dockerfile
+# agy-install 层，2026-12-28 用户拍板的镜像内置方案），主机不再需要 /opt/agy。
+# 升级 agy = 改 Dockerfile 的 AGY_* ARG 重建镜像并滚动本 Deployment。
 apiVersion: v1
 kind: Secret
 metadata:
@@ -155,11 +157,12 @@ spec:
             # agy-shell 运行树经 emptyDir 供给（initContainer 已灌入）。
             - name: AGY_AGENT_SHELL_ENTRY
               value: /srv/services/agy-shell/dist/main.js
-            # agy 发布物与安装收据在主机 /opt/agy；文件名现场核对（README）。
+            # agy CLI 与安装收据在镜像内 /opt/agy（Dockerfile agy-install 层内置，
+            # 主机无需预置；身份启动时 verifyAgyBinary 按收据校验二进制摘要）。
             - name: AGY_AGENT_AGY_BIN
-              value: /opt/agy/agy
+              value: /opt/agy/antigravity
             - name: AGY_AGENT_RECEIPT_PATH
-              value: /opt/agy/<RECEIPT_FILE_NAME>
+              value: /opt/agy/receipt.json
             # ADC 标准环境变量指向 Secret 挂载文件。
             - name: GOOGLE_APPLICATION_CREDENTIALS
               value: /etc/jupiter/ge/adc.json
@@ -202,9 +205,6 @@ spec:
               mountPath: /srv/services/agy-shell
             - name: identities
               mountPath: /data/identities
-            - name: agy-bin
-              mountPath: /opt/agy
-              readOnly: true
             - name: ge-credentials
               mountPath: /etc/jupiter/ge
               readOnly: true
@@ -248,10 +248,6 @@ spec:
           hostPath:
             path: /data/identities
             type: DirectoryOrCreate
-        - name: agy-bin
-          hostPath:
-            path: /opt/agy
-            type: Directory
         - name: ge-credentials
           secret:
             secretName: seat-agent-secret

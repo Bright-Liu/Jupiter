@@ -4,7 +4,7 @@
 
 ### Requirement: 部署顺序与字段替换文档
 
-`deploy/k8s/README.md` SHALL 说明部署顺序（命名空间与 Secret → 数据库可达性确认 → 迁移 Job → 各 Deployment → 冒烟探活）与逐文件字段替换清单。每个需要九江现场填写的占位符 MUST 在清单中出现，并注明取值来源（现场提供、密钥管理或由脚本生成）。README SHALL 补 seat-agent 上线章节，覆盖：池节点主机前置（`/data/identities` 属主 uid 1000 权限 0700、`/opt/agy` 放 agy 发布物与安装收据）、身份目录 agy 授权态灌入步骤、seat-router 连接 seat-agent 的服务 URL 与服务令牌字段替换及取值来源。冒烟探活 SHALL 包含通道二真实回合验证：经 New API 渠道测试或集群内直调 seat-router `/v1/chat/completions` 完成一回合并返回真实模型内容。agy-shell 运行树灌入与真实 agy 二进制链路首次真机执行时，README 与验证记录 MUST 如实标注验证状态演进，不得冒充已验证。
+`deploy/k8s/README.md` SHALL 说明部署顺序（命名空间与 Secret → 数据库可达性确认 → 迁移 Job → 各 Deployment → 冒烟探活）与逐文件字段替换清单。每个需要九江现场填写的占位符 MUST 在清单中出现，并注明取值来源（现场提供、密钥管理或由脚本生成）。README SHALL 补 seat-agent 上线章节，覆盖：池节点主机前置（`/data/identities` 属主 uid 1000 权限 0700；agy 发布物内置于 seat-agent 镜像 `/opt/agy`，主机无需预置）、身份目录 agy 授权态灌入步骤、seat-router 连接 seat-agent 的服务 URL 与服务令牌字段替换及取值来源。冒烟探活 SHALL 包含通道二真实回合验证：经 New API 渠道测试或集群内直调 seat-router `/v1/chat/completions` 完成一回合并返回真实模型内容。agy-shell 运行树灌入与真实 agy 二进制链路首次真机执行时，README 与验证记录 MUST 如实标注验证状态演进，不得冒充已验证。
 
 #### Scenario: 占位符可对照替换
 
@@ -14,7 +14,7 @@
 #### Scenario: seat-agent 字段替换完整
 
 - **WHEN** 按 README 上线 seat-agent
-- **THEN** 占位符清单覆盖池节点 nodeSelector、`agent-service-token`、GE ADC 凭证、agy 发布物路径与身份凭据来源，无占位符残留进入集群
+- **THEN** 占位符清单覆盖池节点 nodeSelector、`agent-service-token`、GE ADC 凭证与身份凭据来源，无占位符残留进入集群（agy 二进制与收据路径为镜像内置固定值，非现场占位符）
 
 #### Scenario: 通道二真实回合冒烟
 

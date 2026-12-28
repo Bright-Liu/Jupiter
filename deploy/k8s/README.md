@@ -25,8 +25,10 @@ linux/amd64。镜像在 arm64 构建机上交叉构建，全部走占位符，�
    返回 yes。
 3. 镜像仓库：九江可拉取的 registry 地址与项目/命名空间名。
 4. 主机目录（seat-agent 所在池节点）：
-   - `/data/identities` 已创建，属主 uid 1000，权限 0700；
-   - `/opt/agy` 已放 agy 发布物（二进制 + 安装收据），属主 uid 1000。
+   - `/data/identities` 已创建，属主 uid 1000，权限 0700。
+   - agy CLI 无需主机预置：已内置在 seat-agent 镜像 `/opt/agy`（Dockerfile
+     agy-install 层，下载时强校验发布物 sha256 并生成安装收据）。升级 agy =
+     改 Dockerfile 的 `AGY_*` ARG 重建镜像滚动。
 5. 数据库：PG 与 Redis 地址、账号、两个 schema 已规划（见「数据库约定」）。
 
 ## 部署顺序
@@ -176,9 +178,10 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
 
 1. `/data/identities` 存在、属主 uid 1000、权限 0700：hostPath 不受 fsGroup 管，
    k8s 不代为 chown；`sudo install -d -o 1000 -g 1000 -m 0700 /data/identities`。
-2. `/opt/agy` 放 agy 发布物（二进制 + 安装收据）：`AGY_AGENT_AGY_BIN` 默认指向
-   `/opt/agy/agy`，收据文件名填入模板 `<RECEIPT_FILE_NAME>`；期望 sha 校验与
-   version-pin 行为见 services/seat-agent 源码（收据与 sha 至少配其一）。
+2. agy 发布物无需主机预置：seat-agent 镜像已内置 `/opt/agy/antigravity` 与安装收据
+   `/opt/agy/receipt.json`（Dockerfile agy-install 层，构建期校验 tar 包 sha256、按
+   解包后二进制写收据）；模板 `AGY_AGENT_AGY_BIN`/`AGY_AGENT_RECEIPT_PATH` 已指向
+   镜像内路径，无需替换。升级 agy = 改 Dockerfile `AGY_*` ARG 重建镜像滚动。
 
 ### 身份目录与凭据灌入（用户所有权步骤，Agent 不经手凭据明文）
 
@@ -221,7 +224,6 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
 | `<ADC_JSON_CONTENT_PLACEHOLDER>` | seat-agent.yaml | GE ADC 凭证 JSON 全文（服务账号密钥），来自 GE 准备流程（Virgo 号池设计 B 册）；禁止入库 |
 | `<GEMINI_API_KEY_IF_USED>` 等 4 个授权键 | seat-agent.yaml | agy 授权占位；agy CLI 实际消费点在 vendor 内，现场接线前按 E8 设计核对 |
 | `<POOL_NODE_LABEL_KEY>` / `<POOL_NODE_LABEL_VALUE>` | seat-agent.yaml | 池节点标签（如 `kubernetes.io/hostname: jiujiang-pool-01`） |
-| `<RECEIPT_FILE_NAME>` | seat-agent.yaml | `/opt/agy` 下安装收据文件名；`AGY_AGENT_RECEIPT_PATH` 与期望 sha 至少配其一才能启动身份 |
 | `<POSTGRES_PASSWORD>` | postgres-redis-incluster.yaml | 仅试点：in-cluster PG 口令 |
 | `<STORAGE_CLASS_NAME>` | postgres-redis-incluster.yaml（注释内） | 仅试点：集群存储类；用默认 StorageClass 则不填 |
 | `<GE_PROJECT_ID>` / `<GE_APP_ID>` | assistant-adapter.yaml | GE 项目与引擎 ID，属标识不是凭据；取值来源见 Virgo 号池设计的 GE 准备流程 |

@@ -40,5 +40,5 @@
 - 合并纪律：与 add-seat-pool-scheduling、add-capacity-control 同占 `services/seat-router/`，MUST 串行合并；两者剩余任务均在 blocked（E3/E8、E4/E7），无并行改动风险。
 - 契约：错误回程映射只用 platform-contracts 已冻结与 draft 错误码（如 `identity_unavailable`），不新增契约条目。
 - 额度：变绿验证消耗注册身份的坐席额度（通道二各身份独立池，与通道一 lkaixin875 Assistant 日池无关）。身份凭据由用户提供并在池节点准备，本 change 不经手凭据明文。
-- 外部依赖（九江现场）：池节点主机前置（`/data/identities` 属主 uid 1000 权限 0700、`/opt/agy` 放 agy 发布物）、身份目录 agy 授权态灌入、Secret 中 agy 授权键按 E8 结论核对。
+- 外部依赖（九江现场）：池节点主机前置（`/data/identities` 属主 uid 1000 权限 0700；agy 发布物改为内置于 seat-agent 镜像，主机无需预置，2026-12-28 用户拍板）、身份目录 agy 授权态灌入、Secret 中 agy 授权键按 E8 结论核对。
 - E6 判据演进：add-platform-foundation `e6-verification.md` 8.1 的「501 即通过」是历史判据，记录保留原样；本 change 的验证报告记录新判据（渠道真实回合成功）。
