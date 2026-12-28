@@ -6,6 +6,7 @@ import type { Pool } from 'pg';
 import { registerAggregateRoutes } from './routes/aggregate.js';
 import { registerAttemptRoutes } from './routes/attempts.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerIngestRoutes } from './routes/ingest.js';
 import { registerReconciliationRoutes } from './routes/reconciliation.js';
 import { registerSnapshotRoutes } from './routes/snapshots.js';
 import type { LedgerConfig } from './config.js';
@@ -35,7 +36,9 @@ export interface BuildAppDeps {
  * statusCode 渲染，其余一律 500 internal_error 且不回显原始错误内容。
  */
 export function buildApp(deps: BuildAppDeps): FastifyInstance {
-  const app = Fastify({ logger: false });
+  // bodyLimit 来自 LEDGER_BODY_LIMIT_BYTES（tasks 1.4/1.7）：超限的 413 保留
+  // 框架响应语义，错误处理器对框架层 4xx 原样透传（见下方注释）。
+  const app = Fastify({ logger: false, bodyLimit: deps.config.bodyLimitBytes });
   const metrics = deps.metrics ?? createLedgerMetrics();
 
   // 台账查询路由的处理时长观测（label route = 路由模式，如 /ledger/v1/attempts）。
@@ -58,6 +61,21 @@ export function buildApp(deps: BuildAppDeps): FastifyInstance {
       });
       return;
     }
+    // 框架层 4xx（如请求体超 bodyLimit 的 413、坏 JSON 的 400）：保留框架响应
+    // 语义，不改写为 invalid_parameter（design.md D1 / tasks 1.7——条数超限才是
+    // 路由层 400）；补 request_id 便于关联。message 是框架固定文案，不含提交值。
+    const frameworkError = error as { statusCode?: unknown; code?: unknown; message?: unknown };
+    const frameworkStatus = frameworkError.statusCode;
+    if (typeof frameworkStatus === 'number' && frameworkStatus >= 400 && frameworkStatus < 500) {
+      const code = frameworkError.code;
+      await reply.status(frameworkStatus).send({
+        statusCode: frameworkStatus,
+        code: typeof code === 'string' && code.length > 0 ? code : 'framework_error',
+        message: typeof frameworkError.message === 'string' ? frameworkError.message : 'request rejected',
+        request_id: request.id,
+      });
+      return;
+    }
     // 非受控错误：不回显细节（可能含连接串等敏感内容），只给局部码
     await reply.status(500).send({
       error: {
@@ -74,6 +92,7 @@ export function buildApp(deps: BuildAppDeps): FastifyInstance {
     metrics,
     syncMetrics: deps.syncMetrics,
   });
+  registerIngestRoutes(app, { config: deps.config, pool: deps.pool });
   registerAttemptRoutes(app, deps);
   registerAggregateRoutes(app, deps);
   registerSnapshotRoutes(app, deps);

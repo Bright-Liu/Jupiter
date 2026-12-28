@@ -60,6 +60,12 @@ beforeAll(async () => {
     hungTimeoutMs: 300_000,
     hungScanIntervalMs: 30_000,
     reconciliationDiffThresholdPct: 5,
+    writerTokens: [ADMIN_TOKEN],
+    ingestMaxBatch: 200,
+    bodyLimitBytes: 1_048_576,
+    queryMaxRangeDays: 31,
+    retentionDays: 180,
+    aggregateRetentionDays: 400,
   };
   app = buildApp({ config, pool });
   client = new LedgerClient(pool, { flushIntervalMs: 0 });
@@ -522,6 +528,12 @@ describe('reconciliation diffs metric', () => {
         hungTimeoutMs: 300_000,
         hungScanIntervalMs: 30_000,
         reconciliationDiffThresholdPct: 5,
+    writerTokens: [ADMIN_TOKEN],
+    ingestMaxBatch: 200,
+    bodyLimitBytes: 1_048_576,
+    queryMaxRangeDays: 31,
+    retentionDays: 180,
+    aggregateRetentionDays: 400,
       },
       pool,
       metrics: createLedgerMetrics(),

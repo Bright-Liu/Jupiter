@@ -78,3 +78,42 @@ export function requireAnyAdmin(config: LedgerConfig): PreHandler {
     authenticateAdmin(request as FastifyRequest, config);
   };
 }
+
+/**
+ * ingest 写入平面的身份判定（complete-ledger-pipeline tasks 1.5 / design.md D2）。
+ *
+ * 命中 writer 集合 → 'writer'（仅 ingest 端点）；命中 admin 集合 → 'admin'
+ * （break-glass 与手工重放）。ops 令牌与 sk-seat- caller key 都是越权：
+ * ops 是只读角色，caller key 不得进入服务间平面，一律 403 admin_role_denied；
+ * 其余（缺失/畸形/未知令牌）401 admin_auth_required。
+ * 不新增错误码，错误消息不含任何令牌值。
+ */
+export function authenticateWriter(request: FastifyRequest, config: LedgerConfig): 'writer' | 'admin' {
+  const header = request.headers.authorization;
+  const token = typeof header === 'string' && header.startsWith('Bearer ')
+    ? header.slice('Bearer '.length).trim()
+    : '';
+  if (token.length === 0) {
+    throw new AppError('admin authentication required', { code: 'admin_auth_required' });
+  }
+  if (matchesAnyToken(token, config.writerTokens)) return 'writer';
+  if (matchesAnyToken(token, config.adminTokens)) return 'admin';
+  if (matchesAnyToken(token, config.opsTokens)) {
+    throw new AppError('ops role is read-only; writer token required for this endpoint', {
+      code: 'admin_role_denied',
+    });
+  }
+  if (token.startsWith('sk-seat-')) {
+    throw new AppError('caller keys are not valid for the ledger write API', {
+      code: 'admin_role_denied',
+    });
+  }
+  throw new AppError('admin authentication required', { code: 'admin_auth_required' });
+}
+
+/** ingest 写入守卫：writer 或 admin 放行，ops/caller key 403，无/未知令牌 401。 */
+export function requireWriter(config: LedgerConfig): PreHandler {
+  return async (request) => {
+    authenticateWriter(request as FastifyRequest, config);
+  };
+}
