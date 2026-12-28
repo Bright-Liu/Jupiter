@@ -12,6 +12,12 @@ service-account*.json
 token*.json
 *-token.txt
 
+# egress-tunnel SSH 密钥脚本产出（harden-egress-network design D3）：私钥严禁入库。
+# gen-ssh-key.sh 缺省产出到仓库外 mktemp 临时目录；以下模式兜底挡仓库内的误生成。
+deploy/egress-tunnel/.keys/
+jupiter_egress_tunnel_ed25519
+jupiter_egress_tunnel_ed25519.pub
+
 # Agent 工作流执行期产物，不入库；规格与计划在 openspec/ 和 docs/superpowers/
 # .superpowers/ 是 subagent-driven-development 的任务简报与进度，目录内自带 .gitignore（内容 *），根级再兜底
 .superpowers/
