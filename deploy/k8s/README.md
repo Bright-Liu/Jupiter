@@ -11,7 +11,7 @@ linux/amd64。镜像在 arm64 构建机上交叉构建，全部走占位符，�
 | `seat-ledger.yaml` | 台账服务：ConfigMap + Secret + Deployment(1 副本) + Service |
 | `seat-agent.yaml` | 坐席执行面：Secret + Deployment(1 副本起步，initContainer 灌 agy-shell 运行树) |
 | `web-console.yaml` | 管理控制台：nginx ConfigMap + Deployment(2 副本) + Service |
-| `assistant-adapter.yaml` | 通道一适配器：ConfigMap + Secret + Deployment(2 副本) + Service（2026-12-27 已在九江集群试点部署，记录与限制见「验证状态」节） |
+| `assistant-adapter.yaml` | 通道一适配器：ConfigMap + Secret + OAuth 凭据 Secret `assistant-adapter-ge-oauth` + ServiceAccount/Role（轮换回写） + Deployment(2 副本) + Service（2026-12-27 已在九江集群试点部署，记录与限制见「验证状态」节；凭据自动续期见「GE OAuth 凭据自动续期」节） |
 | `postgres-redis-incluster.yaml` | ⚠️ 仅试点：in-cluster PG/Redis（StatefulSet + PVC） |
 | `network-policies.yaml` | 网络策略：default-deny ingress + 按调用关系放行（见「安全基线」节） |
 
@@ -511,6 +511,9 @@ rclone lsf s3:jupiter-identities/
 | `<STORAGE_CLASS_NAME>` | postgres-redis-incluster.yaml（注释内） | 仅试点：集群存储类；用默认 StorageClass 则不填 |
 | `<GE_PROJECT_ID>` / `<GE_APP_ID>` | assistant-adapter.yaml | GE 项目与引擎 ID，属标识不是凭据；取值来源见 Virgo 号池设计的 GE 准备流程 |
 | `<GE_BEARER_TOKEN>` | assistant-adapter.yaml | GE 上游 Bearer 令牌，约 1 小时过期；续期步骤见「验证状态」节的试点限制；禁止入库 |
+| `<GE_OAUTH_CLIENT_ID>` | assistant-adapter.yaml | OAuth 客户端 ID（GE OAuth 凭据自动续期）。用户选定路线签发后由用户本人灌入集群 Secret（`--from-file`，见「GE OAuth 凭据自动续期」节），值不落仓库 |
+| `<GE_OAUTH_CLIENT_SECRET>` | assistant-adapter.yaml | OAuth 客户端密钥（GE OAuth 凭据自动续期）。来源同上行；随 Secret 管理，禁止入库 |
+| `<GE_OAUTH_REFRESH_TOKEN>` | assistant-adapter.yaml | 长期刷新令牌（GE OAuth 凭据自动续期），最高敏感级。来源同上行；轮换后由 adapter 回写器更新本键，禁止入库 |
 | `<PROXY_USER>` / `<PROXY_PASSWORD>` / `<PROXY_HOST>` / `<PROXY_PORT>` | assistant-adapter.yaml | 出海 HTTP 代理的账号与地址；九江现场复用公司海外 Squid，凭证禁止入库。adapter 已切换集群内代理（harden-egress-network），本行仅回滚保留，勿删；清理归 tasks 3.6 |
 | `<GEMINI_API_KEY>` | seat-router.yaml | PAYG 付费兜底的官方 API 凭据（Gemini Developer API key）。用户本人在 Google 控制台创建（限制可用 API、项目与引用方，见 docs/auth-and-billing.md「PAYG 付费兜底 runbook」），只填进集群 Secret，真值绝不入库。轮换 = 控制台新建 key → 替换 Secret → `rollout restart deploy/seat-router` → 吊销旧 key。注意与 seat-agent.yaml 的 `<GEMINI_API_KEY_IF_USED>`（agy 授权占位）是两个不同键，互不相干 |
 | `<VERTEX_SA_JSON>` | seat-router.yaml | PAYG 付费兜底的官方 API 凭据（Vertex AI 服务账号 JSON 全文）。仅 `PAYG_PROVIDER: "vertex"` 时填真值，最小 IAM 角色（`roles/aiplatform.user`）；创建、轮换与吊销同上 runbook。gemini-dev 模式下保留占位符即可 |
@@ -542,10 +545,15 @@ rclone lsf s3:jupiter-identities/
 
 本目录全部 workload 已按 P0 加固基线配置：
 
-- Pod 级：六个 workload（router/ledger/agent/console Deployment、PG/Redis
+- Pod 级：其余 workload（router/ledger/agent/console Deployment、PG/Redis
   StatefulSet、migrate Job）都不挂 ServiceAccount token
-  （automountServiceAccountToken: false，均不访问 k8s API）；seccompProfile
-  统一 RuntimeDefault（容器运行时默认 profile）。
+  （automountServiceAccountToken: false，不访问 k8s API）；seccompProfile
+  统一 RuntimeDefault（容器运行时默认 profile）。assistant-adapter 例外
+  （ge-credential-lifecycle）：挂专用 ServiceAccount `assistant-adapter`
+  并开启 token 注入，token 只用于 refresh_token 轮换回写单个 Secret；
+  Role/RoleBinding `assistant-adapter-ge-oauth-writer` 经 resourceNames
+  限定 `assistant-adapter-ge-oauth`，仅 get/update/patch，不授 list/watch
+  与全量 Secret 读。
 - 容器级（seat-router、seat-ledger、seat-agent 含 initContainer、migrate Job、
   web-console）：allowPrivilegeEscalation: false、capabilities 全部 drop、
   readOnlyRootFilesystem: true。临时文件走 emptyDir 挂载的 /tmp；web-console
@@ -589,6 +597,428 @@ rclone lsf s3:jupiter-identities/
    无标签临时 Pod 打 seat-router:3000 应不通。
 6. seat-agent 滚动更新：旧 Pod 在 preStop 睡满 10s 后才收 SIGTERM，在跑回合
    不被 360s 宽限之外的路径打断。
+
+## GE OAuth 凭据自动续期（ge-credential-lifecycle）
+
+通道一的 GE 上游鉴权从「静态 Bearer 令牌 + 人工四步续期」升级为 adapter 内自动刷新
+（add-ge-credential-refresh）。GE 指 streamAssist（Google 侧上游模型服务）；refresh
+grant 指 OAuth 2.0 用长期 refresh_token 换新短期 access token 的标准流程。凭据由哪个
+OAuth 路线签发（A 自有 GCP OAuth 客户端 / B gcloud ADC）由用户书面裁决，记录在
+change design「路线裁决记录」；本节对所有路线中立，操作差异只在「三个值从哪来」。
+
+### 架构与状态机（design D2）
+
+assistant-adapter 内的 OAuthRefreshTokenProvider（OAuth 刷新令牌提供者，
+`CredentialProvider` 端口的实现）从只读挂载卷 `/etc/jupiter/ge-oauth` 读取
+client_id、client_secret、refresh_token 三个键文件。access token 剩余有效期低于
+提前量（`GE_OAUTH_REFRESH_SKEW_SECONDS`，缺省 300 秒）时主动向 token 端点（缺省
+`https://oauth2.googleapis.com/token`）发起刷新，全程不重启 Pod。凭据目录缺位时
+自动回退静态 `GE_BEARER_TOKEN`（迁移与回滚都依赖这一行为）。内部状态机七个状态，
+经 `/metrics` 的 `jupiter_ge_credential_state`（gauge，`state` 标签）暴露：
+
+| 状态 | 含义 |
+| :--- | :--- |
+| `unconfigured` | 凭据目录或必需键缺失。取令牌抛 `credential_missing`（对外 503），不发无凭证请求 |
+| `cold` | 三键已读到，尚无 access token。首次取令牌触发刷新 |
+| `active` | 剩余有效期大于提前量。直接返回缓存令牌 |
+| `refreshing` | 刷新在途。并发调用共享同一次刷新（进程内单飞），token 端点只收到一次请求 |
+| `refresh_failing` | 可重试失败（网络、超时、5xx、429）。指数退避加抖动重试；旧令牌未过期继续服务 |
+| `invalid_grant` | token 端点 400 `invalid_grant`（refresh_token 被吊销、客户端不匹配等）。停止高频重试，按慢探测间隔（缺省 10 分钟）放行重试；立即告警 |
+| `revoked_local` | 检测到凭据文件被删或清空。立即擦除内存令牌，回到 `unconfigured` |
+
+配套指标（名称以 shared/contracts 注册表登记为准）：`jupiter_ge_token_expires_in_seconds`
+（剩余秒数）、`jupiter_ge_credential_refresh_total`（刷新结果计数，`result` 标签含
+success / invalid_grant / invalid_client / timeout / network / http_4xx / http_429 /
+http_5xx）、`jupiter_ge_credential_refresh_consecutive_failures`（连续失败次数）。
+
+双副本防轮换互踩：刷新前经 Redis 短锁互斥（键 `jupiter:ge-oauth:refresh-lock`，
+锁值是随机持有者标识，不含令牌）。刷新响应返回新 refresh_token 时先更新内存，再经
+Kubernetes API 回写 Secret。回写失败保留 Secret 旧值，内存新值继续服务，按退避重试
+并发 `rotation_persist_failed` 审计事件。可调参数全部带代码缺省值（见
+assistant-adapter.yaml ConfigMap 注释），需要覆盖时再占键。
+
+### 授权与灌入（tasks 0.6，用户操作，Agent 不经手值）
+
+三个值（client_id、client_secret、refresh_token）来自用户选定路线签发。红线：值不进
+聊天、仓库、命令行明文参数与 shell 历史；操作全程只用文件传递。
+
+1. 用户在受控机器把三个值分别写入 0600 临时文件：
+
+```bash
+umask 077
+mkdir -p /tmp/jupiter-ge-oauth
+# 在 /tmp/jupiter-ge-oauth/ 下分别创建 client_id、client_secret、refresh_token
+# 三个文件，每个文件只存一个值（编辑器或重定向均可，值不出现在命令行参数里）。
+ls -l /tmp/jupiter-ge-oauth
+# 期望：恰好三个文件条目，权限均为 -rw-------（0600）。权限不对时 chmod 600 逐个修正。
+```
+
+2. 灌入集群。`--from-file` 从文件读值，不经 `--literal`、不经命令行参数：
+
+```bash
+kubectl -n <NAMESPACE> create secret generic assistant-adapter-ge-oauth \
+  --from-file=client_id=/tmp/jupiter-ge-oauth/client_id \
+  --from-file=client_secret=/tmp/jupiter-ge-oauth/client_secret \
+  --from-file=refresh_token=/tmp/jupiter-ge-oauth/refresh_token
+# 期望输出：secret/assistant-adapter-ge-oauth created
+# 覆盖式重灌（Secret 已存在时）：
+# kubectl -n <NAMESPACE> create secret generic assistant-adapter-ge-oauth \
+#   --from-file=... --dry-run=client -o yaml | kubectl apply -f -
+# 期望输出：secret/assistant-adapter-ge-oauth configured
+```
+
+3. 不打印值核对（两条命令都只碰元数据）：
+
+```bash
+kubectl -n <NAMESPACE> get secret assistant-adapter-ge-oauth -o jsonpath='{.data}' | wc -c
+# 期望：一个整数（三键 base64 内容的 JSON 总字节数，量级数百，随真实值长度变化）。
+# 判读：NotFound = Secret 未建；明显偏小（如低于 100）= 有键为空，回查第 1 步文件内容。
+
+kubectl -n <NAMESPACE> get secret assistant-adapter-ge-oauth \
+  -o go-template='{{range $k,$_ := .data}}{{$k}}{{"\n"}}{{end}}'
+# 期望：恰好三行键名——client_id、client_secret、refresh_token；无任何值回显。
+```
+
+4. 登记非密标签与注解（v1 凭据登记落点，只存身份 ID、状态与时间戳）：
+
+```bash
+kubectl -n <NAMESPACE> label secret assistant-adapter-ge-oauth \
+  jupiter/channel=channel1 jupiter/credential-status=active
+# 期望输出：secret/assistant-adapter-ge-oauth labeled
+
+kubectl -n <NAMESPACE> annotate secret assistant-adapter-ge-oauth \
+  jupiter/identity-id=<IDENTITY_ID> jupiter/rotated-at=<签发UTC时间>
+# 期望输出：secret/assistant-adapter-ge-oauth annotated
+```
+
+身份 ID 用不透明标识。邮箱不进标签与注解（红线见「员工离职核对清单与登记红线」节）。
+
+5. 删除临时文件：
+
+```bash
+rm -rf /tmp/jupiter-ge-oauth
+ls /tmp/jupiter-ge-oauth
+# 期望：No such file or directory（删净）。
+```
+
+占位段纪律：模板里 assistant-adapter-ge-oauth 段的三键是占位符（`<GE_OAUTH_*>`），
+把该段 apply 进集群会把真值覆盖回占位符（yaml 内注释同警示）。已灌真实值后，重新
+apply 模板不得再包含该 Secret 段；Secret 生命周期只由第 2 步的 `--from-file` 命令
+管理。误 apply 了占位段的恢复方法：立即重跑第 2 步覆盖式重灌，然后看 `/metrics`；
+状态仍不是 `active` 就 `rollout restart deploy/assistant-adapter` 一次（清内存重读）。
+
+### 渲染件与占位替换纪律（tasks 3.3，render.mjs 重建方式）
+
+历史渲染工具 `/tmp/jupiter-ge-deploy/render.mjs` 是易失临时件，已随 /tmp 清理丢失，
+未入库。它只做两件无密职责：把模板中的 `<GE_BEARER_TOKEN>` 占位替换为受控文件中的
+值；输出剩余分钟摘要而不打印令牌。需要渲染时按下面命令形态重建（值经文件，不经
+命令行参数；渲染件放 0600 临时文件，用后删除）：
+
+```bash
+# 1) 取模板进 0600 临时目录（渲染件不落仓库工作区）：
+umask 077
+mkdir -p /tmp/jupiter-ge-render
+cp deploy/k8s/assistant-adapter.yaml /tmp/jupiter-ge-render/assistant-adapter.yaml
+
+# 2) 占位替换（真值预先存进 0600 受控文件 ge_token；替换命令里只有文件路径，无值。
+#    若值含 | & \ 字符 sed 会出错，改用编辑器手动替换，值仍只在编辑器内存里）：
+sed -i "s|<GE_BEARER_TOKEN>|$(cat /tmp/jupiter-ge-render/ge_token)|" \
+  /tmp/jupiter-ge-render/assistant-adapter.yaml
+
+# 3) 非敏感摘要（不打印令牌）：
+grep -c '<GE_BEARER_TOKEN>' /tmp/jupiter-ge-render/assistant-adapter.yaml
+# 期望：0（占位残留计数为 0）。非 0 = 有占位未替换，禁止 apply。
+echo "token age: $(( ( $(date +%s) - <签发epoch秒> ) / 60 )) min / 60 min"
+# 剩余分钟摘要只输出数字。
+
+# 4) apply 渲染件后删除：
+kubectl -n <NAMESPACE> apply -f /tmp/jupiter-ge-render/assistant-adapter.yaml
+# 期望：各资源行 created/configured；报 image tag 等字段非法 = 有占位未替换。
+rm -rf /tmp/jupiter-ge-render
+```
+
+仓内纪律：任何脚本（仓内或临时件）不得包含真实令牌、client_secret 或钥匙串提取
+逻辑（路线 C 禁令，spec「路线合规门」）。本 change 未把渲染工具收敛为仓内脚本
+（遗留登记见 change 最终报告）。自查方式：以真实凭据特征串对仓库全量 grep，特征串
+样例不在本文档落字（避免扩散），命中即违规。
+
+### 迁移五步（design D8）
+
+前置：design「路线裁决记录」已书面填写；用户已完成所选路线授权并拿到三个值
+（「授权与灌入」节第 1 步）。
+
+第 1 步 双 provider 新镜像先行（回归门）：
+
+```bash
+# 渲染 assistant-adapter.yaml：替换 <NAMESPACE>/<REGISTRY>/<PROJECT>/<GIT_SHA>
+# 等占位，并把 assistant-adapter-ge-oauth 的 Secret 段整段注释（占位三键不进集群，
+# 理由见「授权与灌入」节占位段纪律）；SA/Role/RoleBinding/ConfigMap/Deployment
+# 等其余段照常保留。
+kubectl apply -f assistant-adapter.yaml
+kubectl -n <NAMESPACE> rollout status deploy/assistant-adapter
+```
+
+期望：apply 输出各资源行 created/configured，rollout status 输出
+`successfully rolled out`。回归门判读：此时集群无 OAuth Secret，挂载目录为空，
+provider 回退静态 `GE_BEARER_TOKEN`，行为与迁移前完全一致（`/health/live`、
+`/health/ready` 200，对话冒烟正常）。出现新增 5xx 或 credential 错误先停下排查，
+不进下一步。
+
+第 2 步 建 OAuth Secret：按「授权与灌入」节第 2–5 步执行。Secret 就位后 kubelet
+把键文件同步进已挂载卷（约 1 分钟内），provider 短 TTL 重读后自动完成首次刷新，
+无需 rollout restart。
+
+第 3 步 核对挂载模板（第 1 步已整段 apply 时本步只是核对，不重复 apply）：
+
+```bash
+kubectl -n <NAMESPACE> get deploy assistant-adapter \
+  -o jsonpath='{.spec.template.spec.containers[0].volumeMounts}'
+```
+
+期望：列表含 name `ge-oauth-credentials`、mountPath `/etc/jupiter/ge-oauth`、
+readOnly true 的条目。若第 1 步渲染件漏了挂载段，补 apply 后重跑「授权与灌入」
+第 2 步覆盖式灌入，再进入验证。
+
+第 4 步 验证（三条证据齐了才算迁移验证通过）：
+
+```bash
+# 证据一：/metrics 状态 gauge
+kubectl -n <NAMESPACE> port-forward svc/assistant-adapter 3000:3000 &
+curl -s http://127.0.0.1:3000/metrics | grep 'jupiter_ge_credential_state'
+# 期望：jupiter_ge_credential_state{state="active"} 1；实现若只渲染当前状态一条
+# 序列，其 state 标签同样应为 active。
+# 判读：refresh_failing 或 invalid_grant 为 1 → 见「告警移交草案」阈值并按
+# 「回滚 runbook」处置。
+
+# 证据二：日志刷新成功事件
+kubectl -n <NAMESPACE> logs deploy/assistant-adapter --tail=200 | grep refresh_succeeded
+# 期望：结构化日志行含 refresh_succeeded 与剩余秒数，无令牌明文。
+# grep 无输出两种可能：还没有请求触发过取令牌（先做证据三再回看）；
+# 或镜像不含新 provider（核对 <GIT_SHA> 是否为新镜像）。
+# logs deploy/ 只读一个副本；查另一副本用
+# kubectl -n <NAMESPACE> get pods -l app.kubernetes.io/name=assistant-adapter
+# 取 Pod 名后 kubectl -n <NAMESPACE> logs <pod>。
+
+# 证据三：对话冒烟（烧额度，执行前须用户确认）
+curl -s http://127.0.0.1:3000/v1/chat/completions \
+  -H "Authorization: Bearer <CALLER_APIKEY>" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ge-streamassist","messages":[{"role":"user","content":"冒烟：回答OK"}]}'
+# 期望 200 与模型内容。502 = 见「过期现象与排障口径」，先查凭据，勿当出海故障。
+```
+
+第 4 条证据（token 端点 CONNECT 200）见「token 端点网络依赖」节。
+
+第 5 步 观察期后移除静态 `GE_BEARER_TOKEN`。观察期建议不少于 1 天（access token
+约 1 小时有效，正常应累计 20 次以上 refresh_succeeded）。用户批准后：
+
+```bash
+# 渲染件删除 assistant-adapter-secret 的 GE_BEARER_TOKEN 键与 Deployment 对应
+# env 引用（Secret 段仍不得出现在渲染件，理由同占位段纪律），apply 并核对滚动：
+kubectl apply -f assistant-adapter.yaml
+kubectl -n <NAMESPACE> rollout status deploy/assistant-adapter
+```
+
+期望：`successfully rolled out`；`/metrics` 仍 `active`，对话不受影响。旧模板在
+git 历史保留，回滚见下节。
+
+### 过期现象与排障口径（tasks 3.2）
+
+令牌过期且刷新未恢复时的现象：对话请求对外 502 `internal_error`，台账 error_class
+为 `upstream_status_401`（2026-12-27 试点实测）。判读顺序：先查 `/metrics` 凭据
+状态与 adapter 日志刷新事件，再查代理链路。凭据失效的证据是刷新失败事件且状态非
+`active`。出海故障的证据是 Squid 日志连业务域名的 CONNECT 都没有。先续期或先修
+刷新，勿把凭据问题当出海故障排障。
+
+### 回滚 runbook（design D6 降级路径）
+
+触发条件：刷新运行时整体异常、OAuth 凭据失效且短期无法重新授权、迁移验证不过。
+
+1. apply 旧版模板恢复 `GE_BEARER_TOKEN`：
+
+```bash
+umask 077 && mkdir -p /tmp/jupiter-ge-rollback
+git log --oneline -- deploy/k8s/assistant-adapter.yaml
+# 期望：列出该文件的提交历史；取本 change 合入前的短 sha。
+git show <迁移前SHA>:deploy/k8s/assistant-adapter.yaml \
+  > /tmp/jupiter-ge-rollback/assistant-adapter.yaml
+# 渲染件含 <GE_BEARER_TOKEN> 占位，按「渲染件与占位替换纪律」填入新取的短期令牌。
+kubectl apply -f /tmp/jupiter-ge-rollback/assistant-adapter.yaml
+kubectl -n <NAMESPACE> rollout restart deploy/assistant-adapter
+kubectl -n <NAMESPACE> rollout status deploy/assistant-adapter
+```
+
+期望：restart 输出 `deployment.apps/assistant-adapter restarted`；rollout status
+输出 `successfully rolled out`。镜像无需回退：旧模板不含 OAuth 卷，新镜像检测不到
+凭据目录自动走静态 provider。OAuth Secret 可保留不挂载（不影响运行）；属吊销场景
+则按「吊销 runbook」删除。渲染件内含令牌真值，用后 `rm -rf /tmp/jupiter-ge-rollback`。
+
+2. 手动四步续期（降级手段，同「验证状态」节试点限制第 1 条）：取新短期令牌存 0600
+受控文件 → 渲染件替换 `<GE_BEARER_TOKEN>` → `kubectl apply -f <渲染件>` →
+`kubectl -n <NAMESPACE> rollout restart deploy/assistant-adapter`。期望 restart 输出
+`deployment.apps/assistant-adapter restarted`。只 apply 不 restart 不生效的原因：
+`GE_BEARER_TOKEN` 经 env 注入，容器只在启动时读取；Secret 变更不触发 Deployment
+滚动，Pod 模板未变就不重建容器。
+
+3. 镜像缺陷时才切旧 tag（配置与凭据问题不回镜像）：
+
+```bash
+kubectl -n <NAMESPACE> set image deploy/assistant-adapter \
+  assistant-adapter=<REGISTRY>/<PROJECT>/assistant-adapter:<迁移前GIT_SHA>
+kubectl -n <NAMESPACE> rollout status deploy/assistant-adapter
+```
+
+期望：`deployment.apps/assistant-adapter image updated` 与
+`successfully rolled out`。
+
+### token 端点网络依赖（tasks 3.4）
+
+token 请求复用 ConfigMap 既有 `HTTPS_PROXY` 出海。adapter 模板已指向集群内代理
+`egress-proxy:3128`（harden-egress-network design D7 的 SSH 隧道拓扑）。token 端点
+`oauth2.googleapis.com:443` 与 GE 业务端点同属 `*.googleapis.com:443` 域族，代理
+放行面不变：不需要改 `NO_PROXY`，也不需要改 network-policies.yaml。Node 原生
+fetch 不自动读 `HTTPS_PROXY`，token 客户端复用上游客户端的代理装配（镜像实现负责，
+单测覆盖；真机首验以下面日志证据为准）。
+
+验证方法：代理侧出现到 token 端点的 CONNECT 200。只看域名与状态码，不打印代理
+认证头：
+
+```bash
+# 在出海服务器核对（集群内隧道形态下流量经服务器环回 Squid 的访问日志）：
+sudo grep 'oauth2.googleapis.com:443' /var/log/moldex-proxy/http-access.log | tail -3
+# 期望：最近记录含 CONNECT、TCP_TUNNEL/200 与目标域名 oauth2.googleapis.com:443。
+# 判读：adapter 日志有 refresh_failed(network) 而这里无新记录 = token 请求没走
+# 代理，回查镜像代理装配。日志只取域名与状态码字段，认证信息不复制不留存。
+```
+
+harden-egress-network 已把 adapter 模板切到集群内代理（真机 apply 与验证见
+「egress 加固 runbook」节）。若按其分级回滚退回海外 Squid 直连形态，本节命令同样
+适用。回滚形态下「代理明文 Basic 认证」风险沿用「验证状态」节试点限制第 2 条的
+处置状态。
+
+### 吊销 runbook（tasks 4.1）
+
+吊销要两层同时做：Google 侧让旧令牌服务端立即失效；集群侧清掉 Secret 并重启清
+内存。只做 Google 侧不清集群：集群里留着的 refresh_token 仍可被重新挂载使用。
+只清集群不做 Google 侧：已发出的 access token 在 Google 侧最长还有约 1 小时
+有效期。全程任何命令不得打印令牌。
+
+第 1 步 Google 侧失效（两式二选一）。
+
+式一 revoke 端点，token 从集群 Secret 读入，经管道传给 curl，不出现在命令行
+参数：
+
+```bash
+kubectl -n <NAMESPACE> get secret assistant-adapter-ge-oauth \
+  -o jsonpath='{.data.refresh_token}' | base64 -d \
+| { printf 'token='; cat; } \
+| curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+    -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-binary @- https://oauth2.googleapis.com/revoke
+# 期望输出：200（吊销请求送达并受理）。
+# 判读：400 = 令牌已失效或键值不对；两种输出都说明服务端不再接受该令牌，继续第 2 步。
+# 失败处置：本机 base64 不认 -d 时（macOS 旧版用 -D）换解码参数重试；
+# 连接失败或超时先核对网络与域名，仍失败改走式二；
+# Google 侧未确认失效前不得宣布吊销完成。
+```
+
+式二 管理台撤销：在 Google 账号安全页（或 Workspace 管理控制台）移除该 OAuth
+客户端的授权。浏览器操作无命令，完成判据是授权条目消失。效果与 revoke 200 等同
+（该客户端签发的 refresh_token 与 access token 失效）。
+
+第 2 步 集群侧清凭据（两式选一）：
+
+```bash
+# 式一 删除 Secret（最彻底，对象消失）：
+kubectl -n <NAMESPACE> delete secret assistant-adapter-ge-oauth
+# 期望输出：secret "assistant-adapter-ge-oauth" deleted
+
+# 式二 patch 清空三键并留壳审计（保留对象与标签，便于事后检索登记状态）：
+kubectl -n <NAMESPACE> patch secret assistant-adapter-ge-oauth \
+  -p '{"data":{"client_id":"","client_secret":"","refresh_token":""}}'
+kubectl -n <NAMESPACE> label secret assistant-adapter-ge-oauth \
+  jupiter/credential-status=revoked --overwrite
+# 期望输出：secret/assistant-adapter-ge-oauth patched
+# 与 secret/assistant-adapter-ge-oauth labeled
+```
+
+两式差异：删除式不留任何对象。patch 式保留对象壳与 `credential-status=revoked`
+标签供审计，空值键文件触发与删除相同的 fail-closed（文件读取为空按凭据缺失处理）。
+需要审计留痕用式二，否则式一。
+
+第 3 步 立即清内存：
+
+```bash
+kubectl -n <NAMESPACE> rollout restart deploy/assistant-adapter
+kubectl -n <NAMESPACE> rollout status deploy/assistant-adapter
+```
+
+期望：`deployment.apps/assistant-adapter restarted` 与 `successfully rolled out`。
+不重启的兜底：provider 在文件缓存 TTL（缺省 30 秒）内检测到凭据消失也会
+fail-closed。重启的意义是立即清掉两副本内存令牌，不等缓存周期。
+
+第 4 步 验证清单：
+
+```bash
+kubectl -n <NAMESPACE> port-forward svc/assistant-adapter 3000:3000 &
+curl -s http://127.0.0.1:3000/metrics | grep 'jupiter_ge_credential_state'
+# 期望：state="unconfigured" 为 1，state="active" 为 0。
+
+kubectl -n <NAMESPACE> logs deploy/assistant-adapter --tail=100 | grep credential_revoked_local
+# 期望：命中结构化审计事件行，行内无令牌明文；无命中 = 吊销检测事件未发出，查镜像版本。
+```
+
+对话请求失败形态：带 caller key 调 `/v1/chat/completions` 返回 credential 类错误
+（503 `credential_missing` 或 502），adapter 无成功上游调用。代理侧核对：按
+「token 端点网络依赖」节命令查日志，无新的 CONNECT 200。审计归档：操作人、时间、
+动作与事件检索记录一并归档（离职工单走「员工离职核对清单」表）。
+
+### 员工离职核对清单与登记红线（tasks 4.2）
+
+| # | 动作 | 操作面 | 完成判据 |
+| :--- | :--- | :--- | :--- |
+| 1 | 停用 Google 账号或撤销该应用授权 | Google 管理台 / 账号安全页（用户或管理员） | 授权条目消失或账号停用生效 |
+| 2 | 确认 revoke 完成 | 「吊销 runbook」第 1 步 | revoke 200 或管理台撤销完成 |
+| 3 | 删除或清空 OAuth Secret，重启清内存 | 「吊销 runbook」第 2、3 步 | Secret 删除或三键清空，rollout 完成 |
+| 4 | 停用 caller key 与 New API 渠道 | seat-router 管理面 caller 停用与 New API 渠道管理 | caller 查询为停用态；New API 渠道禁用 |
+| 5 | 滚动后验证无残留成功调用 | 「吊销 runbook」第 4 步 | 状态非 active；无新 CONNECT 200；无新 refresh_succeeded |
+| 6 | 审计归档 | 操作人 | 归档操作人、时间、动作与事件检索记录 |
+
+登记红线（ADR-007 契约红线的 v1 落点）：
+
+- 凭据登记只允许四类字段：身份 ID（不透明标识）、Secret 或卷引用（namespace/name）、
+  状态、时间戳。v1 落点是 Secret 标签与注解（`jupiter/identity-id`、
+  `jupiter/channel`、`jupiter/credential-status`、`jupiter/rotated-at`）。
+- 禁止把 OAuth 明文与 refresh_token 存入 PostgreSQL、Redis、文档或聊天记录。
+- 邮箱只允许出现在集群外核对表（本表与离职工单），不进集群任何存储与日志。
+- 未来多身份需要库表时另立 change，schema 先过 shared/contracts 禁存字段校验。
+
+### 告警移交草案（tasks 4.3）
+
+规则文件归 add-observability-stack 产出，本节只交付建议阈值与指标名，不越权写其
+规则文件（其 tasks 3.16 已登记 `JupiterGeTokenRefreshFailing` 为 blocked-by 本
+change）。runbook 链接统一指向本文件的「回滚 runbook」与「吊销 runbook」。
+
+| 告警 | 指标或事件 | 建议阈值 | 级别 |
+| :--- | :--- | :--- | :--- |
+| invalid_grant 立即告警 | `jupiter_ge_credential_state{state="invalid_grant"} == 1` 或 `jupiter_ge_credential_refresh_total{result="invalid_grant"}` 增长 | 出现即触发 | high |
+| 刷新连续失败 | `jupiter_ge_credential_refresh_consecutive_failures` | ≥3 持续 5 分钟 | medium |
+| 到期异常 | `jupiter_ge_token_expires_in_seconds` | <600 持续 5 分钟（提前量为 300，正常时剩余秒数不会长期低于 600） | medium |
+| 轮换回写失败 | 审计事件 `rotation_persist_failed` 出现 | 出现即触发 | high |
+
+级别依据：invalid_grant 定 high，凭据已被 Google 判废，需人工重新授权。
+rotation_persist_failed 定 high，轮换窗口内 Pod 重启可能丢新 refresh_token，按
+runbook 走重新授权。连续失败与到期异常定 medium，旧令牌仍可服务，有处置时间窗。
+
+### 边界登记（tasks 4.4）
+
+- 通道二的身份授权态目录树、MinIO 备份恢复与身份七态（含冻结）归
+  add-identity-state-store。本节只管通道一 GE OAuth 凭据与 token 生命周期，不写
+  其存储。
+- R10 法务评审、Google 条款适用性终审、GE 许可 2027-01-15 续期为组织行动，不在
+  本节与代码任务范围。
+- 服务账号显式分证与 WIF（Workload Identity Federation，工作负载身份联合）为
+  后续候选，另立 change。
 
 ## egress 加固 runbook：代理切换、策略应用顺序与 SSH 密钥（harden-egress-network）
 
@@ -838,16 +1268,32 @@ jupiter_multimodal_images_total 等逐 Pod 指标不做聚合改写。执行 Pod
 - 本轮集群侧同时完成 E6 8.2/8.4 直连验证，记录见
   `openspec/changes/add-platform-foundation/e6-verification.md`。
 
+### GE OAuth 自动续期（add-ge-credential-refresh，2026-12-29 本地实施）
+
+- 本地验证（adapter 刷新运行时单测与 fastify inject、shared/contracts 契约测试、
+  `openspec validate add-ge-credential-refresh --strict`）：结论见台账（占位，
+  待协调者回填具体命令与结果）。
+- 真机项全部 BLOCKED-ON-USER，未实测：真机首次刷新（跨一次令牌有效期边界的对话
+  成功，外加 Squid 日志出现 token 端点 CONNECT 200）、失效演练（故意作废
+  refresh_token 后告警与手动降级恢复）、轮换回写验收（Secret 乐观更新与 Pod 重建
+  后读新值）。
+- 自动续期上线并度过观察期后，「试点形态的已知限制」第 1 条的手动四步续期转为
+  降级手段（runbook 见「GE OAuth 凭据自动续期」节回滚 runbook）；观察期内该条
+  仍是主续期路径。
+
 试点形态的已知限制（转长跑前逐项处理）：
 
 1. GE 令牌是静态值，写在 Secret 的 `GE_BEARER_TOKEN`，约 1 小时过期。
    过期后对话请求对外返回 502 `internal_error`，台账 error_class 为
    `upstream_status_401`。New API 侧看到的是 502 加内层 Google 401 的
-   文案（2026-12-27 实测出现）。自动续期尚未实现，手工续期分两步：
+   文案（2026-12-27 实测出现）。自动续期尚未上线（实施状态见上方 GE OAuth
+   小节），手工续期分两步：
    `kubectl -n jupiter apply -f assistant-adapter.yaml`，再执行
    `kubectl -n jupiter rollout restart deploy/assistant-adapter`（期望
    输出 `deployment.apps/assistant-adapter restarted`）。只 apply 不
    restart 时 Pod 仍在用旧令牌，因为 Deployment 不随 Secret 变更滚动。
+   自动续期上线并度过观察期后，本条转为降级手段（runbook 见
+   「GE OAuth 凭据自动续期」节回滚 runbook）。
 2. 代理凭证以 Basic 认证内嵌在 `HTTPS_PROXY`，公网段是明文传输。处置状态
    （harden-egress-network，2026-12-28 立项评审通过）：集群内 SSH 隧道方案的
    清单与策略模板已入库（egress-tunnel.yaml、network-policies.yaml egress 段、
