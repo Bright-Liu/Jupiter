@@ -1,4 +1,6 @@
 # seat-agent 生产镜像（tasks.md 4.2 / 实施计划 Task 12）。
+# 基础镜像 digest 取值日 2026-12-28（docker buildx imagetools inspect），
+# 更新方式见 openspec/changes/harden-delivery-baseline design D3。
 #
 # 构建命令（必须在仓库根执行）：
 #   docker build -f services/seat-agent/Dockerfile -t jupiter-seat-agent:dev .
@@ -14,13 +16,15 @@
 # 才 npm ci --omit=dev。
 #
 # 阶段说明（与 services/agy-shell/Dockerfile 同构）：
-#   contracts-build — 构建 @jupiter/contracts（它没有 lockfile，用 npm install）
+#   contracts-build — 按根 package-lock 锁定安装并构建 @jupiter/contracts
+#                     （npm ci --workspace，替代原裸 npm install 浮动解析）
 #   build           — 完整依赖 + tsc 编译本服务
-#   runtime-deps    — 生产依赖树。contracts 经 symlink
+#   runtime-deps    — 生产依赖树。contracts 走根锁 workspace 安装（--omit=dev），
+#                     其 zod 被 hoist 到 /srv/node_modules；本服务按自身锁文件
+#                     npm ci --omit=dev。contracts 经 symlink
 #                     （node_modules/@jupiter/contracts -> ../../../../shared/contracts）
-#                     接入，npm ci 只建链、不安装 contracts 自己的依赖，其 zod 必须由
-#                     contracts 目录内 npm install --omit=dev 提供，否则运行期
-#                     ERR_MODULE_NOT_FOUND（已在本仓容器布局模拟中实测确认）。
+#                     接入，npm 只建链、不安装被链接包自己的依赖，
+#                     否则运行期 ERR_MODULE_NOT_FOUND（已在本仓容器布局模拟中实测确认）。
 #   runtime         — 非 root 运行层，镜像内布局与仓库一致（/srv 根），
 #                     使上述相对 symlink 成立，且 AGY_AGENT_SHELL_ENTRY 缺省解析
 #                     （dist/config.js 的 ../../agy-shell/dist/main.js，src/config.ts
@@ -40,7 +44,7 @@ ARG AGY_VERSION=1.6.2-5702762789470208
 ARG AGY_TARBALL_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-x64/cli_linux_x64.tar.gz
 ARG AGY_TARBALL_SHA256=5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a
 
-FROM debian:bookworm-slim AS agy-install
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS agy-install
 ARG AGY_VERSION
 ARG AGY_TARBALL_URL
 ARG AGY_TARBALL_SHA256
@@ -64,13 +68,16 @@ RUN set -eux; \
       > /opt/agy/receipt.json; \
     cat /opt/agy/receipt.json
 
-FROM node:22-bookworm-slim AS contracts-build
-WORKDIR /srv/shared/contracts
-COPY shared/contracts/package.json shared/contracts/tsconfig.json ./
-COPY shared/contracts/src ./src
-RUN npm install --no-audit --no-fund && npm run build
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS contracts-build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析；
+# WORKDIR 提到 /srv 建根清单，dist 仍落在 /srv/shared/contracts（下游拷贝路径不变）
+WORKDIR /srv
+COPY package.json package-lock.json ./
+COPY shared/contracts/package.json shared/contracts/tsconfig.json shared/contracts/
+COPY shared/contracts/src shared/contracts/src
+RUN npm ci --no-audit --no-fund --workspace @jupiter/contracts && npm run build --workspace @jupiter/contracts
 
-FROM node:22-bookworm-slim AS build
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 WORKDIR /srv/services/seat-agent
 # contracts-build 的产物先落位：npm ci 建立的相对 symlink 指向 /srv/shared/contracts，
 # 不先放好会让本层 tsc 报 TS2307（Cannot find module '@jupiter/contracts'）。
@@ -81,15 +88,18 @@ COPY services/seat-agent/tsconfig.json ./
 COPY services/seat-agent/src ./src
 RUN npm run build
 
-FROM node:22-bookworm-slim AS runtime-deps
-WORKDIR /srv/shared/contracts
-COPY shared/contracts/package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime-deps
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析：
+# contracts 的 zod 被 hoist 到 /srv/node_modules，运行层整树拷 /srv 自动带上
+WORKDIR /srv
+COPY package.json package-lock.json ./
+COPY shared/contracts/package.json shared/contracts/
+RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts
 WORKDIR /srv/services/seat-agent
 COPY services/seat-agent/package.json services/seat-agent/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime
 WORKDIR /srv/services/seat-agent
 COPY --from=runtime-deps /srv /srv
 COPY --from=contracts-build /srv/shared/contracts/dist /srv/shared/contracts/dist

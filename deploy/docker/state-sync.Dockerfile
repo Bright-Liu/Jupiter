@@ -1,4 +1,6 @@
 # state-sync 生产镜像（add-identity-state-store 任务 1.1）。
+# 基础镜像 digest 取值日 2026-12-28（docker buildx imagetools inspect），
+# 更新方式见 openspec/changes/harden-delivery-baseline design D3。
 #
 # 构建命令（必须在仓库根执行，buildx-push.sh 已收录）：
 #   JUPITER_REGISTRY=… JUPITER_PROJECT=… deploy/scripts/buildx-push.sh state-sync --push
@@ -10,7 +12,7 @@
 #
 # 版本策略：alpine 钉次版本 tag（3.22），rclone 取该仓库当时的包版本并在
 # 构建日志与 README 记录；换 alpine 基线 = 显式升 rclone，升级动作可追溯。
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 # ca-certificates：若现场把端点换成 https（MINIO_SECURE）仍可用。
 RUN apk add --no-cache rclone ca-certificates
 COPY deploy/docker/state-sync/state-sync.sh /usr/local/bin/state-sync

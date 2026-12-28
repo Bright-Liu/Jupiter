@@ -1,4 +1,6 @@
 # seat-ledger 生产镜像（add-k8s-deployment）。
+# 基础镜像 digest 取值日 2026-12-28（docker buildx imagetools inspect），
+# 更新方式见 openspec/changes/harden-delivery-baseline design D3。
 #
 # 构建上下文必须是仓库根，不是本目录：
 #   cd <仓库根> && docker buildx build --platform linux/amd64 \
@@ -9,15 +11,18 @@
 # 本服务与两个 shared 包的源文件。
 #
 # 阶段结构沿用 seat-agent 已实测的同构模式（services/seat-agent/Dockerfile）：
-#   contracts-build — 构建 @jupiter/contracts（无 lockfile，用 npm install）
+#   contracts-build — 按根 package-lock 锁定安装并构建 @jupiter/contracts
+#                     （npm ci --workspace，替代原裸 npm install 浮动解析）
 #   ledger-client-build — 构建 @jupiter/ledger-client（有自己的 package-lock.json，
 #                         npm ci 建立对 contracts 的 file:../contracts symlink）
 #   build           — 完整依赖 + tsc 编译本服务（typescript 是 devDependency，
 #                     构建层必须含 dev，运行层才 --omit=dev）
-#   runtime-deps    — 生产依赖树。npm ci 对 file: 依赖只建 symlink、不安装被链接
-#                     包自己的依赖（seat-agent 实测确认），所以 contracts 的 zod、
-#                     ledger-client 的 pg 都要在各自目录内 --omit=dev 显式装齐；
-#                     本服务自身 pg 也进顶层 node_modules，双保险。
+#   runtime-deps    — 生产依赖树。contracts 走根锁 workspace 安装（--omit=dev），
+#                     zod hoist 到 /build/node_modules（运行层随拷 /srv/node_modules）；
+#                     ledger-client 与本服务按各自锁文件 npm ci --omit=dev。
+#                     npm ci 对 file: 依赖只建 symlink、不安装被链接包自己的依赖
+#                     （seat-agent 实测确认），所以 ledger-client 的 pg、本服务自身
+#                     pg 都在各自目录内显式装齐。
 #   runtime         — 非 root 运行层。镜像内布局与仓库同构（/srv 根），
 #                     node_modules/@jupiter/* 的相对 symlink 才能成立。
 #
@@ -31,14 +36,17 @@
 #   缺失时 fail-fast，错误信息只含变量名。
 
 # ---- 阶段 1：构建 @jupiter/contracts ----
-FROM node:22-slim AS contracts-build
-WORKDIR /build/shared/contracts
-COPY shared/contracts/package.json shared/contracts/tsconfig.json ./
-COPY shared/contracts/src ./src
-RUN npm install --no-audit --no-fund && npm run build
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS contracts-build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析；
+# WORKDIR 提到 /build 建根清单，dist 仍落在 /build/shared/contracts（下游拷贝路径不变）
+WORKDIR /build
+COPY package.json package-lock.json ./
+COPY shared/contracts/package.json shared/contracts/tsconfig.json shared/contracts/
+COPY shared/contracts/src shared/contracts/src
+RUN npm ci --no-audit --no-fund --workspace @jupiter/contracts && npm run build --workspace @jupiter/contracts
 
 # ---- 阶段 2：构建 @jupiter/ledger-client（依赖 contracts 的 dist 类型）----
-FROM node:22-slim AS ledger-client-build
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS ledger-client-build
 WORKDIR /build/shared/ledger-client
 # contracts 先落位：npm ci 建立的 file:../contracts symlink 指向 /build/shared/contracts
 COPY --from=contracts-build /build/shared/contracts /build/shared/contracts
@@ -48,7 +56,7 @@ COPY shared/ledger-client/src ./src
 RUN npm ci --no-audit --no-fund && npm run build
 
 # ---- 阶段 3：编译本服务（含 devDependencies，跑 tsc）----
-FROM node:22-slim AS build
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 WORKDIR /build/services/seat-ledger
 # 两个 shared 包（含 dist）先落位，tsc 才能解析 @jupiter/* 的类型
 COPY --from=ledger-client-build /build/shared /build/shared
@@ -57,21 +65,27 @@ COPY services/seat-ledger/tsconfig.json ./
 COPY services/seat-ledger/src ./src
 RUN npm ci --no-audit --no-fund && npm run build
 
-# ---- 阶段 4：生产依赖树（不含 devDependencies）----
-FROM node:22-slim AS runtime-deps
+# ---- 阶段 4：运行时依赖树（不含 devDependencies）----
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime-deps
 WORKDIR /build
+# 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析：
+# contracts 走根锁 workspace（zod hoist 到 /build/node_modules）；
+# ledger-client 与本服务保持各自锁文件 npm ci
+COPY package.json package-lock.json ./
 COPY --from=ledger-client-build /build/shared /build/shared
 COPY services/seat-ledger/package.json services/seat-ledger/package-lock.json ./services/seat-ledger/
-RUN cd /build/shared/contracts && npm install --omit=dev --no-audit --no-fund \
+RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts \
     && cd /build/shared/ledger-client && npm ci --omit=dev --no-audit --no-fund \
     && cd /build/services/seat-ledger && npm ci --omit=dev --no-audit --no-fund
 
 # ---- 阶段 5：运行镜像 ----
-FROM node:22-slim
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 ENV NODE_ENV=production
 # 目录布局必须维持 /srv/services/seat-ledger 与 /srv/shared/{contracts,ledger-client}
-# 的相对关系：node_modules/@jupiter/* 是相对符号链接，换布局即断链。
+# 的相对关系：node_modules/@jupiter/* 是相对符号链接，换布局即断链；
+# contracts 的 zod hoist 在根 /srv/node_modules，不随拷则运行层 import zod 断链。
 WORKDIR /srv/services/seat-ledger
+COPY --from=runtime-deps /build/node_modules /srv/node_modules
 COPY --from=runtime-deps /build/shared/contracts /srv/shared/contracts
 COPY --from=runtime-deps /build/shared/ledger-client /srv/shared/ledger-client
 COPY --from=runtime-deps /build/services/seat-ledger/node_modules ./node_modules
