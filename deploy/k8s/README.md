@@ -789,10 +789,18 @@ ipBlock /32，决定 allow-egress-dns 写法）；Squid 环回端口（1087 复�
    数据自行完成。派发接线归 seat-router 后恢复统一入口。
 4. 响应不带 `usage`。GE streamAssist 不返回 token 用量，台账按次记
    `query_count: 1`。按 token 计费的网关需要把这个模型配成按次计费。
-5. agent 类客户端在这个模型上只能对话。dsh 这类客户端每次请求都带
-   `tools`，试点部署打开了 `ADAPTER_DROP_UNSUPPORTED_PARAMS`，adapter 丢弃
-   这些参数后照常处理。GE streamAssist 没有函数调用能力，所以工具调用不
-   生效。要支持工具调用，需要在 adapter 里做函数调用模拟，尚未立项。
+5. agent 类客户端在这个模型上工具调用走「提示词中介模拟」。dsh 这类客户端
+   每次请求都带 `tools`，试点部署打开了 `ADAPTER_DROP_UNSUPPORTED_PARAMS`，
+   adapter 丢弃这些参数后照常处理，这是缺省兜底。GE streamAssist 没有函数
+   调用能力，adapter 侧的模拟能力已实现（add-adapter-tool-simulation，
+   2026-12-28 本地实施完成）：`ADAPTER_TOOL_SIMULATION_ENABLED=true` 加
+   `ADAPTER_TOOL_SIMULATION_CALLERS=<caller>` 灰度后，`tools` 转为协议段
+   编码，模型围栏输出转为 OpenAI `tool_calls` 帧。当前试点部署未开启
+   （开关缺省 false）；真实 GE 探针尚未运行（烧额度，BLOCKED-ON-USER），
+   离线确定性语料与切分一致性测试全绿。探针结论回填、启用步骤与回滚
+   （关开关 restart 即回丢弃模式）见 `services/assistant-adapter/README.md`
+   「工具调用模拟」节与 change 目录 `probe-report.md`；灰度 env 接线归
+   change 任务 5.1，需用户单独批准。
 
 未实测（现场或后续轮补）：
 
