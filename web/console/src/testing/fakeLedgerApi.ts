@@ -45,7 +45,7 @@ export interface FakeWireAttempt {
   attempt_no: number;
   caller_id: string;
   model: string;
-  channel: 'channel1' | 'channel2';
+  channel: 'channel1' | 'channel2' | 'channel3';
   identity_id: string;
   scope: string;
   pod: string | null;

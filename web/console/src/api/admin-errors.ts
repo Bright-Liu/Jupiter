@@ -84,6 +84,7 @@ export const ADMIN_PLANE_ERROR_TEXT: Readonly<Record<string, string>> = {
   caller_conflict: 'caller_id 已存在，请换一个',
   caller_delete_not_allowed: '不支持物理删除，请改用停用',
   key_not_found: 'key 不存在、不属于该接入方或已吊销',
+
   // 调度/容量面错误码（complete-console-operations task 2.3.2）：码值取自
   // seat-router 服务源码（scheduling-routes.ts / capacity-routes.ts），OpenAPI
   // 回填归后端 change（tasks 1.6）。
@@ -93,6 +94,15 @@ export const ADMIN_PLANE_ERROR_TEXT: Readonly<Record<string, string>> = {
   invalid_capacity_params: '容量配置参数非法（含 auto 模式 E4/E7 未校准被拒）',
   drain_not_found: '排空任务不存在',
   invalid_breaker_scope: '熔断 scope 非法（只接受 pool 与 channel:channel2）',
+  // PAYG 管理面（add-payg-fallback-guard O1 五端点；控制台 PAYG 页归 add-admin-console）。
+  payg_secret_rejected: '请求体携带密钥类字段被拒绝，凭据只允许走 Secret 通道配置',
+  invalid_payg_confirm: '启用 PAYG 兜底缺少 confirmEnable:true 二次确认',
+  payg_settings_conflict: 'PAYG 配置被并发修改（version 冲突），请刷新后重试',
+  payg_policy_invalid: 'fallback policy 字段缺失、类型错误或取值非法',
+  payg_policy_not_found: 'fallback policy 不存在',
+  payg_policy_conflict: 'policy_id 已存在，请换一个',
+  invalid_kill_switch_request: 'kill-switch 请求缺少非空说明文字（≤200 字符）',
+  invalid_payg_budget_query: '预算查询参数非法（policy_id 形态不符或 period 不是 day/month）',
 };
 
 /**
@@ -110,12 +120,17 @@ const SERVER_MESSAGE_CODES: ReadonlySet<string> = new Set([
   'invalid_request_body',
   'invalid_audit_query',
   'invalid_request',
+
   // 调度/容量面的校验类错误消息写明了具体拒绝原因（如 auto 的 E4/E7 说明、
   // active_target 越上限的上限名），与审计类同口径回显。
   'invalid_scheduling_query',
   'invalid_policy_params',
   'invalid_capacity_query',
   'invalid_capacity_params',
+  'invalid_payg_confirm',
+  'invalid_kill_switch_request',
+  'invalid_payg_budget_query',
+  'payg_policy_invalid',
 ]);
 
 export function isAdminApiError(error: unknown): error is AdminApiError {

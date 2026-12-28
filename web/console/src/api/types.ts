@@ -450,7 +450,7 @@ export interface AttemptRow {
   attemptNo: number;
   callerId: string;
   model: string;
-  channel: 'channel1' | 'channel2';
+  channel: 'channel1' | 'channel2' | 'channel3';
   identityId: string;
   scope: string;
   /** 承载该尝试的 pod；未记录时为 null。 */
@@ -489,7 +489,7 @@ export interface AttemptsQuery {
   pageSize: number;
   correlationId?: string;
   callerId?: string;
-  channel?: 'channel1' | 'channel2';
+  channel?: 'channel1' | 'channel2' | 'channel3';
   status?: AttemptStatus;
   from?: string;
   to?: string;
@@ -513,7 +513,7 @@ export interface ModelUsageRow {
 export type ModelUsageQuery = {
   page: number;
   pageSize: number;
-  channel?: 'channel1' | 'channel2';
+  channel?: 'channel1' | 'channel2' | 'channel3';
   from?: string;
   to?: string;
 };
@@ -582,7 +582,7 @@ export interface ReconciliationRow {
 
 export type ReconciliationQuery = {
   reportType: ReconciliationReportType;
-  channel?: 'channel1' | 'channel2';
+  channel?: 'channel1' | 'channel2' | 'channel3';
   model?: string;
   page: number;
   pageSize: number;

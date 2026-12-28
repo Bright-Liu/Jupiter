@@ -46,7 +46,7 @@ export function ledgerApiBaseUrl(): string {
 }
 
 const ATTEMPT_STATUSES: readonly AttemptStatus[] = ['started', 'success', 'failed'];
-const CHANNELS: readonly ('channel1' | 'channel2')[] = ['channel1', 'channel2'];
+const CHANNELS: readonly ('channel1' | 'channel2' | 'channel3')[] = ['channel1', 'channel2', 'channel3'];
 const REPORT_TYPES: readonly ReconciliationReportType[] = ['quota_diff', 'aggregate_check'];
 const REPORT_STATUSES: readonly ReconciliationStatus[] = ['flagged', 'ok', 'aggregate_only'];
 

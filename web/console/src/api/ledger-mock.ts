@@ -1,4 +1,4 @@
-import type { LedgerEvent } from '@jupiter/contracts';
+import { PAYG_IDENTITY_PLACEHOLDER, type LedgerEvent } from '@jupiter/contracts';
 
 import { registerMock } from './registry.js';
 import type {
@@ -47,8 +47,12 @@ function effectiveTime(row: AttemptRow): string {
  * 列，attempt_id 由 correlation_id 与 attempt_no 拼接，new_api_request_id
  * 置 null；token 六列只有通道二有值（bigint 线格式，转字符串），通道一的
  * 用量是 query_count；contracts 事件没有 started 状态（finished_at 必填）。
+ * channel3（PAYG 兜底，add-payg-fallback-guard）无坐席组：投影口径与
+ * shared/ledger-client pg-sink 的占位写法一致——identity/internal_session
+ * 写稳定占位 payg-official-api、scope=provider、pod/slot=null。
  */
 export function eventToAttemptRow(e: LedgerEvent): AttemptRow {
+  const isChannel3 = e.channel === 'channel3';
   return {
     attemptId: `${e.correlation.correlation_id}-${e.result.attempt_no}`,
     correlationId: e.correlation.correlation_id,
@@ -57,11 +61,11 @@ export function eventToAttemptRow(e: LedgerEvent): AttemptRow {
     callerId: e.correlation.caller_id,
     model: e.correlation.model,
     channel: e.channel,
-    identityId: e.seat.identity_id,
-    scope: e.seat.scope,
-    pod: e.seat.pod,
-    slot: e.seat.slot,
-    internalSessionId: e.seat.internal_session_id,
+    identityId: isChannel3 ? PAYG_IDENTITY_PLACEHOLDER : e.seat.identity_id,
+    scope: isChannel3 ? e.origin.provider : e.seat.scope,
+    pod: isChannel3 ? null : e.seat.pod,
+    slot: isChannel3 ? null : e.seat.slot,
+    internalSessionId: isChannel3 ? PAYG_IDENTITY_PLACEHOLDER : e.seat.internal_session_id,
     switchedIdentity: e.result.switched_identity,
     status: e.result.status,
     errorClass: e.result.error_class,

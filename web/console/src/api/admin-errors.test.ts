@@ -141,9 +141,9 @@ const SCHEDULING_CAPACITY_CODES = [
 ] as const;
 
 describe('管理面带外码文案表与 admin-api.yaml 一致', () => {
-  it('文档 x-error-codes 里恰好 10 个码在错误码目录之外', () => {
+  it('文档 x-error-codes 里恰好 18 个码在错误码目录之外', () => {
     const outOfBand = [...documentedCodes].filter((code) => !catalogCodes.has(code));
-    expect(outOfBand).toHaveLength(10);
+    expect(outOfBand).toHaveLength(18);
     expect(outOfBand).toEqual(expect.arrayContaining(['admin_unauthorized', 'admin_forbidden', 'caller_conflict']));
   });
 
@@ -193,11 +193,21 @@ describe('管理 API 调用清单与 admin-api.yaml 一致', () => {
     }
   });
 
-  it('文档里唯一没被实现的操作是物理删除，它恒返回 409', () => {
+  it('文档里未实现的操作：callers 物理删除（恒 409）与 PAYG 八操作（PAYG 管理页归 add-admin-console）', () => {
     const implemented = new Set(Object.values(ADMIN_OPERATIONS).map((o) => `${o.method} ${o.path}`));
     const documented = documentedOperations();
-    const unimplemented = [...documented].filter((key) => !implemented.has(key));
-    expect(unimplemented).toEqual(['DELETE /admin/v1/callers/{callerId}']);
+    const unimplemented = [...documented].filter((key) => !implemented.has(key)).sort();
+    expect(unimplemented).toEqual([
+      'DELETE /admin/v1/callers/{callerId}',
+      'GET /admin/v1/payg/budget',
+      'GET /admin/v1/payg/policies',
+      'GET /admin/v1/payg/policies/{policyId}',
+      'GET /admin/v1/payg/settings',
+      'PATCH /admin/v1/payg/policies/{policyId}',
+      'PATCH /admin/v1/payg/settings',
+      'POST /admin/v1/payg/kill-switch',
+      'POST /admin/v1/payg/policies',
+    ]);
     expect(documented.size).toBeGreaterThan(1);
   });
 

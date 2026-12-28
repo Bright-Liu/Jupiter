@@ -16,7 +16,7 @@
 
 import type { Pool } from 'pg';
 
-import type { LedgerEvent } from '@jupiter/contracts';
+import { PAYG_IDENTITY_PLACEHOLDER, type LedgerEvent } from '@jupiter/contracts';
 
 import { deriveLedgerKind, recomputeAggregates, windowStartFor } from './aggregate.js';
 import type { StartRecord } from './events.js';
@@ -58,11 +58,10 @@ export interface PersistEventBatchOptions {
 }
 
 /**
- * channel3（官方 API PAYG 兜底）在 attempts 表身份列的稳定占位
- * （add-payg-fallback-guard design 7.3：官方流量没有坐席身份，NOT NULL 身份列
- * 写该占位；真身来源字段在 origin 组）。占位不参与 identity 维度聚合。
+ * channel3（官方 API PAYG 兜底）attempts 表身份列占位：正本已上移 contracts
+ * （design 7.3），此处再导出维持既有导入面；占位不参与 identity 维度聚合。
  */
-export const PAYG_IDENTITY_PLACEHOLDER = 'payg-official-api';
+export { PAYG_IDENTITY_PLACEHOLDER } from '@jupiter/contracts';
 
 /** 已挂过 error 监听的借出连接（pg Pool 复用同一 client 对象，防监听累积）。 */
 const errorHookedClients = new WeakSet<object>();

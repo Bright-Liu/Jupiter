@@ -46,6 +46,14 @@ export const PAYG_QUOTA_TYPE = 'official-api-payg';
 export const PAYG_PROVIDER_VALUES = ['gemini-dev', 'vertex'] as const;
 export type PaygProvider = (typeof PAYG_PROVIDER_VALUES)[number];
 
+/**
+ * channel3（官方 API PAYG 兜底）在 attempts 表身份列的稳定占位身份
+ * （add-payg-fallback-guard design 7.3：官方流量没有坐席身份，NOT NULL 身份列
+ * 写此占位且不进 identity 聚合；消费方 shared/ledger-client pg-sink 与
+ * web/console mock 投影共用，正本在 contracts）。
+ */
+export const PAYG_IDENTITY_PLACEHOLDER = 'payg-official-api';
+
 /** 尝试结果状态。 */
 export const LEDGER_RESULT_STATUS_VALUES = ['success', 'failed'] as const;
 export type LedgerResultStatus = (typeof LEDGER_RESULT_STATUS_VALUES)[number];
