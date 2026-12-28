@@ -115,6 +115,11 @@ export interface AdapterAppDeps {
    */
   metricsRegistry?: Registry;
   /**
+   * /metrics 渲染前的台账 writer 计数同步回调（tasks 2.6，生产接线
+   * createLedgerWriterMetrics 的闭包）；缺省不同步（测试隔离用）。
+   */
+  metricsSync?: () => void;
+  /**
    * 逐请求访问日志出口（registerRequestLog）。缺省不记（测试隔离用）；
    * 生产装配注入一行一个 JSON 对象的出口，字段见 observability.ts。
    */
@@ -425,7 +430,8 @@ export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
   });
 
   // ── 第 8 段（只读端点）：/metrics（匿名）+ 准入拒绝计数 onResponse 钩子 ──
-  registerMetricsEndpoint(app, deps.metricsRegistry ?? new Registry());
+  // metricsSync（tasks 2.6）：渲染前把台账 writer 计数差值同步进注册表。
+  registerMetricsEndpoint(app, deps.metricsRegistry ?? new Registry(), deps.metricsSync);
 
   // ── 第 9 段：逐请求访问日志（onResponse 钩子，带 caller_id 与关联 ID；健康探针不记）──
   if (deps.log !== undefined) registerRequestLog(app, deps.log);

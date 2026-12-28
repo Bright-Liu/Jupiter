@@ -45,6 +45,15 @@ function makeConfig(overrides: Partial<AdapterConfig> = {}): AdapterConfig {
 function makeFakeWriter(overrides: Partial<LedgerWriterLike> = {}) {
   const events: unknown[] = [];
   let closeCalls = 0;
+  const counters = {
+    writeSuccess: 0,
+    writeFailure: 0,
+    writeDropped: 0,
+    writeDeadLetter: 0,
+    writeRejected: 0,
+    writeCloseRemaining: 0,
+    retries: 0,
+  };
   const writer: LedgerWriterLike = {
     appendEnd(event: unknown): boolean {
       events.push(event);
@@ -53,6 +62,9 @@ function makeFakeWriter(overrides: Partial<LedgerWriterLike> = {}) {
     close: async () => {
       closeCalls += 1;
     },
+    // tasks 2.6 指标面：假件给零计数快照（指标模块单测另用真快照替身断言）。
+    getCounters: () => ({ ...counters }),
+    pending: 0,
     ...overrides,
   };
   return { writer, events, get closeCalls() { return closeCalls; } };

@@ -105,9 +105,15 @@ export function createRejectionsCounter(registry: Registry): Counter<string> {
  *   且最终状态落在登记取值域内。上游段的 503（upstream_unavailable / identity_unavailable）
  *   由处理器直写响应、rejectionCode 不存在，不混入准入拒绝计数；
  * - 钩子挂实例级 onResponse：被拒请求没有并发租约，attachLeaseReleaseHooks 的
- *   释放钩子对它们是空检查，两个钩子互不依赖、顺序无关。
+ *   释放钩子对它们是空检查，两个钩子互不依赖、顺序无关；
+ * - syncMetrics（tasks 2.6）：台账 writer 计数是进程内累计值，渲染前差值同步
+ *   进注册表（与 seat-ledger 的 syncMetrics 回调同构）；缺省不同步。
  */
-export function registerMetricsEndpoint(app: FastifyInstance, registry: Registry): void {
+export function registerMetricsEndpoint(
+  app: FastifyInstance,
+  registry: Registry,
+  syncMetrics?: () => void,
+): void {
   const rejections = createRejectionsCounter(registry);
 
   app.addHook('onResponse', async (request: FastifyRequest, reply: FastifyReply) => {
@@ -118,6 +124,7 @@ export function registerMetricsEndpoint(app: FastifyInstance, registry: Registry
   });
 
   app.get('/metrics', async (_request: FastifyRequest, reply: FastifyReply) => {
+    syncMetrics?.();
     const body = await registry.metrics();
     return reply.header('content-type', registry.contentType).send(body);
   });

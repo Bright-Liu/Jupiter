@@ -32,6 +32,7 @@ import { ConfigError, loadConfig } from './config.js';
 import { createSingleIdentitySelector } from './identity/single-identity.js';
 import { createLedgerProducer } from './ledger/producer.js';
 import { buildAdapterApp } from './server/app.js';
+import { createLedgerWriterMetrics } from './server/ledger-writer-metrics.js';
 import { createAttemptMetrics } from './server/metrics.js';
 import type { RequestLog } from './server/observability.js';
 import { shutdownAdapter } from './server/shutdown.js';
@@ -91,6 +92,9 @@ async function main(): Promise<void> {
     }),
     // /metrics 与 executor 尝试指标共用同一注册表：拒绝计数与尝试指标一起暴露。
     metricsRegistry: registry,
+    // 台账 writer 指标（tasks 2.6）：渲染前把 writer 队列/丢弃/死信/发送/关停
+    // 计数差值同步进同一注册表；writer 降级（空实现）时计数恒零，序列仍可见。
+    metricsSync: createLedgerWriterMetrics(registry, ledger.writer),
     executor: {
       fetchImpl: fetch,
       provider: new StaticTokenCredentialProvider(config.bearerToken),

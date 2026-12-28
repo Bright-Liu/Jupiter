@@ -16,7 +16,7 @@
  * LedgerEventWriter（onError/onDeadLetter/onDropped 全部走脱敏单行 JSON）。
  */
 
-import { LedgerEventWriter } from '@jupiter/ledger-client';
+import { LedgerEventWriter, type WriterCounters } from '@jupiter/ledger-client';
 
 import type { AdapterConfig } from '../config.js';
 import type { AttemptLedgerEvent } from '../executor/assist-executor.js';
@@ -29,6 +29,9 @@ import type { LedgerSink } from './sink.js';
 export interface LedgerWriterLike {
   appendEnd(event: unknown): boolean;
   close(): Promise<void>;
+  /** writer 计数快照与队列深度（tasks 2.6 指标面）；假件用最简计数实现即可。 */
+  getCounters(): WriterCounters;
+  readonly pending: number;
 }
 
 /** 通道一台账生产端：executor.onLedger 接线点 + 优雅关停入口。 */
@@ -36,6 +39,8 @@ export interface LedgerProducer {
   onLedger: (event: AttemptLedgerEvent) => void;
   /** shutdownAdapter 的 ledger.close 步骤调用（writer.close 内部有界排空）。 */
   close: () => Promise<void>;
+  /** 实际使用的 writer（tasks 2.6 指标接线取计数快照源）。 */
+  readonly writer: LedgerWriterLike;
 }
 
 /** 单行 JSON warn（与入口日志同形态；错误摘要过 redactText）。 */
@@ -130,5 +135,6 @@ export function createLedgerProducer(
   return {
     onLedger,
     close: () => writer.close(),
+    writer,
   };
 }
