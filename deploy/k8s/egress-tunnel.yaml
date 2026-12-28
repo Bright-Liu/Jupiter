@@ -1,0 +1,209 @@
+# egress-tunnel 部署模板（harden-egress-network，design D1/D4/D5）。
+#
+# 组件职责：集群内出海 SSH 隧道——Pod 内 `ssh -N -L 0.0.0.0:3128:127.0.0.1:<squid 环回端口>`
+# 连到出海服务器 43.163.112.48:22，把本 Pod 3128 经加密 SSH 通道接到服务器环回的
+# Squid 免认证端口（草案 1088）。assistant-adapter 与 seat-agent 经 Service
+# `egress-proxy:3128` 使用，代理 URL 不含凭证（集群内不传代理密码）；3128 的
+# 访问授权由 NetworkPolicy 承担（network-policies.yaml：allow-authorized-to-egress-proxy
+# 只放行 adapter/seat-agent 的 ingress，allow-egress-tunnel-to-ssh 只放行本 Pod
+# 到 43.163.112.48/32 的 TCP 22）——本清单不含网络策略。
+#
+# 端口占位：<SQUID_LOOPBACK_PORT> 草案 1088，tasks 1.2 服务器环回核对后填实——
+# 若 1087 已对环回免认证则复用 1087（同时改 authorized_keys 受限行的 permitopen
+# 与下方 args 的 -L 目标端口）。未核对前不得填实。
+#
+# 密钥（design D3）：私钥生成用 deploy/egress-tunnel/gen-ssh-key.sh（0700 临时目录，
+# ed25519 无 passphrase），推荐 kubectl create secret generic egress-tunnel-ssh
+# --from-file=ssh-privatekey=<tmpdir>/jupiter_egress_tunnel_ed25519 注入、不落渲染件；
+# 下方 Secret 段只保留占位骨架供核对本结构。私钥严禁入库、入 openspec、入 Virgo。
+# 服务器侧 authorized_keys 受限行模板见 gen-ssh-key.sh 输出。
+#
+# 主机指纹（design D3）：known_hosts 经跳转链路 `ssh-keyscan -p 22 43.163.112.48`
+# 或在服务器读 /etc/ssh/ssh_host_ed25519_key.pub 获取；指纹经操作员第二通道核对后
+# 填入下方 <SERVER_HOST_KEY_LINE>。主机公钥不是机密，ConfigMap 可存。客户端
+# StrictHostKeyChecking=yes，不用 accept-new/no，防首次连接 TOFU 被中间人。
+#
+# 断线自愈（design D4）：ServerAliveInterval=30 每 30 秒心跳，连续 3 次无响应
+# （约 90 秒）ssh 非零退出；ExitOnForwardFailure 保证转发建立失败不假活；容器入口
+# entrypoint.sh 打退出标记行并以同码退出，restartPolicy: Always（Deployment 默认）
+# 由 kubelet 重建，RESTARTS 计数与日志为断连信号。tcpSocket 探针探 3128：节点侧
+# 链路不受 ingress 策略影响（与既有四个服务探针同口径）；readiness 失败时 Service
+# 摘除端点，调用方快速失败。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: egress-tunnel-ssh
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: egress-tunnel
+    app.kubernetes.io/part-of: jupiter
+type: Opaque
+stringData:
+  # <SSH_PRIVATE_KEY_PLACEHOLDER>：ed25519 私钥全文，gen-ssh-key.sh 生成（0700
+  # 临时目录）。仅占位骨架——apply 用 kubectl create secret 注入（见文件头），
+  # 渲染件不落仓库；占位符未替换时 Pod 起不来（ssh 无私钥即退出），属预期 fail-fast。
+  ssh-privatekey: "<SSH_PRIVATE_KEY_PLACEHOLDER>"
+---
+# 服务器主机公钥（known_hosts 行）。获取与核对流程见文件头注释；占位符未替换时
+# ssh 因 StrictHostKeyChecking=yes 拒绝连接并退出，属预期 fail-fast，防误连未知主机。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: egress-tunnel-known-hosts
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: egress-tunnel
+    app.kubernetes.io/part-of: jupiter
+data:
+  known_hosts: "<SERVER_HOST_KEY_LINE>"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-tunnel
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: egress-tunnel
+    app.kubernetes.io/part-of: jupiter
+spec:
+  # 试点单副本（单隧道是 SPOF，靠 restart 自愈）；Recreate 避免滚动期双副本
+  # 同时抢同一受限公钥的转发会话（design D4：试点不引入双副本复杂度）。
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: egress-tunnel
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: egress-tunnel
+        app.kubernetes.io/part-of: jupiter
+    spec:
+      # 不访问 k8s API，不挂 ServiceAccount token（与其他工作负载基线一致）。
+      automountServiceAccountToken: false
+      # runAsUser 1000 与镜像内 jupiter 用户一致；fsGroup 使 root 属主、0400 模式
+      # 的 Secret 文件对 uid 1000 组可读（与 seat-agent adc.json 挂载同口径，
+      # 真机核对项）。seccomp 对齐全仓 RuntimeDefault 基线。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      # 终止宽限 30s：入口脚本收到 SIGTERM 转发给 ssh，关闭监听与隧道足够。
+      # 不设 preStop——entrypoint.sh 的 trap 已承接信号转发（design D4）。
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: ssh-key
+          secret:
+            secretName: egress-tunnel-ssh
+            items:
+              - key: ssh-privatekey
+                path: ssh-privatekey
+            # 0400 + fsGroup：容器内组可读、其他用户不可读（design D4）。
+            defaultMode: 0400
+        - name: known-hosts
+          configMap:
+            name: egress-tunnel-known-hosts
+            items:
+              - key: known_hosts
+                path: known_hosts
+        # HOME 指向 /tmp：ssh 理论上不写 HOME（known_hosts 为只读挂载且
+        # StrictHostKeyChecking=yes），emptyDir 兜底偶发写入需求。
+        - name: tmp
+          emptyDir: {}
+      containers:
+        - name: egress-tunnel
+          image: <REGISTRY>/<PROJECT>/egress-tunnel:<GIT_SHA>
+          # command + args 全部数组形态，不经 shell，无注入面（design D4）。
+          command: ["/usr/local/bin/entrypoint.sh"]
+          args:
+            - -N
+            - -i
+            - /etc/ssh/key/ssh-privatekey
+            - -o
+            - StrictHostKeyChecking=yes
+            - -o
+            - UserKnownHostsFile=/etc/ssh/known-hosts/known_hosts
+            - -o
+            - GlobalKnownHostsFile=/dev/null
+            # 断线自愈三件套：30s 心跳 × 3 次无响应（约 90s）退出；转发建立失败
+            # 非零退出；外层连接 10s 超时。TCPKeepAlive=no 用 SSH 层心跳判定
+            # 死链，不依赖 TCP keepalive（design D4）。
+            - -o
+            - ServerAliveInterval=30
+            - -o
+            - ServerAliveCountMax=3
+            - -o
+            - ExitOnForwardFailure=yes
+            - -o
+            - ConnectTimeout=10
+            - -o
+            - TCPKeepAlive=no
+            - -L
+            # 转发目标 = 服务器环回 Squid 免认证端口；草案 1088，tasks 1.2 核对后
+            # 填实（复用 1087 时同步改 authorized_keys permitopen，见文件头）。
+            - 0.0.0.0:3128:127.0.0.1:<SQUID_LOOPBACK_PORT>
+            - ubuntu@43.163.112.48
+          ports:
+            - name: proxy
+              containerPort: 3128
+          env:
+            - name: HOME
+              value: /tmp
+          livenessProbe:
+            tcpSocket:
+              port: 3128
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: 3128
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          # ssh 转发是轻量 IO，保守初值待真机压测校准（与全仓资源纪律一致）。
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: ssh-key
+              mountPath: /etc/ssh/key
+              readOnly: true
+            - name: known-hosts
+              mountPath: /etc/ssh/known-hosts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+---
+# ClusterIP Service：adapter/seat-agent 以 http://egress-proxy.<NAMESPACE>.svc.cluster.local:3128
+# 使用（URL 无 userinfo）。授权不在 Service 层：egress-tunnel Pod 的 ingress
+# NetworkPolicy（network-policies.yaml allow-authorized-to-egress-proxy）只放行
+# assistant-adapter 与 seat-agent 两类 Pod 到 3128；ClusterIP 本身仅集群内可达。
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-proxy
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: egress-tunnel
+    app.kubernetes.io/part-of: jupiter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: egress-tunnel
+  ports:
+    - name: proxy
+      port: 3128
+      targetPort: 3128
