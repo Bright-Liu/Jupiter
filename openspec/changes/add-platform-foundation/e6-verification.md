@@ -35,6 +35,15 @@
   3. 临时 key 验完即吊销（吊销后即时 401）；渠道现用 key 全程未动。
 - 运维侧补齐：New API「璇坐席」渠道的模型字段手工填 `agy-gemini-4-carbon`
   （模型字段是路由配置，不依赖该按钮）。
+- 后续闭环（2026-12-28 晚）：用户侧报错升级为「advanced custom channel does not
+  configure a /v1/models route」——该渠道类型未配 models 路由时按钮退回 chat 探针
+  （即上文 501），配了才调 `GET /v1/models`。为此 seat-router 的 `/v1/models`
+  改为 OpenAI 兼容形状（`object=list`、`data[].id`；旧 `models` 字段兼容期保留），
+  提交 `f3063d3`，镜像滚动到 `06cb578`（buildx-push 脚本同轮修复 JUPITER_PUSH=1
+  被忽略的问题，提交 `06cb578`）。真机验证：health/ready 200，带 caller key 调
+  `/v1/models` 返回双形状且按授权过滤（临时 key 验完即吊销）。
+  用户侧待办：在渠道配置里给 `/v1/models` 配置路由（advanced custom channel 的
+  路由映射），再点「获取模型列表」，期望解析出 `agy-gemini-4-carbon`。
 
 New API 侧待办（需管理台操作或日志权限）：
 

@@ -357,6 +357,9 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
 - 安全基线真机清单新增确认：readOnlyRootFilesystem 在 seat-ledger 与 web-console
   上启动并服务正常（第 1 项再添两例）；Redis 带密码就绪经 router /health/ready
   200 间接印证（第 3 项）；NetworkPolicy 生效性经正反两向核对（第 5 项）。
+- E6 8.1 半项联动：New API 高级自定义渠道的「获取模型列表」按 `data[].id` 解析，
+  seat-router `/v1/models` 当日改为 OpenAI 兼容形状（旧 `models` 字段保留），
+  seat-router 镜像同日滚动到 `06cb578` 并 rollout 成功、健康与模型列表真机复验。
 - 本轮集群侧同时完成 E6 8.2/8.4 直连验证，记录见
   `openspec/changes/add-platform-foundation/e6-verification.md`。
 
