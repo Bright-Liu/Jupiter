@@ -71,6 +71,10 @@ WORKDIR /build/services/assistant-adapter
 # 的类型，否则 tsc 报 TS2307（Cannot find module '@jupiter/contracts'）。
 COPY --from=contracts-build /build/shared/contracts /build/shared/contracts
 COPY --from=admission-build /build/shared/admission /build/shared/admission
+# admission 的 dist d.ts 引用 fastify/ioredis 类型（含 declare module 'fastify' 增强），
+# 其依赖已按根锁 hoist 到 admission-build 的 /build/node_modules；本阶段只拷包目录的话
+# tsc 解析不到这些类型，服务编译报 TS2339/TS2741（2026-12-28 本地构建实测失败点）。
+COPY --from=admission-build /build/node_modules /build/node_modules
 COPY services/assistant-adapter/package.json services/assistant-adapter/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY services/assistant-adapter/tsconfig.json ./
