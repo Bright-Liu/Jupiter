@@ -3,6 +3,7 @@ import userEvent, { type UserEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { resetAdminSession, setAdminToken } from '../../api/admin-session.js';
+import { formatLocalClock } from '../../api/time-format.js';
 import {
   ADMIN_TOKEN,
   installFakeLedgerApi,
@@ -27,6 +28,11 @@ function rowOf(cellText: string): HTMLElement {
   const row = screen.getByText(cellText).closest('tr');
   if (!row) throw new Error(`${cellText} 不在表格行内`);
   return row;
+}
+
+/** 时间单元格按本地时区渲染（task 3.3）：断言用同一格式化器算期望文本，测试不依赖机器时区。 */
+function clockOf(iso: string): string {
+  return formatLocalClock(iso);
 }
 
 /** attempts 表请求记录（简化断言书写）。 */
@@ -55,9 +61,9 @@ describe('live 模式：请求监控页接台账 API（fakeLedgerApi 替身）',
     expect(await screen.findByText(/共 6 条/)).toBeInTheDocument();
     // corr_seed_0002 的两次尝试：attempt_no 1（失败，finished 01:06:01）与
     // attempt_no 2（进行中，started_at 01:12:00）各占一行，身份不同
-    const first = rowOf('01:06:01');
+    const first = rowOf(clockOf('2026-12-23T01:06:01.300Z'));
     expect(within(first).getByText('seat-001')).toBeInTheDocument();
-    const second = rowOf('01:12:00');
+    const second = rowOf(clockOf('2026-12-23T01:12:00.100Z'));
     expect(within(second).getByText('seat-002')).toBeInTheDocument();
     expect(second).not.toBe(first);
   });
@@ -65,7 +71,7 @@ describe('live 模式：请求监控页接台账 API（fakeLedgerApi 替身）',
   it('started 行渲染「进行中」徽标而非崩溃：可空耗时列显示「—」', async () => {
     render(<RequestsPage />);
     expect(await screen.findByText(/共 6 条/)).toBeInTheDocument();
-    const startedRow = rowOf('01:12:00');
+    const startedRow = rowOf(clockOf('2026-12-23T01:12:00.100Z'));
     expect((await screen.findAllByText('进行中')).length).toBeGreaterThan(0);
     expect(within(startedRow).getByText('进行中')).toBeInTheDocument();
     // finished_at 为 null：失败分类、首分片、总耗时三列显示「—」，不抛异常
@@ -81,9 +87,9 @@ describe('live 模式：请求监控页接台账 API（fakeLedgerApi 替身）',
     expect(attemptsRequests()[1]?.query.get('status')).toBe('failed');
     // 服务端过滤后的行集：两条失败尝试（403 与 429），成功行消失
     expect(await screen.findByText(/共 2 条/)).toBeInTheDocument();
-    expect(rowOf('01:06:01')).toBeInTheDocument();
-    expect(rowOf('01:04:01')).toBeInTheDocument();
-    expect(screen.queryByText('01:10:05')).not.toBeInTheDocument();
+    expect(rowOf(clockOf('2026-12-23T01:06:01.300Z'))).toBeInTheDocument();
+    expect(rowOf(clockOf('2026-12-23T01:04:01.000Z'))).toBeInTheDocument();
+    expect(screen.queryByText(clockOf('2026-12-23T01:10:05.300Z'))).not.toBeInTheDocument();
   });
 
   it('点关联 ID 下钻：请求带 correlation_id，详情区出现「2 次尝试」与身份链', async () => {

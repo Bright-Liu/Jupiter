@@ -357,3 +357,43 @@ describe('ledgerApiBaseUrl', () => {
     vi.unstubAllEnvs();
   });
 });
+
+// ---------- 时间过滤语义（task 3.6） ----------
+
+describe('fakeLedgerApi 时间比较走 Date.parse', () => {
+  it('from/to 按时间数值比较：不同精度的同一时刻等值，不再受字典序影响', async () => {
+    // received_at 无秒位（'01:10Z'）与过滤边界（'01:10:00.000Z'）是同一时刻：
+    // timestamptz 语义下 >= 且 <= 都应命中；字典序会把它排在带秒位串之后而漏掉。
+    reseed(
+      api.attempts,
+      // 三行都置空 finished_at/started_at：让 effectiveTime 落在 received_at 上
+      successAttemptWire({ attempt_id: 'att_a', received_at: '2026-12-23T01:10Z', finished_at: null, started_at: null }),
+      successAttemptWire({ attempt_id: 'att_b', received_at: '2026-12-23T01:10:00.000Z', finished_at: null, started_at: null }),
+      successAttemptWire({ attempt_id: 'att_c', received_at: '2026-12-23T01:10:01.000Z', finished_at: null, started_at: null }),
+    );
+
+    const result = await fetchAttempts({
+      page: 1,
+      pageSize: 20,
+      from: '2026-12-23T01:10:00.000Z',
+      to: '2026-12-23T01:10:00.000Z',
+    });
+
+    expect(result.total).toBe(2);
+    expect(result.items.map((row) => row.attemptId).sort()).toEqual(['att_a', 'att_b']);
+  });
+
+  it('排序按时间数值：混合精度行按真实时刻插入序列', async () => {
+    reseed(
+      api.attempts,
+      successAttemptWire({ attempt_id: 'att_late', received_at: '2026-12-23T02:00Z' }),
+      successAttemptWire({ attempt_id: 'att_early', received_at: '2026-12-23T01:00:00.000Z' }),
+    );
+
+    const result = await fetchAttempts({ page: 1, pageSize: 20 });
+
+    // received_at DESC：att_late（02:00）在前；若按字典序 '02:00Z' 与
+    // '01:00:00.000Z' 的先后不依赖精度差异也能对上，这里主要钉住不过滤场景
+    expect(result.items.map((row) => row.attemptId)).toEqual(['att_late', 'att_early']);
+  });
+});

@@ -22,8 +22,8 @@ import {
  * - page 默认 1、page_size 默认 20 上限 100；page_size 非法 400 invalid_page_size，
  *   page 非法 400 invalid_parameter；
  * - channel/status（对账面 report_type/status 同理）非法枚举 400 invalid_parameter；
- * - from/to 对 coalesce(finished_at, started_at, received_at) 做 ISO 字符串比较
- *   （seed 统一 UTC Z 后缀，字典序等价时间序）；
+ * - from/to 对 coalesce(finished_at, started_at, received_at) 做时间过滤，
+ *   比较走 Date.parse 数值（timestamptz 语义，task 3.6），排序同列亦然；
  * - attempts 排序 received_at DESC, attempt_id ASC；响应 { items, total, page,
  *   page_size }，total 为过滤后条数（number）；
  * - /aggregate/models 从 attempts 现算 GROUP BY model 聚合，token 列用 BigInt
@@ -113,9 +113,20 @@ interface AttemptFilters {
   to?: string;
 }
 
-/** 字符串按字典序比较（ISO UTC 串的字典序等价时间序）。 */
+/** 字符串按字典序比较（attempt_id 等文本列的排序键）。 */
 function cmpText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * 时间列按数值比较（complete-console-operations task 3.6）：真实列是
+ * timestamptz，等值判断必须走 Date.parse 而非 ISO 串字典序——不同精度
+ * （带不带毫秒）或带偏移量的时间戳字典序会给出与时间序不同的结果。
+ */
+function cmpTime(a: string, b: string): number {
+  const left = Date.parse(a);
+  const right = Date.parse(b);
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 /** 从查询串取可选字符串参数（空白视为未提供），对齐 attempts.ts 的 optionalString。 */
@@ -212,8 +223,8 @@ function filterAttempts(rows: FakeWireAttempt[], filters: AttemptFilters): FakeW
     if (filters.channel !== undefined && row.channel !== filters.channel) return false;
     if (filters.status !== undefined && row.status !== filters.status) return false;
     const time = effectiveTime(row);
-    if (filters.from !== undefined && cmpText(time, filters.from) < 0) return false;
-    if (filters.to !== undefined && cmpText(time, filters.to) > 0) return false;
+    if (filters.from !== undefined && cmpTime(time, filters.from) < 0) return false;
+    if (filters.to !== undefined && cmpTime(time, filters.to) > 0) return false;
     return true;
   });
 }
@@ -576,9 +587,9 @@ export function installFakeLedgerApi(): FakeLedgerApi {
         const pagination = parsePagination(query);
         const filters = parseAttemptFilters(query);
         const filtered = filterAttempts(attempts, filters);
-        // 与服务端 ORDER BY received_at DESC, attempt_id ASC 一致
+        // 与服务端 ORDER BY received_at DESC, attempt_id ASC 一致（时间列数值比较）
         const sorted = [...filtered].sort(
-          (a, b) => cmpText(b.received_at, a.received_at) || cmpText(a.attempt_id, b.attempt_id),
+          (a, b) => cmpTime(b.received_at, a.received_at) || cmpText(a.attempt_id, b.attempt_id),
         );
         return ok(200, {
           items: paginate(sorted, pagination),
@@ -636,13 +647,13 @@ export function installFakeLedgerApi(): FakeLedgerApi {
           if (identityId !== undefined && record.identity_id !== identityId) return false;
           if (kinds !== undefined && !kinds.includes(String(record.ledger_kind))) return false;
           const windowStart = String(record.window_start);
-          if (since !== undefined && cmpText(windowStart, since) < 0) return false;
-          if (until !== undefined && cmpText(windowStart, until) > 0) return false;
+          if (since !== undefined && cmpTime(windowStart, since) < 0) return false;
+          if (until !== undefined && cmpTime(windowStart, until) > 0) return false;
           return true;
         });
-        // 与 queryIdentityUsage 的 ORDER BY window_start DESC 一致
+        // 与 queryIdentityUsage 的 ORDER BY window_start DESC 一致（时间列数值比较）
         const sorted = [...filtered].sort((a, b) =>
-          cmpText(String(b.window_start), String(a.window_start)),
+          cmpTime(String(b.window_start), String(a.window_start)),
         );
         return ok(200, { items: sorted });
       }
@@ -676,16 +687,17 @@ export function installFakeLedgerApi(): FakeLedgerApi {
           if (channel !== undefined && row.channel !== channel) return false;
           if (model !== undefined && row.model !== model) return false;
           const windowStart = String(row.window_start);
-          if (from !== undefined && cmpText(windowStart, from) < 0) return false;
-          if (to !== undefined && cmpText(windowStart, to) > 0) return false;
+          if (from !== undefined && cmpTime(windowStart, from) < 0) return false;
+          if (to !== undefined && cmpTime(windowStart, to) > 0) return false;
           return true;
         });
         // 与服务端 ORDER BY window_start DESC, report_type ASC, report_id ASC 一致
+        // （window_start 数值比较，其余文本列字典序）
         const sorted = [...filtered].sort((a, b) => {
           const left = a as Record<string, unknown>;
           const right = b as Record<string, unknown>;
           return (
-            cmpText(String(right.window_start), String(left.window_start)) ||
+            cmpTime(String(right.window_start), String(left.window_start)) ||
             cmpText(String(left.report_type), String(right.report_type)) ||
             cmpText(String(left.report_id), String(right.report_id))
           );

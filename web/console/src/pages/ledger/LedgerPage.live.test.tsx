@@ -3,6 +3,7 @@ import userEvent, { type UserEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { resetAdminSession, setAdminToken } from '../../api/admin-session.js';
+import { formatLocalClock } from '../../api/time-format.js';
 import { eventToAttemptRow, simulateAttemptsQuery } from '../../api/ledger-mock.js';
 import { registerMock } from '../../api/registry.js';
 import type { AttemptRow, AttemptsQuery, IdentityAggregateRow } from '../../api/types.js';
@@ -26,6 +27,11 @@ import { LedgerPage } from './LedgerPage.js';
  * 叠加一层记录查询参数的 spy，便于断言同一查询模型），验证页面组件不区分数据源。
  * 不发真实网络请求。
  */
+
+/** 时间单元格按本地时区渲染（task 3.3）：断言用同一格式化器算期望文本，测试不依赖机器时区。 */
+function clockOf(iso: string): string {
+  return formatLocalClock(iso);
+}
 
 let api: FakeLedgerApi;
 let user: UserEvent;
@@ -163,13 +169,13 @@ describe('live 模式：五子视图接台账 API（fakeLedgerApi 替身）', ()
     openLedger('turns');
     // 通道二成功行（att_seed_0004）：token 五列数值渲染
     expect(await screen.findByText('agy-gemini-2.5-flash')).toBeInTheDocument();
-    expect(within(rowOf('01:08:06')).getByText('19,576')).toBeInTheDocument();
-    expect(within(rowOf('01:08:06')).getByText('1,200')).toBeInTheDocument();
+    expect(within(rowOf(clockOf('2026-12-23T01:08:06.200Z'))).getByText('19,576')).toBeInTheDocument();
+    expect(within(rowOf(clockOf('2026-12-23T01:08:06.200Z'))).getByText('1,200')).toBeInTheDocument();
     // 通道一按次计量：query_count=1 显示「1 次」、=3 显示「3 次」，token 列「—」
     expect(screen.getByText('1 次')).toBeInTheDocument();
     expect(screen.getByText('3 次')).toBeInTheDocument();
     // started 行（att_seed_0003，finished_at/tokens 均为 null）以 started_at 时间渲染且不崩溃
-    const startedRow = rowOf('01:12:00');
+    const startedRow = rowOf(clockOf('2026-12-23T01:12:00.100Z'));
     // 六个可空单元格（四列 token、合计、quotatype）都显示「—」
     expect(within(startedRow).getAllByText('—')).toHaveLength(6);
     // 总数取服务端 total（seed 6 行）

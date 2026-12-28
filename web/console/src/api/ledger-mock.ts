@@ -23,9 +23,16 @@ import type {
  * routes/aggregate.ts、reconciliation/quota-diff.ts。
  */
 
-/** ISO 串按字典序比较（UTC Z 串的字典序等价时间序，与替身 cmpText 一致）。 */
+/** 文本列（attempt_id/model 等）按字典序比较。 */
 function cmpText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** 时间列按 Date.parse 数值比较（task 3.6：timestamptz 语义，与替身 cmpTime 一致）。 */
+function cmpTime(a: string, b: string): number {
+  const left = Date.parse(a);
+  const right = Date.parse(b);
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 /** 尝试行的时间归属：coalesce(finished_at, started_at, received_at)。 */
@@ -81,7 +88,7 @@ export function eventToAttemptRow(e: LedgerEvent): AttemptRow {
  * 尝试明细分页查询的 mock 实现，对齐服务端：
  * 过滤 correlationId/callerId/channel/status 精确匹配，from/to 对
  * coalesce(finished_at, started_at, received_at) 做闭区间（>= from、<= to，
- * ISO 字符串比较）；排序 received_at DESC, attempt_id ASC；total 为过滤后
+ * 时间列 Date.parse 数值比较，task 3.6）；排序 received_at DESC, attempt_id ASC；total 为过滤后
  * 总数，items 是当前页切片。
  */
 export function simulateAttemptsQuery(rows: AttemptRow[], query: AttemptsQuery): DatasetResult<AttemptRow> {
@@ -91,12 +98,12 @@ export function simulateAttemptsQuery(rows: AttemptRow[], query: AttemptsQuery):
     if (query.channel !== undefined && row.channel !== query.channel) return false;
     if (query.status !== undefined && row.status !== query.status) return false;
     const time = effectiveTime(row);
-    if (query.from !== undefined && cmpText(time, query.from) < 0) return false;
-    if (query.to !== undefined && cmpText(time, query.to) > 0) return false;
+    if (query.from !== undefined && cmpTime(time, query.from) < 0) return false;
+    if (query.to !== undefined && cmpTime(time, query.to) > 0) return false;
     return true;
   });
   const sorted = [...filtered].sort(
-    (a, b) => cmpText(b.receivedAt, a.receivedAt) || cmpText(a.attemptId, b.attemptId),
+    (a, b) => cmpTime(b.receivedAt, a.receivedAt) || cmpText(a.attemptId, b.attemptId),
   );
   const offset = (query.page - 1) * query.pageSize;
   return {
@@ -128,8 +135,8 @@ export function simulateModelUsage(rows: AttemptRow[], query: ModelUsageQuery): 
   const filtered = rows.filter((row) => {
     if (query.channel !== undefined && row.channel !== query.channel) return false;
     const time = effectiveTime(row);
-    if (query.from !== undefined && cmpText(time, query.from) < 0) return false;
-    if (query.to !== undefined && cmpText(time, query.to) > 0) return false;
+    if (query.from !== undefined && cmpTime(time, query.from) < 0) return false;
+    if (query.to !== undefined && cmpTime(time, query.to) > 0) return false;
     return true;
   });
   const groups = new Map<string, AttemptRow[]>();
@@ -178,7 +185,7 @@ export function simulateReconciliationQuery(
   });
   const sorted = [...filtered].sort(
     (a, b) =>
-      cmpText(b.windowStart, a.windowStart) ||
+      cmpTime(b.windowStart, a.windowStart) ||
       cmpText(a.reportType, b.reportType) ||
       cmpText(a.reportId, b.reportId),
   );
@@ -201,11 +208,11 @@ function simulateIdentityUsage(rows: IdentityAggregateRow[], query: IdentityUsag
   const filtered = rows.filter((row) => {
     if (query.identityId !== undefined && row.identityId !== query.identityId) return false;
     if (query.kinds !== undefined && !(query.kinds as string[]).includes(row.ledgerKind)) return false;
-    if (query.since !== undefined && cmpText(row.windowStart, query.since) < 0) return false;
-    if (query.until !== undefined && cmpText(row.windowStart, query.until) > 0) return false;
+    if (query.since !== undefined && cmpTime(row.windowStart, query.since) < 0) return false;
+    if (query.until !== undefined && cmpTime(row.windowStart, query.until) > 0) return false;
     return true;
   });
-  return [...filtered].sort((a, b) => cmpText(b.windowStart, a.windowStart));
+  return [...filtered].sort((a, b) => cmpTime(b.windowStart, a.windowStart));
 }
 
 /** 台账页注册给 mock 数据集的 fixtures（events 派生 attempts/models 两个数据集）。 */
