@@ -1,0 +1,109 @@
+# node-exporter 部署模板（add-observability-stack，design D3/D4/D7）。
+#
+# 组件职责：每节点一份，暴露节点级指标（CPU/内存/磁盘/网络，node_* 序列）。
+# 端口 9100；磁盘水位告警 JupiterMonitoringStorageNearFull（design D7 S11）
+# 消费其 node_filesystem_* 序列，覆盖 TSDB 与业务 PVC 所在的节点盘。
+#
+# 发现方式（design D3）：prometheus.yml 的 node-exporter job 用 kubernetes_sd
+# role pod 按 app.kubernetes.io/name=node-exporter 标签发现，直连 Pod IP 抓取。
+# 因此不建 Service，也不开 hostNetwork/hostPort：端口只经 Pod IP 暴露，
+# 攻击面更小，抓取覆盖随 Pod 调度自动迁移。
+#
+# 镜像与地址占位符全部进 deploy/k8s/monitoring/README.md 的替换清单。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-exporter
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: node-exporter
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: node-exporter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: node-exporter
+        app.kubernetes.io/part-of: jupiter-observability
+    spec:
+      # hostNetwork/hostPort 都不用（design D3）：走 Pod IP 抓取，
+      # prometheus.yml role pod 按上方标签发现，无需占用节点端口。
+      hostNetwork: false
+      hostPID: false
+      # 容忍两种 control-plane 污点 key（新旧版本集群的 key 不同）：
+      # 磁盘水位与节点指标必须覆盖 control-plane 节点，否则 TSDB 所在盘
+      # 可能恰恰没被监控。
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+      # 不访问 k8s API，不挂 ServiceAccount token。
+      automountServiceAccountToken: false
+      # 安全基线：官方镜像以 nobody（uid/gid 65534）运行，非 root 直跑；
+      # /proc、/sys 与根盘对其他用户可读，无需特权。
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+      containers:
+        - name: node-exporter
+          # 上游镜像 quay.io/prometheus/node-exporter:v1.13.1，digest 经
+          # docker buildx imagetools inspect 核实；经 Harbor 代理缓存项目获取。
+          image: <REGISTRY>/<PROJECT>/prometheus/node-exporter@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7
+          args:
+            # 三个 hostPath 只读挂载对应三个采集源：/proc（进程与内核统计）、
+            # /sys（块设备与系统统计）、根盘（node_filesystem_* 的挂载点
+            # 统计靠它才能对上真实盘）。
+            - --path.procfs=/host/proc
+            - --path.sysfs=/host/sys
+            - --path.rootfs=/host/root
+            - --web.listen-address=:9100
+          ports:
+            - name: http
+              containerPort: 9100
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # node-exporter 无落盘状态，无需可写卷。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: proc
+              mountPath: /host/proc
+              readOnly: true
+            - name: sys
+              mountPath: /host/sys
+              readOnly: true
+            - name: root
+              mountPath: /host/root
+              readOnly: true
+          # 资源初值为保守估计（design D4），待真机 24h 实测与压测后校准；
+          # DaemonSet 每节点一份，资源占用按节点数线性累加。
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: proc
+          hostPath:
+            path: /proc
+            type: Directory
+        - name: sys
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: root
+          hostPath:
+            path: /
+            type: Directory

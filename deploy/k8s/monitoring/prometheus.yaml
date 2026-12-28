@@ -1,0 +1,210 @@
+# prometheus 部署模板（add-observability-stack，design D2/D4/D12）。
+#
+# 组件职责：时序数据库（TSDB）+ 抓取（kubernetes_sd 服务发现）+ 告警规则求值。
+# 端口 9090；健康端点 GET /-/healthy（存活）、GET /-/ready（就绪）。
+# 抓取配置 prometheus.yml、规则文件、ledger 抓取令牌分别来自 ConfigMap
+# prometheus-config / prometheus-rule-files 与 Secret prometheus-scrape-secret，
+# data 内容由各自清单交付，本文件只按名挂载（挂载点为跨文件命名契约）。
+#
+# 单副本理由（design D2）：试点规模与单机存储不支持双副本 TSDB；Prometheus
+# 短暂中断只影响告警与看板刷新，不影响业务流量。
+#
+# 镜像与地址占位符全部进 deploy/k8s/monitoring/README.md 的替换清单。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: jupiter-observability
+---
+# RBAC 最小集（design D12）：kubernetes_sd 服务发现与 endpoints/pod 两种
+# 发现角色只需对 nodes/services/endpoints/pods 做 get/list/watch。
+# 不授 secrets 列举：seat-ledger 抓取令牌走直接挂载的 Secret 卷（文件读取），
+# 不经过 API list，泄权面更小。
+# nodes/metrics 子资源为可选的 kubelet /metrics 抓取预留（tasks 2.5）：
+# 现场实测 kubelet 10250 认证通过后才在 prometheus.yml 加 role node 抓取配置；
+# 权限先行预置只为免二次改 RBAC，未使用时不产生任何访问。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jupiter-observability-prometheus
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "nodes/metrics", "services", "endpoints", "pods"]
+    verbs: ["get", "list", "watch"]
+---
+# ClusterRole 名带 jupiter-observability 前缀：ClusterRole 是集群级资源，
+# 前缀避免与现场已存在的其他监控栈（预检 1.1 会核对）同名冲突。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jupiter-observability-prometheus
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jupiter-observability-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: <MONITORING_NAMESPACE>
+---
+# ClusterIP Service：Grafana 数据源、抓取 job 与 kubectl port-forward 的稳定
+# 入口（svc/prometheus:9090），漂移不到具体 Pod。
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+---
+# headless Service：StatefulSet 治理要求 spec.serviceName 指向 clusterIP: None
+# 的 Service，为 Pod 提供稳定 DNS（prometheus-0.prometheus-headless...）。
+# 单副本下日常访问仍走上面的 ClusterIP；两个 Service 各管一件事，缺一不可。
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-headless
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prometheus
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  serviceName: prometheus-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus
+        app.kubernetes.io/part-of: jupiter-observability
+    spec:
+      serviceAccountName: prometheus
+      # kubernetes_sd 服务发现需要 List/Watch API，token 必须挂载。
+      automountServiceAccountToken: true
+      # 安全基线（deploy/k8s/README.md 安全基线节）：seccomp 用容器运行时默认
+      # profile；官方 prom 镜像以 nobody（uid/gid 65534）运行，非 root 直跑。
+      # ⚠️ uid 按官方镜像缺省设定，现场按实际镜像 uid 校正（README 真机清单）。
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        # fsGroup 让 TSDB PVC 数据卷归 gid 65534，nobody 可写。
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          # 上游镜像 prom/prometheus:v3.17.0（docker.io），digest 经
+          # docker buildx imagetools inspect 核实；经 Harbor 代理缓存项目获取。
+          image: <REGISTRY>/<PROJECT>/prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+          args:
+            # 配置与挂载点为跨文件命名契约：prometheus-config 的 prometheus.yml
+            # 键挂到 /etc/prometheus/config；rule_files 指向规则卷目录。
+            - --config.file=/etc/prometheus/config/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            # retention 15d 为 design D4 初值；调整步骤见 README 资源与保留期节。
+            - --storage.tsdb.retention.time=15d
+            # 开启 lifecycle 供 POST /-/reload 热加载配置与规则
+            # （令牌轮换、规则热回滚都走它，见 README 操作节）。
+            - --web.enable-lifecycle
+          ports:
+            - name: http
+              containerPort: 9090
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # 需要写的目录全部用卷挂载：TSDB 在 /prometheus（PVC）。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus/config
+              readOnly: true
+            - name: rule-files
+              mountPath: /etc/prometheus/rules
+              readOnly: true
+            - name: scrape-secrets
+              mountPath: /etc/prometheus/secrets
+              readOnly: true
+            - name: tsdb
+              mountPath: /prometheus
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            # 就绪失败阈值放宽（默认 3）：TSDB 重放慢时避免过早摘除；
+            # 单副本无滚动依赖，多等几个周期无副作用。
+            failureThreshold: 6
+          # 资源初值为保守估计（design D4），待真机 24h 实测与压测后校准。
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: rule-files
+          configMap:
+            name: prometheus-rule-files
+        - name: scrape-secrets
+          secret:
+            secretName: prometheus-scrape-secret
+  volumeClaimTemplates:
+    - metadata:
+        name: tsdb
+      spec:
+        # 现场存储类未知；集群默认 StorageClass 可用则留空即可（不写该字段），
+        # 否则填 <STORAGE_CLASS_NAME>（对齐 postgres-redis-incluster.yaml 约定）。
+        # storageClassName: <STORAGE_CLASS_NAME>
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
