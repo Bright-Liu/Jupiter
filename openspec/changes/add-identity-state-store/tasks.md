@@ -4,21 +4,21 @@
 
 ## 1. 授权态同步镜像
 
-- [ ] 1.1 新增 `deploy/docker/state-sync.Dockerfile`（固定版本 alpine + rclone）与拉取/回写脚本：`pull`（先重试等待备份源就绪，再 `rclone copy <remote> <local>`，远端空为无操作）、`push`（循环 `rclone copy <local> <remote>`，天然不传播删除，失败只记日志不退出）、`push-final`（preStop 用一次性回写）。预期本地构建成功且三个子命令在模拟目录树上行为正确（空桶无操作、删除不传播、失败不致命）。
+- [x] 1.1 新增 `deploy/docker/state-sync.Dockerfile`（固定版本 alpine + rclone）与拉取/回写脚本：`pull`（先重试等待备份源就绪，再 `rclone copy <remote> <local>`，远端空为无操作）、`push`（循环 `rclone copy <local> <remote>`，天然不传播删除，失败只记日志不退出）、`push-final`（preStop 用一次性回写）。预期本地构建成功且三个子命令在模拟目录树上行为正确（空桶无操作、删除不传播、失败不致命）。
 - [ ] 1.2 `deploy/scripts/buildx-push.sh` 清单增 `state-sync`，构建 linux/amd64 推 Harbor。预期 Harbor tags/list 可见镜像。
 
 ## 2. 部署模板
 
-- [ ] 2.1 `deploy/k8s/seat-agent.yaml` 接入备份源：新增 jupiter 侧 Secret（`minio-access-key`/`minio-secret-key` 占位，注明现场申请方式）；身份卷 hostPath → emptyDir；新增 initContainer（state-sync 镜像 `pull`）与 sidecar（state-sync 镜像 `push` 循环 + preStop `push-final`），端点 `minio.infra.svc.cluster.local:9000` 与 secure 标志走 ConfigMap/env 占位。预期模板中不再出现身份 hostPath，init fail-fast 语义与 sidecar 资源初值（保守值）在注释可查，安全基线（只读根文件系统、drop ALL）与既有容器一致。
+- [x] 2.1 `deploy/k8s/seat-agent.yaml` 接入备份源：新增 jupiter 侧 Secret（`minio-access-key`/`minio-secret-key` 占位，注明现场申请方式）；身份卷 hostPath → emptyDir；新增 initContainer（state-sync 镜像 `pull`）与 sidecar（state-sync 镜像 `push` 循环 + preStop `push-final`），端点 `minio.infra.svc.cluster.local:9000` 与 secure 标志走 ConfigMap/env 占位。预期模板中不再出现身份 hostPath，init fail-fast 语义与 sidecar 资源初值（保守值）在注释可查，安全基线（只读根文件系统、drop ALL）与既有容器一致。
 
 ## 3. 文档与占位符
 
-- [ ] 3.1 `deploy/k8s/README.md` 增「授权态存储（共享 MinIO 备份恢复式）」章节：备份源接入参数（端点、bucket、独立凭据申请）、初灌步骤（port-forward + rclone 推 bucket，凭据用户提供不经手）、漂移与故障恢复语义、五项边界（损失窗口/令牌轮换/共享实例无网络隔离/明文传输/单属主）、hostPath 回滚切换方法、state-sync 与 rclone 版本记录。预期占位符清单增补 `<MINIO_ACCESS_KEY>`/`<MINIO_SECRET_KEY>` 等新项，空走无缺漏。
-- [ ] 3.2 修订 add-seat-dispatch tasks 4.2 与 README 主机前置表述：`/data/identities` hostPath 前置作废，初灌改走共享 MinIO。预期两 change 文档表述一致，无互相矛盾步骤。
+- [x] 3.1 `deploy/k8s/README.md` 增「授权态存储（共享 MinIO 备份恢复式）」章节：备份源接入参数（端点、bucket、独立凭据申请）、初灌步骤（port-forward + rclone 推 bucket，凭据用户提供不经手）、漂移与故障恢复语义、五项边界（损失窗口/令牌轮换/共享实例无网络隔离/明文传输/单属主）、hostPath 回滚切换方法、state-sync 与 rclone 版本记录。预期占位符清单增补 `<MINIO_ACCESS_KEY>`/`<MINIO_SECRET_KEY>` 等新项，空走无缺漏。
+- [x] 3.2 修订 add-seat-dispatch tasks 4.2 与 README 主机前置表述：`/data/identities` hostPath 前置作废，初灌改走共享 MinIO。预期两 change 文档表述一致，无互相矛盾步骤。
 
 ## 4. 本地验证与合并
 
-- [ ] 4.1 本地 docker 起临时 S3 兼容存储，跑通 pull/push/push-final 三脚本闭环：推入模拟授权态 → 空 local 拉取一致 → 本地删文件回写不删除远端 → 停备份源 push 不退出。预期四断言全部成立。
+- [x] 4.1 本地 docker 起临时 S3 兼容存储，跑通 pull/push/push-final 三脚本闭环：推入模拟授权态 → 空 local 拉取一致 → 本地删文件回写不删除远端 → 停备份源 push 不退出。预期四断言全部成立。
 - [ ] 4.2 `openspec validate add-identity-state-store --strict` 通过；`scripts/verify-all.sh` 全绿（服务代码零改动，作为回归确认）。
 - [ ] 4.3 按 worktree 流程串行合并回 master 并推送；镜像推送后查 Harbor tags/list。
 
