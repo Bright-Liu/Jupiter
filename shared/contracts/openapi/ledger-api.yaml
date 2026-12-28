@@ -32,6 +32,9 @@ info:
 
     - admin（ADMIN_TOKENS）：读 + 写全部台账操作；
     - ops（OPS_TOKENS）：只读，访问写操作返回 403 `admin_role_denied`；
+    - writer（LEDGER_WRITER_TOKENS）：服务间写令牌，仅
+      `POST /ledger/v1/attempts/events` 可写；admin 令牌在该端点同样放行
+      （break-glass 与手工重放），ops 与 sk-seat- caller key 一律 403；
     - 凭证缺失、格式错误或未知 token 返回 401 `admin_auth_required`；
     - sk-seat- 前缀的 caller key 误用于台账 API 时返回 403 `admin_role_denied`
       （读、写操作都可能出现）。
@@ -112,6 +115,52 @@ paths:
         '401': { $ref: '#/components/responses/AdminAuthRequired' }
         '403': { $ref: '#/components/responses/AdminRoleDenied' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /ledger/v1/attempts/events:
+    post:
+      tags: [attempts]
+      summary: 台账事件批量写入（内部服务间端点）
+      description: |
+        生产端（assistant-adapter、seat-agent Pod 内 agy-shell）批量上报台账事件并
+        幂等落库。鉴权是独立服务间写令牌 LEDGER_WRITER_TOKENS（writer 角色），
+        admin 令牌同样放行（break-glass 与手工重放）；ops 令牌与 sk-seat- 前缀
+        caller key 返回 403 `admin_role_denied`，缺失或未知令牌 401
+        `admin_auth_required`。令牌不出现在响应体、错误消息与访问日志中。
+
+        语义分层（complete-ledger-pipeline design.md D1/D4）：
+        - 信封级校验失败（body 非对象、events 缺失/空数组、条数超过
+          LEDGER_INGEST_MAX_BATCH 缺省 200）返回 400 `invalid_parameter`，不写库；
+        - 条目级逐条按 contracts ledgerIngestItemSchema 校验：非法条目进入响应
+          rejected[]（index、可选 attempt_id、field_paths 只含字段路径不含字段值），
+          合法条目在单事务内落库并重算受影响分组聚合；
+        - 全部条目被拒仍是 200 + accepted: 0（批内部分失败不是请求级错误，
+          客户端只对 5xx/网络错误重试）；存储事务失败整批 500 `internal_error`
+          且不部分提交，客户端可安全整批重试；
+        - 幂等（design.md D3）：attempt_id 主键 + (correlation_id, attempt_no)
+          唯一约束，开始项冲突跳过、终态项冲突按最新值覆盖；同批 start 先于
+          finish 写入；attempt_id 缺省时服务端生成补齐，生产方（HTTP writer）
+          总是随事件携带固定 attempt_id，重试重放因此等价；
+        - 请求体超 bodyLimit（LEDGER_BODY_LIMIT_BYTES 缺省 1 MiB）返回框架
+          413 响应，不改写为 `invalid_parameter`（传输层体积上限与业务批量
+          上限是两种语义）。
+      operationId: ingestAttemptEvents
+      security: [{ ledgerBearerAuth: [] }]
+      x-allowed-roles: [admin, writer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LedgerIngestRequest' }
+      responses:
+        '200':
+          description: 批量写入结果（含逐条拒绝明细）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LedgerIngestResponse' }
+        '400': { $ref: '#/components/responses/InvalidParameter' }
+        '401': { $ref: '#/components/responses/AdminAuthRequired' }
+        '403': { $ref: '#/components/responses/AdminRoleDenied' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '500': { $ref: '#/components/responses/InternalError' }
   /ledger/v1/aggregate/models:
     get:
@@ -467,11 +516,36 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     AdminRoleDenied:
-      description: ops 角色访问了仅 admin 可用的写操作，或 sk-seat- 前缀 caller key 误用于台账 API（读写操作均可触发）
+      description: ops 角色访问了仅 admin 可用的写操作，或 sk-seat- 前缀 caller key 误用于台账 API（读写操作均可触发）；ops/caller key 请求 ingest 写入端点同样触发
       x-error-codes: [admin_role_denied]
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    PayloadTooLarge:
+      description: |
+        请求体超过 Fastify bodyLimit（LEDGER_BODY_LIMIT_BYTES，缺省 1 MiB）时的
+        框架 413 响应，语义与条数超限的 400 `invalid_parameter` 不同：前者是
+        传输层体积上限，后者是业务批量上限（design.md D1 / tasks 1.7，保留框架
+        响应、不改写为台账统一错误信封）。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [statusCode, code, message, request_id]
+            additionalProperties: false
+            properties:
+              statusCode:
+                type: integer
+                const: 413
+              code:
+                type: string
+                description: Fastify 框架错误码（如 FST_ERR_CTP_BODY_TOO_LARGE）；无框架码时为 framework_error
+              message:
+                type: string
+                description: 框架固定文案，不含提交内容
+              request_id:
+                type: string
+                description: 本次请求的服务端标识（fastify request id）
     InvalidQuery:
       description: |
         查询参数非法：过滤参数取值不在枚举内、时间串不可解析、page 非纯数字串或为 0
@@ -485,7 +559,9 @@ components:
       description: |
         请求内容非法：aggregate/identities 的 kinds/since/until 非法；POST 请求体形状
         不符（未知字段、缺必填、类型错误）；snapshots payload 含禁存键；对账窗口起点
-        晚于终点。错误消息只含字段路径，不回显提交值。
+        晚于终点；ingest 信封级校验失败（body 非对象、events 缺失/空数组、条数超过
+        LEDGER_INGEST_MAX_BATCH——条目级校验失败不返回 400，而是进响应 rejected[]）。
+        错误消息只含字段路径，不回显提交值。
       x-error-codes: [invalid_parameter]
       content:
         application/json:
@@ -521,6 +597,179 @@ components:
             request_id:
               type: string
               description: 本次请求的服务端标识（fastify request id）
+    LedgerIngestRequest:
+      type: object
+      description: |
+        台账事件批量信封（contracts ledgerIngestEnvelopeSchema）。events 非空数组，
+        条目以 event_kind 判别：attempt_start（开始项，落 started 行）与
+        attempt_finish（终态项，字段组与已冻结的 channel1/channel2 台账事件一致）。
+        error_class 保持自由字符串，本端点不做词表校验（分类归桶由聚合侧消费
+        contracts 词表 LEDGER_ERROR_BUCKETS）。
+      required: [events]
+      additionalProperties: false
+      properties:
+        events:
+          type: array
+          minItems: 1
+          maxItems: 200
+          description: 条数上限缺省 200（LEDGER_INGEST_MAX_BATCH 可配）；超限返回 400 invalid_parameter
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/AttemptStartItem'
+              - $ref: '#/components/schemas/Channel1FinishItem'
+              - $ref: '#/components/schemas/Channel2FinishItem'
+    AttemptStartItem:
+      type: object
+      description: 开始项：写入端 StartRecord 全字段；attempt_id 缺省时服务端生成补齐。
+      required: [event_kind, channel, correlation_id, caller_id, model, identity_id, scope, pod, slot, internal_session_id, switched_identity, attempt_no, received_at]
+      additionalProperties: false
+      properties:
+        event_kind: { type: string, const: attempt_start }
+        channel: { type: string, enum: [channel1, channel2] }
+        attempt_id: { type: string, pattern: '^att_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+        correlation_id: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
+        new_api_request_id: { type: string, minLength: 1, maxLength: 128 }
+        caller_id: { type: string, minLength: 1 }
+        model: { type: string, minLength: 1 }
+        identity_id: { type: string, minLength: 1 }
+        scope: { type: string, minLength: 1 }
+        pod: { type: [string, 'null'], minLength: 1 }
+        slot: { type: [integer, 'null'], minimum: 0 }
+        internal_session_id: { type: string, minLength: 1 }
+        switched_identity: { type: boolean }
+        attempt_no: { type: integer, minimum: 1 }
+        received_at: { type: string, format: date-time }
+        started_at: { type: [string, 'null'], format: date-time }
+        window_reset_at: { type: [string, 'null'], format: date-time }
+    Channel1FinishItem:
+      type: object
+      description: 通道一终态项：与 channel1 台账事件同构，usage 只有 query_count=1（无 token 数值，不伪造）。
+      required: [event_kind, channel, correlation, seat, result, time, usage]
+      additionalProperties: false
+      properties:
+        event_kind: { type: string, const: attempt_finish }
+        channel: { type: string, const: channel1 }
+        correlation: { $ref: '#/components/schemas/AttemptCorrelationGroup' }
+        seat: { $ref: '#/components/schemas/AttemptSeatGroup' }
+        result: { $ref: '#/components/schemas/AttemptResultGroup' }
+        time: { $ref: '#/components/schemas/AttemptTimeGroup' }
+        usage:
+          type: object
+          additionalProperties: false
+          required: [query_count]
+          properties:
+            query_count: { type: integer, const: 1 }
+    Channel2FinishItem:
+      type: object
+      description: |
+        通道二终态项：与 channel2 台账事件同构，usage 为「完整六字段用量 |
+        缺失标记」联合。失败、取消、超时或用量不可解析的回合用缺失标记如实
+        入账（design.md D7），MUST NOT 写全零 token 冒充真实用量。
+      required: [event_kind, channel, correlation, seat, result, time, usage]
+      additionalProperties: false
+      properties:
+        event_kind: { type: string, const: attempt_finish }
+        channel: { type: string, const: channel2 }
+        correlation: { $ref: '#/components/schemas/AttemptCorrelationGroup' }
+        seat: { $ref: '#/components/schemas/AttemptSeatGroup' }
+        result: { $ref: '#/components/schemas/AttemptResultGroup' }
+        time: { $ref: '#/components/schemas/AttemptTimeGroup' }
+        usage:
+          oneOf:
+            - $ref: '#/components/schemas/Channel2FullUsage'
+            - $ref: '#/components/schemas/Channel2UsageMissing'
+    AttemptCorrelationGroup:
+      type: object
+      additionalProperties: false
+      required: [caller_id, correlation_id, model]
+      properties:
+        caller_id: { type: string, minLength: 1 }
+        correlation_id: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
+        attempt_id: { type: string, pattern: '^att_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+        new_api_request_id: { type: string, minLength: 1, maxLength: 128 }
+        model: { type: string, minLength: 1 }
+    AttemptSeatGroup:
+      type: object
+      additionalProperties: false
+      required: [identity_id, scope, pod, slot, internal_session_id]
+      properties:
+        identity_id: { type: string, minLength: 1 }
+        scope: { type: string, minLength: 1 }
+        pod: { type: [string, 'null'], minLength: 1 }
+        slot: { type: [integer, 'null'], minimum: 0 }
+        internal_session_id: { type: string, minLength: 1 }
+    AttemptResultGroup:
+      type: object
+      additionalProperties: false
+      required: [status, error_class, switched_identity, attempt_no, first_chunk_ms, total_ms]
+      properties:
+        status: { type: string, enum: [success, failed] }
+        error_class:
+          type: [string, 'null']
+          minLength: 1
+          description: 自由字符串（不入词表校验）；成功/取消无错误时为 null
+        switched_identity: { type: boolean }
+        attempt_no: { type: integer, minimum: 1 }
+        first_chunk_ms: { type: [number, 'null'], minimum: 0 }
+        total_ms: { type: [number, 'null'], minimum: 0 }
+    AttemptTimeGroup:
+      type: object
+      additionalProperties: false
+      required: [received_at, started_at, finished_at, window_reset_at]
+      properties:
+        received_at: { type: string, format: date-time }
+        started_at: { type: [string, 'null'], format: date-time }
+        finished_at: { type: string, format: date-time }
+        window_reset_at: { type: [string, 'null'], format: date-time }
+    Channel2FullUsage:
+      type: object
+      additionalProperties: false
+      required: [prompt_tokens, candidates_tokens, thoughts_tokens, cached_tokens, total_tokens, quotatype]
+      properties:
+        prompt_tokens: { type: integer, minimum: 0 }
+        candidates_tokens: { type: integer, minimum: 0 }
+        thoughts_tokens: { type: integer, minimum: 0 }
+        cached_tokens: { type: integer, minimum: 0 }
+        total_tokens: { type: integer, minimum: 0 }
+        quotatype: { type: string, minLength: 1 }
+    Channel2UsageMissing:
+      type: object
+      description: 用量缺失标记（design.md D7）：reason 为登记制枚举，缺用量的终态回合照常入账。
+      additionalProperties: false
+      required: [status, reason]
+      properties:
+        status: { type: string, const: missing }
+        reason:
+          type: string
+          enum: [upstream_error, cancelled, timeout, usage_unavailable, intermediate_suppressed]
+    LedgerIngestResponse:
+      type: object
+      description: 批量写入结果；全部条目被拒时同样是 200 且 accepted 为 0（design.md D4）。
+      required: [accepted, rejected]
+      properties:
+        accepted:
+          type: integer
+          minimum: 0
+          description: 实际进入单事务落库的条数
+        rejected:
+          type: array
+          description: 条目级校验被拒的明细；field_paths 只含字段路径，绝不含字段值
+          items:
+            type: object
+            required: [index, field_paths]
+            additionalProperties: false
+            properties:
+              index:
+                type: integer
+                minimum: 0
+                description: 被拒条目在 events 数组中的下标
+              attempt_id:
+                type: string
+                description: 能从条目原文提取到的 attempt_id（标识符，非敏感值）
+              field_paths:
+                type: array
+                items: { type: string }
+                description: 被拒字段的路径（未知键展开为完整路径）
     AttemptRow:
       type: object
       description: |

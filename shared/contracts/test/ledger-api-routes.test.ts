@@ -34,7 +34,7 @@ const LEDGER_PREFIX = '/ledger/v1/';
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
 const HTTP_METHODS: Method[] = ['get', 'post', 'put', 'patch', 'delete'];
 
-type Role = 'admin' | 'ops';
+type Role = 'admin' | 'ops' | 'writer';
 
 /** 一条从源码解析出的台账路由注册（路径已转 OpenAPI 形态）。 */
 interface RegisteredOperation {
@@ -50,13 +50,17 @@ function fastifyPathToOpenApi(path: string): string {
 
 /** 守卫工厂函数 → 角色集合。 */
 function rolesOfGuardFactory(factory: string): Role[] {
-  return factory === 'requireAdmin' ? ['admin'] : ['admin', 'ops'];
+  if (factory === 'requireAdmin') return ['admin'];
+  // ingest 写入守卫（complete-ledger-pipeline 1.5）：writer 令牌放行，
+  // admin break-glass 同样放行；ops 与 caller key 被 403。
+  if (factory === 'requireWriter') return ['admin', 'writer'];
+  return ['admin', 'ops'];
 }
 
 /** 解析路由文件里的守卫变量赋值：`const adminOnly = requireAdmin(...)` → 变量名 → 角色集合。 */
 function parseGuardVariables(source: string, fileName: string): Map<string, Role[]> {
   const guards = new Map<string, Role[]>();
-  for (const match of source.matchAll(/\bconst\s+([A-Za-z0-9_]+)\s*=\s*(requireAdmin|requireAnyAdmin)\s*\(/g)) {
+  for (const match of source.matchAll(/\bconst\s+([A-Za-z0-9_]+)\s*=\s*(requireAdmin|requireAnyAdmin|requireWriter)\s*\(/g)) {
     const name = match[1];
     const factory = match[2];
     if (name === undefined || factory === undefined) continue;
@@ -288,7 +292,7 @@ describe('OpenAPI x-allowed-roles 与路由守卫一致性', () => {
     for (const [key, roles] of documentedRoles) {
       expect(roles.length, `操作 ${key} 的 x-allowed-roles 为空`).toBeGreaterThan(0);
       for (const role of roles) {
-        expect(['admin', 'ops'], `操作 ${key} 的角色 ${role} 不是 admin/ops`).toContain(role);
+        expect(['admin', 'ops', 'writer'], `操作 ${key} 的角色 ${role} 不是 admin/ops/writer`).toContain(role);
       }
     }
   });
