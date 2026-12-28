@@ -74,6 +74,30 @@
       "retry": "none"
     },
     {
+      "channel": "channel2",
+      "code": "model_dispatch_unavailable",
+      "description": "派发时无可用坐席身份（池空或候选全部不可用），可按 Retry-After 稍后重试",
+      "draft": false,
+      "httpStatus": 503,
+      "retry": "retry_after"
+    },
+    {
+      "channel": "channel2",
+      "code": "model_dispatch_upstream_error",
+      "description": "上游执行面（seat-agent/agy）返回错误或不可达，本次派发失败",
+      "draft": false,
+      "httpStatus": 502,
+      "retry": "none"
+    },
+    {
+      "channel": "channel2",
+      "code": "model_dispatch_timeout",
+      "description": "上游回合执行超出时限被终止，本次派发失败",
+      "draft": false,
+      "httpStatus": 504,
+      "retry": "none"
+    },
+    {
       "channel": "platform",
       "code": "internal_error",
       "description": "未分类服务端错误",
