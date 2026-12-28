@@ -5,7 +5,7 @@
 ## 1. 授权态同步镜像
 
 - [x] 1.1 新增 `deploy/docker/state-sync.Dockerfile`（固定版本 alpine + rclone）与拉取/回写脚本：`pull`（先重试等待备份源就绪，再 `rclone copy <remote> <local>`，远端空为无操作）、`push`（循环 `rclone copy <local> <remote>`，天然不传播删除，失败只记日志不退出）、`push-final`（preStop 用一次性回写）。预期本地构建成功且三个子命令在模拟目录树上行为正确（空桶无操作、删除不传播、失败不致命）。
-- [ ] 1.2 `deploy/scripts/buildx-push.sh` 清单增 `state-sync`，构建 linux/amd64 推 Harbor。预期 Harbor tags/list 可见镜像。
+- [x] 1.2 `deploy/scripts/buildx-push.sh` 清单增 `state-sync`，构建 linux/amd64 推 Harbor。预期 Harbor tags/list 可见镜像。
 
 ## 2. 部署模板
 
