@@ -19,8 +19,14 @@
  */
 
 import { classifyLedgerErrorClass, ledgerIngestItemSchema } from '@jupiter/contracts';
-import type { Channel1FinishItem, Channel2FinishItem, LedgerEvent } from '@jupiter/contracts';
-import type { AttemptStartItem, LedgerIngestItem } from '@jupiter/contracts';
+import type {
+  AttemptStartItem,
+  Channel1FinishItem,
+  Channel2FinishItem,
+  Channel3FinishItem,
+  LedgerEvent,
+  LedgerIngestItem,
+} from '@jupiter/contracts';
 import { generateAttemptId, persistEventBatch, toFieldPaths } from '@jupiter/ledger-client';
 import type { QueueItem } from '@jupiter/ledger-client';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -85,11 +91,18 @@ function startItemToRecord(item: AttemptStartItem): StartRecord {
   };
 }
 
-/** 终态项 → contracts 台账事件：attempt_id 缺省生成补齐（D3 重放等价的前提）。 */
-function finishItemToEvent(item: Channel1FinishItem | Channel2FinishItem): LedgerEvent {
+/**
+ * 终态项 → contracts 台账事件：attempt_id 缺省生成补齐（D3 重放等价的前提）。
+ * channel3（PAYG 兜底，add-payg-fallback-guard）无 seat 组、以 origin 组与
+ * family/fallback 常量字段直传；ingest 不产生其开始项，故只处理终态。
+ */
+function finishItemToEvent(item: Channel1FinishItem | Channel2FinishItem | Channel3FinishItem): LedgerEvent {
   const correlation = item.correlation.attempt_id === undefined
     ? { ...item.correlation, attempt_id: generateAttemptId() }
     : item.correlation;
+  if (item.channel === 'channel3') {
+    return { channel: 'channel3', family: item.family, fallback: item.fallback, correlation, origin: item.origin, result: item.result, time: item.time, usage: item.usage };
+  }
   const base = {
     correlation,
     seat: item.seat,

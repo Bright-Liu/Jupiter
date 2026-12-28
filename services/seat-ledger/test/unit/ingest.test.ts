@@ -200,6 +200,63 @@ describe('ingest 批量成功与事务语义（tasks 1.6）', () => {
       expect(value).toMatch(/^att_[0-9a-f-]{36}$/);
     }
   });
+
+  it('channel3（PAYG 兜底）终态直通：无 seat 组以 origin 替代，身份列写占位不进坐席聚合（add-payg-fallback-guard）', async () => {
+    const channel3Finish = {
+      event_kind: 'attempt_finish',
+      channel: 'channel3',
+      family: 'official-api',
+      fallback: true,
+      correlation: {
+        caller_id: 'newapi-jiujiang',
+        correlation_id: 'req_ingestpayg1',
+        attempt_id: ATTEMPT_ID,
+        model: 'gemini-3.8-flash',
+      },
+      origin: {
+        provider: 'gemini-dev',
+        project_ref: 'sample-ge-project',
+        credential_ref: 'secret:seat-router-secret/GEMINI_API_KEY',
+      },
+      result: {
+        status: 'success',
+        error_class: null,
+        switched_identity: false,
+        attempt_no: 1,
+        first_chunk_ms: 320,
+        total_ms: 4100,
+      },
+      time: {
+        received_at: '2026-12-28T08:00:00Z',
+        started_at: '2026-12-28T08:00:00Z',
+        finished_at: '2026-12-28T08:00:04Z',
+        window_reset_at: null,
+      },
+      usage: {
+        prompt_tokens: 100,
+        candidates_tokens: 50,
+        thoughts_tokens: 20,
+        cached_tokens: 10,
+        total_tokens: 180,
+        quotatype: 'official-api-payg',
+      },
+    };
+    const { response, fake } = await injectEvents({ events: [channel3Finish] });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ accepted: 1, rejected: [] });
+
+    const endInsert = fake.executed.find((entry) => entry.sql.includes('DO UPDATE'));
+    expect(endInsert).toBeDefined();
+    const params = endInsert?.params ?? [];
+    // buildEndInsert 列序：correlation 组(1-5)后是 channel(6) 与身份五列(7-11)。
+    expect(params[5]).toBe('channel3');
+    // channel3 无坐席组：identity/internal_session 写 PAYG 占位，scope=provider，pod/slot=null。
+    expect(params[6]).toBe('payg-official-api');
+    expect(params[7]).toBe('gemini-dev');
+    expect(params[8]).toBeNull();
+    expect(params[9]).toBeNull();
+    expect(params[10]).toBe('payg-official-api');
+  });
 });
 
 describe('ingest 条目级拒绝隔离（design.md D4）', () => {
