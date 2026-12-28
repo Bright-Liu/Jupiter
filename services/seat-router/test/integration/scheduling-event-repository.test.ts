@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { type Pool } from 'pg';
+import { type Client, type Pool } from 'pg';
 import { closeDb, createDb } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
 import {
@@ -11,7 +11,6 @@ import {
   dropSeatControlSchema,
   integrationDatabaseUrl,
   truncateSchedulingTables,
-  type Client,
 } from './support.js';
 
 /**
@@ -320,5 +319,77 @@ describe('scheduling-event-repository (seat_control)', () => {
         'session.rebound',
       ]);
     });
+  });
+});
+
+describe('pruneExpiredEvents 保留边界（真实 PG，harden-dispatch-state-machine 9.2）', () => {
+  let adminPrune: Client;
+  let poolPrune: Pool;
+  let eventsPrune: SchedulingEventRepository;
+
+  beforeAll(async () => {
+    const databaseUrl = integrationDatabaseUrl();
+    adminPrune = await createAdminClient(databaseUrl);
+    await dropSeatControlSchema(adminPrune);
+    await runMigrations({ databaseUrl });
+    poolPrune = await createDb({ databaseUrl });
+    eventsPrune = new SchedulingEventRepository(poolPrune);
+  });
+
+  beforeEach(async () => {
+    await truncateSchedulingTables(adminPrune);
+  });
+
+  afterAll(async () => {
+    if (poolPrune !== undefined) await closeDb(poolPrune);
+    await adminPrune?.end();
+  });
+
+  it('只删 ts 早于 cutoff 的事件行，保留期内事件原样', async () => {
+    // 直接 SQL 预置新旧事件（append 的 ts 由 now() 分配，无法回填历史时刻）。
+    await poolPrune.query(
+      `INSERT INTO scheduling_events (ts, kind, details) VALUES
+         (now() - interval '10 days', 'dispatch.completed', '{}'),
+         (now() - interval '5 days', 'dispatch.completed', '{}'),
+         (now() - interval '1 day', 'dispatch.failed', '{}')`
+    );
+
+    const result = await eventsPrune.pruneExpiredEvents({
+      cutoff: new Date(Date.now() - 7 * 86_400_000),
+      batchSize: 100,
+    });
+
+    expect(result.deleted).toBe(2);
+    const remaining = await eventsPrune.list({ limit: 50, offset: 0 });
+    expect(remaining.total).toBe(1);
+    expect(remaining.events[0]?.kind).toBe('dispatch.failed');
+  });
+
+  it('全量超期时分批删完（批次数随 batchSize 收敛）', async () => {
+    for (let i = 0; i < 5; i += 1) {
+      await poolPrune.query(
+        `INSERT INTO scheduling_events (ts, kind, details) VALUES (now() - interval '2 days', 'dispatch.completed', '{}')`
+      );
+    }
+
+    const result = await eventsPrune.pruneExpiredEvents({
+      cutoff: new Date(Date.now() - 86_400_000),
+      batchSize: 2,
+    });
+
+    expect(result.deleted).toBe(5);
+    expect(result.batches).toBe(3); // 2 + 2 + 1（末批不满即终止）
+    expect((await eventsPrune.list({ limit: 50, offset: 0 })).total).toBe(0);
+  });
+
+  it('cutoff 之后没有任何事件时单轮空删（deleted=0）', async () => {
+    await poolPrune.query(
+      `INSERT INTO scheduling_events (ts, kind, details) VALUES (now(), 'dispatch.completed', '{}')`
+    );
+
+    const result = await eventsPrune.pruneExpiredEvents({ cutoff: new Date(Date.now() - 1000), batchSize: 100 });
+
+    expect(result).toEqual({ deleted: 0, batches: 1 });
+    expect((await eventsPrune.list({ limit: 50, offset: 0 })).total).toBe(1);
   });
 });

@@ -13,7 +13,9 @@ import { IdentityStateStore, SCHEDULING_KEY_PREFIX } from '../../src/scheduling/
 import { ModelBlockStore } from '../../src/scheduling/model-block-store.js';
 import { SchedulingEventRepository } from '../../src/scheduling/scheduling-event-repository.js';
 import { SchedulingUnavailableError } from '../../src/scheduling/scheduling-errors.js';
+import { PolicyRepository } from '../../src/scheduling/policy-repository.js';
 import { resolveSessionKey } from '../../src/scheduling/session-resolver.js';
+import { StateReconciler } from '../../src/scheduling/state-reconciler.js';
 import { PENDING_DISPATCH, FakeSeatAgent } from '../../src/scheduling/seat-agent.js';
 import { StickyManager } from '../../src/scheduling/sticky-manager.js';
 import {
@@ -67,6 +69,18 @@ import {
  */
 
 /** 两个副本的 POD_ID（DispatchService 构造注入）；健康 Pod 集合含两者。 */
+/** 最小合法 create 输入（本文件身份建档用，启用、无冷却、默认模型面）。 */
+function minimalIdentityInput(identityId: string): PoolIdentityCreateInput {
+  return {
+    identityId,
+    channel: 'channel2',
+    projectRef: 'sample-ge-project',
+    credentialRef: `k8s:secret/jupiter/ge-credentials/${identityId}`,
+    allowedModels: ['gemini-2.5-pro'],
+    maxConcurrency: 2,
+  };
+}
+
 const POD_A = 'pod-replica-a';
 const POD_B = 'pod-replica-b';
 
@@ -404,5 +418,98 @@ describe('双副本一致性（两个独立装配共享同 PG/Redis，FakeSeatAg
     expect(error).toBeInstanceOf(SchedulingUnavailableError);
     expect(agentB.dispatchCalls).toHaveLength(0);
     expect(agentB.cancelCalls).toHaveLength(0);
+  });
+});
+
+describe('两副本并发对账的终态一致性（真实 PG + Redis，harden-dispatch-state-machine 5.3）', () => {
+  let adminReconcile: PgAdminClient;
+  let poolReconcile: Pool;
+  let redisRA: Redis;
+  let redisRB: Redis;
+  let identitiesReconcile: IdentityRepository;
+  let storeRA: IdentityStateStore;
+  let storeRB: IdentityStateStore;
+  let reconcilerA: StateReconciler;
+  let reconcilerB: StateReconciler;
+
+  beforeAll(async () => {
+    const databaseUrl = integrationDatabaseUrl();
+    adminReconcile = await createAdminClient(databaseUrl);
+    await dropSeatControlSchema(adminReconcile);
+    await runMigrations({ databaseUrl });
+    poolReconcile = await createDb({ databaseUrl });
+    identitiesReconcile = new IdentityRepository(poolReconcile);
+    // 两个 store 实例两条独立连接（实例级互斥契约）；对账循环各自再带一条 SCAN/DEL 句柄。
+    redisRA = new Redis(integrationRedisUrl());
+    redisRB = new Redis(integrationRedisUrl());
+    storeRA = new IdentityStateStore({ redis: redisRA });
+    storeRB = new IdentityStateStore({ redis: redisRB });
+    reconcilerA = new StateReconciler({
+      identities: identitiesReconcile,
+      policy: new PolicyRepository(poolReconcile),
+      store: storeRA,
+      redis: new Redis(integrationRedisUrl()),
+    });
+    reconcilerB = new StateReconciler({
+      identities: identitiesReconcile,
+      policy: new PolicyRepository(poolReconcile),
+      store: storeRB,
+      redis: new Redis(integrationRedisUrl()),
+    });
+  });
+
+  beforeEach(async () => {
+    await truncateSchedulingTables(adminReconcile);
+    await deleteSchedulingKeys(redisRA);
+    await deleteSchedulingKeys(redisRB);
+  });
+
+  afterAll(async () => {
+    await redisRA?.quit();
+    await redisRB?.quit();
+    if (poolReconcile !== undefined) await closeDb(poolReconcile);
+    await adminReconcile?.end();
+  });
+
+  it('并发对账：身份不被重复破坏、代次单调、终态合法（reserve 必无主）', async () => {
+    const initialGeneration = 3;
+    for (const identityId of ['agy-rec-a', 'agy-rec-b']) {
+      await identitiesReconcile.create(minimalIdentityInput(identityId));
+    }
+    // 各挂一个 busy 归属：A 归属 pod-replica-a，B 归属 pod-replica-b。
+    await storeRA.setState('agy-rec-a', {
+      state: 'busy',
+      pod: 'pod-replica-a',
+      generation: initialGeneration,
+      updatedAtMs: 1_700_000_000_000,
+    });
+    await storeRA.setState('agy-rec-b', {
+      state: 'busy',
+      pod: 'pod-replica-b',
+      generation: initialGeneration,
+      updatedAtMs: 1_700_000_000_000,
+    });
+
+    // 两副本并发对账：A 只信 pod-replica-a，B 只信 pod-replica-b——互认对方为死节点。
+    const [reportA, reportB] = await Promise.all([
+      reconcilerA.reconcile(Date.now(), { healthyPods: new Set(['pod-replica-a']) }),
+      reconcilerB.reconcile(Date.now(), { healthyPods: new Set(['pod-replica-b']) }),
+    ]);
+
+    // 两副本各重置一个「对方」归属（幂等收敛：谁读到零租约谁写，终态一致）。
+    expect(reportA.deadPodResets + reportB.deadPodResets).toBeGreaterThanOrEqual(1);
+    for (const identityId of ['agy-rec-a', 'agy-rec-b']) {
+      // 两个视角各读一次：跨连接读到的终态必须一致且合法。
+      const viaA = await storeRA.getState(identityId);
+      const viaB = await storeRB.getState(identityId);
+      expect(viaA).toEqual(viaB);
+      expect(viaA).not.toBeNull();
+      const state = viaA?.state;
+      expect(['reserve', 'cold', 'warm_idle', 'busy', 'rate_limited', 'cooldown', 'frozen']).toContain(state);
+      // 代次单调：不早于并发对账前的代次（重置写 +1，无写入保持原值）。
+      expect(viaA?.generation ?? 0).toBeGreaterThanOrEqual(initialGeneration);
+      // 无主化终态必须真的无主（reserve 携带 pod 归属即破坏可派发语义）。
+      if (state === 'reserve') expect(viaA?.pod).toBeNull();
+    }
   });
 });

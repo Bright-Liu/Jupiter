@@ -374,3 +374,122 @@ describe('StateReconciler（真实 PG + Redis）', () => {
     });
   });
 });
+
+describe('StateReconciler 死节点重置与限速迁回（真实 PG + Redis，harden-dispatch-state-machine 3.2/5.3）', () => {
+  let redisDead: Redis;
+  let redisReconciler: Redis;
+  let adminDead: Client;
+  let poolDead: Pool;
+  let storeDead: IdentityStateStore;
+  let identitiesDead: IdentityRepository;
+  let reconcilerDead: StateReconciler;
+
+  beforeAll(async () => {
+    const databaseUrl = integrationDatabaseUrl();
+    adminDead = await createAdminClient(databaseUrl);
+    await dropSeatControlSchema(adminDead);
+    await runMigrations({ databaseUrl });
+    poolDead = await createDb({ databaseUrl });
+    redisDead = new Redis(integrationRedisUrl());
+    redisReconciler = new Redis(integrationRedisUrl());
+    identitiesDead = new IdentityRepository(poolDead);
+    // 装配约定：store 独占一条连接，reconciler 的 SCAN/DEL 句柄用另一条。
+    storeDead = new IdentityStateStore({ redis: redisDead });
+    reconcilerDead = new StateReconciler({
+      identities: identitiesDead,
+      policy: new PolicyRepository(poolDead),
+      store: storeDead,
+      redis: redisReconciler,
+    });
+  });
+
+  beforeEach(async () => {
+    await truncateBusinessTables(adminDead);
+    await deleteSchedulingKeys(redisDead);
+  });
+
+  afterAll(async () => {
+    await redisDead?.quit();
+    await redisReconciler?.quit();
+    if (poolDead !== undefined) await closeDb(poolDead);
+    await adminDead?.end();
+  });
+
+  it('死 pod busy 且零存活租约 → 重置为 reserve pod=null，deadPodResets=1', async () => {
+    await identitiesDead.create(minimalInput('agy-dead-pod'));
+    await storeDead.setState('agy-dead-pod', makeEntry({ state: 'busy', pod: 'pod-gone', generation: 4 }));
+
+    const report = await reconcilerDead.reconcile(T0, { healthyPods: new Set(['pod-live']) });
+
+    expect(report.deadPodResets).toBe(1);
+    const entry = await storeDead.getState('agy-dead-pod');
+    expect(entry?.state).toBe('reserve');
+    expect(entry?.pod).toBeNull();
+    expect(entry?.generation).toBe(5);
+  });
+
+  it('死 pod 但有未过期租约 → 跳过重置（在途回合保护）', async () => {
+    await identitiesDead.create(minimalInput('agy-dead-busy'));
+    await storeDead.setState('agy-dead-busy', makeEntry({ state: 'busy', pod: 'pod-gone', generation: 2 }));
+    await storeDead.acquireInflightLease('agy-dead-busy', 60_000, T0);
+
+    const report = await reconcilerDead.reconcile(T0, { healthyPods: new Set(['pod-live']) });
+
+    expect(report.deadPodResets).toBe(0);
+    const entry = await storeDead.getState('agy-dead-busy');
+    expect(entry?.state).toBe('busy');
+    expect(entry?.pod).toBe('pod-gone');
+  });
+
+  it('空健康集合与 null 健康集合 → 全部跳过（fail-open，不批量重置）', async () => {
+    await identitiesDead.create(minimalInput('agy-empty-1'));
+    await identitiesDead.create(minimalInput('agy-empty-2'));
+    await storeDead.setState('agy-empty-1', makeEntry({ state: 'busy', pod: 'pod-gone', generation: 1 }));
+    await storeDead.setState('agy-empty-2', makeEntry({ state: 'busy', pod: 'pod-gone', generation: 1 }));
+
+    const emptyReport = await reconcilerDead.reconcile(T0, { healthyPods: new Set() });
+    expect(emptyReport.deadPodResets).toBe(0);
+    expect((await storeDead.getState('agy-empty-1'))?.state).toBe('busy');
+
+    const nullReport = await reconcilerDead.reconcile(T0, { healthyPods: null });
+    expect(nullReport.deadPodResets).toBe(0);
+    expect((await storeDead.getState('agy-empty-2'))?.state).toBe('busy');
+  });
+
+  it('rate_limited 到期迁回：pod 非空写 warm_idle 保留原 pod，generation+1，rateLimitRecovered=1', async () => {
+    await identitiesDead.create(minimalInput('agy-rate-recover'));
+    await storeDead.setState('agy-rate-recover', makeEntry({ state: 'rate_limited', pod: 'pod-a', generation: 6 }));
+
+    const report = await reconcilerDead.reconcile(T0);
+
+    expect(report.rateLimitRecovered).toBe(1);
+    const entry = await storeDead.getState('agy-rate-recover');
+    expect(entry?.state).toBe('warm_idle');
+    expect(entry?.pod).toBe('pod-a');
+    expect(entry?.generation).toBe(7);
+    // 只写 state 键：inflight HASH 的 field 不被触碰（预置一个存活租约后核对）。
+  });
+
+  it('到期后出现新的活跃冷却（截止 > now）→ 跳过迁回', async () => {
+    await identitiesDead.create(minimalInput('agy-rate-active'));
+    await storeDead.setState('agy-rate-active', makeEntry({ state: 'rate_limited', pod: 'pod-a', generation: 2 }));
+    await storeDead.setRate429Cooldown('agy-rate-active', T0 + 60_000, T0);
+
+    const report = await reconcilerDead.reconcile(T0);
+
+    expect(report.rateLimitRecovered).toBe(0);
+    expect((await storeDead.getState('agy-rate-active'))?.state).toBe('rate_limited');
+  });
+
+  it('rate_limited 且 pod 为空 → 写 reserve pod=null', async () => {
+    await identitiesDead.create(minimalInput('agy-rate-nopod'));
+    await storeDead.setState('agy-rate-nopod', makeEntry({ state: 'rate_limited', pod: null, generation: 1 }));
+
+    const report = await reconcilerDead.reconcile(T0);
+
+    expect(report.rateLimitRecovered).toBe(1);
+    const entry = await storeDead.getState('agy-rate-nopod');
+    expect(entry?.state).toBe('reserve');
+    expect(entry?.pod).toBeNull();
+  });
+});

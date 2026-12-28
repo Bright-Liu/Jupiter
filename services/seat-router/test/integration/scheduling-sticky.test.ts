@@ -47,6 +47,9 @@ async function waitFor(
   throw new Error(`condition not met within ${timeoutMs}ms`);
 }
 
+/** 固定基准时间（毫秒）：绑定值断言的时间锚。 */
+const T0 = 1_700_000_000_000;
+
 /** SCAN 遍历并删除全部调度键，让用例之间从空键空间开始（三条连接同一 Redis，删一次即可）。 */
 async function deleteSchedulingKeys(redis: Pick<Redis, 'scan' | 'del'>): Promise<void> {
   let cursor = '0';
@@ -271,5 +274,57 @@ describe('StickyManager（真实 Redis + PG）', () => {
       await waitFor(async () => (await managerTtl.resolveBinding(key)) === null);
       await expect(managerTtl.resolveBinding(key)).resolves.toBeNull();
     });
+  });
+});
+
+describe('renewStickyBinding 命中续期（真实 Redis，harden-dispatch-state-machine 7.1）', () => {
+  let redis: Redis;
+  let store: IdentityStateStore;
+
+  beforeAll(async () => {
+    redis = new Redis(integrationRedisUrl());
+    // 短 TTL（300ms）：不用等真实 30 分钟即可观测 PEXPIRE 顺延。
+    store = new IdentityStateStore({ redis, stickyTtlMs: 300 });
+  });
+
+  afterAll(async () => {
+    await redis.quit();
+  });
+
+  beforeEach(async () => {
+    await deleteSchedulingKeys(redis);
+  });
+
+  it('存在键 TTL 被重置且 JSON 值逐字段不变', async () => {
+    const callerId = 'caller-renew';
+    const digest = computeSessionDigest(['sess-renew']);
+    const stickyKey = SCHEDULING_KEY_PREFIX + buildStickyKey(callerId, digest);
+    const binding = {
+      identityId: 'agy-renew',
+      upstreamSessionId: 'acp-1',
+      generation: 3,
+      boundAtMs: T0,
+    };
+    await store.setStickyBinding(callerId, digest, binding);
+    // 消耗一部分 TTL 后再续期：PTTL 明显低于初始 300。
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const beforePttl = await redis.pttl(stickyKey);
+    expect(beforePttl).toBeGreaterThan(0);
+    expect(beforePttl).toBeLessThan(300);
+
+    await store.renewStickyBinding(callerId, digest);
+
+    const afterPttl = await redis.pttl(stickyKey);
+    expect(afterPttl).toBeGreaterThan(beforePttl);
+    expect(JSON.parse(await redis.get(stickyKey) ?? 'null')).toEqual(binding);
+  });
+
+  it('不存在键续期为 no-op 不抛错（Redis 返回 0）', async () => {
+    await expect(
+      store.renewStickyBinding('caller-none', computeSessionDigest(['none']))
+    ).resolves.toBeUndefined();
+    expect(
+      await redis.exists(SCHEDULING_KEY_PREFIX + buildStickyKey('caller-none', computeSessionDigest(['none'])))
+    ).toBe(0);
   });
 });

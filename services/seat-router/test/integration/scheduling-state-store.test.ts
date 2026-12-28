@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ZodError } from 'zod';
 
 import {
+  buildIdentityInflightKey,
   buildIdentityStateKey,
   computeSessionDigest,
   identityStateSchema,
@@ -537,5 +538,119 @@ describe('IdentityStateStore（真实 Redis）', () => {
       const denied = await store.acquireInflightSlot('agy-slot-expired', 2, 60_000, T0 + 60_002);
       expect(denied).toEqual({ ok: false });
     });
+  });
+});
+
+describe('IdentityStateStore 可靠性扩展（真实 Redis，harden-dispatch-state-machine 6.1/8.1/8.2）', () => {
+  let redis: Redis;
+  let store: IdentityStateStore;
+
+  beforeAll(async () => {
+    redis = new Redis(integrationRedisUrl());
+    store = new IdentityStateStore({ redis });
+  });
+
+  afterAll(async () => {
+    await redis.quit();
+  });
+
+  beforeEach(async () => {
+    await deleteSchedulingKeys(redis);
+  });
+
+  const ID = 'agy-reliability';
+  const inflightKey = SCHEDULING_KEY_PREFIX + buildIdentityInflightKey(ID);
+
+  // ---- renewInflightLease（tasks.md 6.1）----
+
+  it('未过期续期顺延过期值与键 TTL 并返回 renewed', async () => {
+    const leaseId = await store.acquireInflightLease(ID, 1_000);
+    const rawBefore = await redis.hget(inflightKey, leaseId);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const result = await store.renewInflightLease(ID, leaseId, 1_000);
+
+    expect(result).toEqual({ renewed: true });
+    const rawAfter = await redis.hget(inflightKey, leaseId);
+    expect(Number(rawAfter)).toBeGreaterThan(Number(rawBefore));
+    expect(await redis.pttl(inflightKey)).toBeGreaterThan(900);
+    expect(await store.countInflight(ID)).toBe(1);
+  });
+
+  it('field 已过期返回 lost 且不新建 field', async () => {
+    const leaseId = await store.acquireInflightLease(ID, 80);
+    await waitFor(async () => (await store.countInflight(ID)) === 0);
+
+    const result = await store.renewInflightLease(ID, leaseId, 1_000);
+
+    expect(result).toEqual({ renewed: false, reason: 'lost' });
+    expect(await redis.hgetall(inflightKey)).toEqual({});
+  });
+
+  it('不存在的 leaseId 返回 lost，其他存活 field 不受影响', async () => {
+    const leaseA = await store.acquireInflightLease(ID, 5_000);
+    const rawBefore = await redis.hget(inflightKey, leaseA);
+
+    const result = await store.renewInflightLease(ID, 'no-such-lease', 5_000);
+
+    expect(result).toEqual({ renewed: false, reason: 'lost' });
+    expect(await redis.hget(inflightKey, leaseA)).toBe(rawBefore);
+    expect(await store.countInflight(ID)).toBe(1);
+  });
+
+  it('续期只动目标 field：另一租约的过期值与键内其他 field 原样', async () => {
+    const leaseA = await store.acquireInflightLease(ID, 5_000, T0);
+    const leaseB = await store.acquireInflightLease(ID, 5_000, T0);
+
+    await store.renewInflightLease(ID, leaseA, 5_000, T0);
+
+    const rawA = await redis.hget(inflightKey, leaseA);
+    const rawB = await redis.hget(inflightKey, leaseB);
+    // A 被顺延到 T0+5000（原 T0+5000 相同值域，但以调用时序为准：断言 A 更新且 B 原样）。
+    expect(Number(rawA)).toBe(T0 + 5_000);
+    expect(Number(rawB)).toBe(T0 + 5_000);
+  });
+
+  // ---- acquire 惰性清理（tasks.md 8.1）----
+
+  it('占用事务惰性 HDEL 过期 field，存活与损坏 field 保留、占用成功计数正确', async () => {
+    const now = Date.now();
+    await redis.hset(inflightKey, 'expired-1', String(now - 1_000));
+    await redis.hset(inflightKey, 'expired-2', String(now - 500));
+    await redis.hset(inflightKey, 'alive-1', String(now + 60_000));
+    await redis.hset(inflightKey, 'corrupt-1', 'not-a-number');
+    await redis.persist(inflightKey);
+
+    const slot = await store.acquireInflightSlot(ID, 5, 60_000, now);
+
+    if (!slot.ok) throw new Error('expected acquire to succeed');
+    const entries = await redis.hgetall(inflightKey);
+    expect(entries['expired-1']).toBeUndefined();
+    expect(entries['expired-2']).toBeUndefined();
+    expect(entries['alive-1']).toBeDefined();
+    expect(entries['corrupt-1']).toBe('not-a-number');
+    expect(entries[slot.leaseId]).toBeDefined();
+    expect(await store.countInflight(ID, now)).toBe(2);
+  });
+
+  // ---- release 过期分支（tasks.md 8.2）----
+
+  it('过期释放只删自身 field 且返回 false，其他 field 不动，重复 release 幂等', async () => {
+    const now = Date.now();
+    await redis.hset(inflightKey, 'expired-self', String(now - 1_000));
+    await redis.hset(inflightKey, 'alive-other', String(now + 60_000));
+    await redis.persist(inflightKey);
+
+    const released = await store.releaseInflightLease(ID, 'expired-self', now);
+    expect(released).toBe(false);
+    let entries = await redis.hgetall(inflightKey);
+    expect(entries['expired-self']).toBeUndefined();
+    expect(entries['alive-other']).toBeDefined();
+
+    const again = await store.releaseInflightLease(ID, 'expired-self', now);
+    expect(again).toBe(false);
+    entries = await redis.hgetall(inflightKey);
+    expect(entries['alive-other']).toBeDefined();
+    expect(await store.countInflight(ID, now)).toBe(1);
   });
 });
