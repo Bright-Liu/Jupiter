@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CALLER_LABEL,
+  GE_CREDENTIAL_REFRESH_RESULT_VALUES,
   METRIC_CATALOG,
   REJECTION_REASON_LABEL,
   REJECTION_REASONS,
+  credentialRefreshResultSchema,
+  credentialStateLabelSchema,
   findMetricDefinition,
   identityStateLabelSchema,
   metricDefinitionSchema,
@@ -75,5 +78,37 @@ describe('jupiter_multimodal_images_total（add-multimodal-image-input）', () =
     expect(metricNameSchema.parse('jupiter_multimodal_images_total')).toBe(
       'jupiter_multimodal_images_total',
     );
+  });
+});
+
+describe('GE 凭据生命周期指标（add-ge-credential-refresh tasks 1.1）', () => {
+  it('四个新指标已登记且类型与标签正确', () => {
+    const expected = [
+      { name: 'jupiter_ge_token_expires_in_seconds', type: 'gauge', labels: [] },
+      { name: 'jupiter_ge_credential_refresh_total', type: 'counter', labels: ['result'] },
+      { name: 'jupiter_ge_credential_refresh_consecutive_failures', type: 'gauge', labels: [] },
+      { name: 'jupiter_ge_credential_state', type: 'gauge', labels: ['state'] },
+    ] as const;
+    for (const { name, type, labels } of expected) {
+      expect(metricNameSchema.safeParse(name).success, name).toBe(true);
+      const definition = findMetricDefinition(name);
+      expect(definition, name).toBeDefined();
+      expect(definition?.type, name).toBe(type);
+      expect(definition?.labels, name).toEqual(labels);
+      expect(definition?.source, name).toContain('add-ge-credential-refresh');
+    }
+  });
+
+  it('刷新结果 result 白名单封闭：八值可过，未知值被拒', () => {
+    for (const result of GE_CREDENTIAL_REFRESH_RESULT_VALUES) {
+      expect(credentialRefreshResultSchema.safeParse(result).success, result).toBe(true);
+    }
+    expect(credentialRefreshResultSchema.safeParse('throttled').success).toBe(false);
+    expect(credentialRefreshResultSchema.safeParse('http_3xx').success).toBe(false);
+  });
+
+  it('凭据状态 state 标签取值即令牌状态机七态，未知状态被拒', () => {
+    expect(credentialStateLabelSchema.safeParse('invalid_grant').success).toBe(true);
+    expect(credentialStateLabelSchema.safeParse('dead').success).toBe(false);
   });
 });

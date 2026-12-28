@@ -406,6 +406,38 @@
       "name": "jupiter_payg_alerts_total",
       "source": "add-payg-fallback-guard design 7.2",
       "type": "counter"
+    },
+    {
+      "description": "通道一 GE access token 剩余有效期（秒）；未配置凭据时为 0。v1 单身份不设 identity 维度",
+      "labels": [],
+      "name": "jupiter_ge_token_expires_in_seconds",
+      "source": "add-ge-credential-refresh design D9/tasks 1.1",
+      "type": "gauge"
+    },
+    {
+      "description": "GE OAuth 刷新请求计数，result 白名单 success/invalid_grant/invalid_client/timeout/network/http_4xx/http_429/http_5xx",
+      "labels": [
+        "result"
+      ],
+      "name": "jupiter_ge_credential_refresh_total",
+      "source": "add-ge-credential-refresh design D9/tasks 1.1",
+      "type": "counter"
+    },
+    {
+      "description": "GE OAuth 刷新连续失败次数，成功刷新归零；连续失败告警主指标",
+      "labels": [],
+      "name": "jupiter_ge_credential_refresh_consecutive_failures",
+      "source": "add-ge-credential-refresh design D9/tasks 1.1",
+      "type": "gauge"
+    },
+    {
+      "description": "GE 凭据状态机当前状态（1=命中 0=未命中，七态互斥），state 白名单 unconfigured/cold/active/refreshing/refresh_failing/invalid_grant/revoked_local",
+      "labels": [
+        "state"
+      ],
+      "name": "jupiter_ge_credential_state",
+      "source": "add-ge-credential-refresh design D9/tasks 1.1",
+      "type": "gauge"
     }
   ]
 }

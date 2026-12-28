@@ -13,6 +13,7 @@ import {
   channel1LedgerEventSchema,
   channel2LedgerEventSchema,
   channel3LedgerEventSchema,
+  credentialLifecycleEventSchema,
   identityKeyComponentSchema,
   identityStateSchema,
   ledgerIngestEnvelopeSchema,
@@ -101,11 +102,12 @@ function resolveJsonPointer(document: unknown, pointer: string): unknown {
 }
 
 describe('schema cross-validation（design.md D6）', () => {
-  it('schemas/ 目录提交恰好 9 个 JSON Schema 文件', () => {
+  it('schemas/ 目录提交恰好 10 个 JSON Schema 文件', () => {
     expect(schemaFiles).toEqual([
       'channel1-ledger-event.schema.json',
       'channel2-ledger-event.schema.json',
       'channel3-ledger-event.schema.json',
+      'credential-lifecycle-event.schema.json',
       'error-code-entry.schema.json',
       'identity-state.schema.json',
       'ledger-ingest-envelope.schema.json',
@@ -166,6 +168,10 @@ const VECTOR_SCHEMA_TARGETS: Record<string, { schemaFile: string; zod: z.ZodType
   channel3LedgerEventSchema: {
     schemaFile: 'channel3-ledger-event.schema.json',
     zod: channel3LedgerEventSchema,
+  },
+  credentialLifecycleEventSchema: {
+    schemaFile: 'credential-lifecycle-event.schema.json',
+    zod: credentialLifecycleEventSchema,
   },
   identityStateEnum: { schemaFile: 'identity-state.schema.json', zod: identityStateSchema },
   sessionKeyComponentsSchema: {

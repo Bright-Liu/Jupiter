@@ -19,6 +19,7 @@
 
 import { z } from 'zod';
 
+import { GE_CREDENTIAL_STATE_VALUES } from './credential-lifecycle-event.js';
 import { IDENTITY_STATE_VALUES } from './identity-state.js';
 
 /** 统一指标前缀。 */
@@ -42,6 +43,28 @@ export const rejectionReasonSchema = z.enum(REJECTION_REASONS);
 
 /** 身份维度指标 state 标签取值：直接引用七态枚举（src/identity-state.ts）。 */
 export const identityStateLabelSchema = z.enum(IDENTITY_STATE_VALUES);
+
+/**
+ * GE 凭据刷新结果 result 标签取值（add-ge-credential-refresh design.md D6/D9）：
+ * 429 单列（design.md D6 退避表），其余 4xx 归 http_4xx（design.md D9 清单）。
+ */
+export const GE_CREDENTIAL_REFRESH_RESULT_VALUES = [
+  'success',
+  'invalid_grant',
+  'invalid_client',
+  'timeout',
+  'network',
+  'http_4xx',
+  'http_429',
+  'http_5xx',
+] as const;
+export type GeCredentialRefreshResult = (typeof GE_CREDENTIAL_REFRESH_RESULT_VALUES)[number];
+
+/** 刷新结果取值校验。 */
+export const credentialRefreshResultSchema = z.enum(GE_CREDENTIAL_REFRESH_RESULT_VALUES);
+
+/** GE 凭据状态 gauge 的 state 标签取值：令牌状态机七态（src/credential-lifecycle-event.ts）。 */
+export const credentialStateLabelSchema = z.enum(GE_CREDENTIAL_STATE_VALUES);
 
 const labelNameSchema = z.string().regex(/^[a-z][a-z0-9_]*$/);
 
@@ -422,6 +445,44 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     labels: ['type'],
     description: 'PAYG 告警事件计数，type 白名单 near_limit/hard_stop/config_enabled',
     source: 'add-payg-fallback-guard design 7.2',
+  },
+  // GE 凭据生命周期指标（add-ge-credential-refresh design D9/tasks 1.1）：通道一
+  // OAuth 刷新的到期/结果/连续失败/状态四件套。标签与值纪律：result 取
+  // GE_CREDENTIAL_REFRESH_RESULT_VALUES，state 取令牌状态机七态
+  // （GE_CREDENTIAL_STATE_VALUES）；指标只暴露剩余秒数与分类值，绝不含令牌、
+  // client_secret 或邮箱。告警规则需求（JupiterGeTokenRefreshFailing）交付
+  // add-observability-stack（其 tasks 3.16 登记 blocked-by add-ge-credential-refresh），
+  // 阈值建议见该 change tasks 4.3。
+  {
+    name: 'jupiter_ge_token_expires_in_seconds',
+    type: 'gauge',
+    labels: [],
+    description:
+      '通道一 GE access token 剩余有效期（秒）；未配置凭据时为 0。v1 单身份不设 identity 维度',
+    source: 'add-ge-credential-refresh design D9/tasks 1.1',
+  },
+  {
+    name: 'jupiter_ge_credential_refresh_total',
+    type: 'counter',
+    labels: ['result'],
+    description:
+      'GE OAuth 刷新请求计数，result 白名单 success/invalid_grant/invalid_client/timeout/network/http_4xx/http_429/http_5xx',
+    source: 'add-ge-credential-refresh design D9/tasks 1.1',
+  },
+  {
+    name: 'jupiter_ge_credential_refresh_consecutive_failures',
+    type: 'gauge',
+    labels: [],
+    description: 'GE OAuth 刷新连续失败次数，成功刷新归零；连续失败告警主指标',
+    source: 'add-ge-credential-refresh design D9/tasks 1.1',
+  },
+  {
+    name: 'jupiter_ge_credential_state',
+    type: 'gauge',
+    labels: ['state'],
+    description:
+      'GE 凭据状态机当前状态（1=命中 0=未命中，七态互斥），state 白名单 unconfigured/cold/active/refreshing/refresh_failing/invalid_grant/revoked_local',
+    source: 'add-ge-credential-refresh design D9/tasks 1.1',
   },
 ];
 
