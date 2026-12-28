@@ -219,7 +219,7 @@ export class DispatchService {
   private readonly agent: SeatAgentClient;
   /** 本副本标识：CAS busy 时写入 entry.pod，供健康判定与排查归属。 */
   private readonly podId: string;
-  private readonly resolveOwnerPod?: (identityId: string) => string | null;
+  private readonly resolveOwner?: (identityId: string) => { podName: string; baseUrl: string } | null;
   private readonly leaseTtlMs: number;
   /** 租约续期开关（DISPATCH_LEASE_RENEW_ENABLED，默认 true；关闭时回合零续期定时器）。 */
   private readonly leaseRenewEnabled: boolean;
@@ -249,7 +249,7 @@ export class DispatchService {
      * podId 本体保留：harden-dispatch-state-machine 的副本心跳/死节点对账仍以
      * router Pod 标识为准（两平面字段语义拆分，见 design D3 裁决 2/D11）。
      */
-    resolveOwnerPod?: (identityId: string) => string | null;
+    resolveOwner?: (identityId: string) => { podName: string; baseUrl: string } | null;
     /** 并发租约 TTL（毫秒），默认 DEFAULT_LEASE_TTL_MS；同一身份宜保持统一 TTL。 */
     leaseTtlMs?: number;
     /** 租约续期开关，默认 true（harden-dispatch-state-machine D3）。 */
@@ -272,7 +272,7 @@ export class DispatchService {
     this.events = deps.events;
     this.agent = deps.agent;
     this.podId = deps.podId;
-    this.resolveOwnerPod = deps.resolveOwnerPod;
+    this.resolveOwner = deps.resolveOwner;
     this.leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
     this.leaseRenewEnabled = deps.leaseRenewEnabled ?? true;
     this.leaseRenewIntervalMs = deps.leaseRenewIntervalMs ?? Math.floor(this.leaseTtlMs / 3);
@@ -360,23 +360,28 @@ export class DispatchService {
       ? binding.upstreamSessionId
       : null;
 
-    // 占用成功 → CAS busy（pod=执行属主；多节点经 resolveOwnerPod 查表，单节点=本实例）。
+    // 占用成功 → 属主解析（多节点查表；fail-closed=映射缺条目/模板缺失 → 503 不发起
+    // agent 调用，design D4），CAS busy（pod=执行属主；单节点=本实例）。
     // 迁移失败不阻断派发：租约已持有，照常进行。
-    const ownerPod = this.resolveOwnerPod?.(identityId) ?? null;
-    await this.casTransition(identityId, () => this.busyEntry(ownerPod));
+    const owner = this.resolveOwner?.(identityId) ?? null;
+    if (owner === null && this.resolveOwner !== undefined) {
+      throw new SchedulingUnavailableError('dispatch owner unresolved for identity', 30);
+    }
+    await this.casTransition(identityId, () => this.busyEntry(owner?.podName ?? null));
 
     // 长回合租约续期（harden-dispatch-state-machine D3 / tasks.md 6.2）：CAS busy 后启动，
     // 间隔 DISPATCH_LEASE_RENEW_INTERVAL_MS（默认 floor(TTL/3)）。try/finally 保证
     // completed/cancelled/timeout/upstream_error 与任何异常路径都不遗留定时器。
     const leaseRenewal = this.startLeaseRenewal(identityId, leaseId);
     try {
-      const result = await this.runAgentRound(req, identityId, carriedUpstreamSessionId, leaseId);
+      const result = await this.runAgentRound(req, identityId, carriedUpstreamSessionId, leaseId, owner?.baseUrl);
       return await this.settleRound(req, {
         identityId,
         leaseId,
         binding,
         rebindReason,
         result,
+        targetBaseUrl: owner?.baseUrl,
       });
     } finally {
       leaseRenewal?.stop();
@@ -464,10 +469,12 @@ export class DispatchService {
     req: DispatchRoundRequest,
     identityId: string,
     upstreamSessionId: string | null,
-    leaseId: string
+    leaseId: string,
+    targetBaseUrl?: string
   ): Promise<SeatDispatchResult | null> {
     const dispatchPromise = this.agent.dispatch({
       identityId,
+      targetBaseUrl,
       model: req.model,
       correlationId: req.correlationId,
       attemptId: req.attemptId,
@@ -515,13 +522,15 @@ export class DispatchService {
       rebindReason: string | undefined;
       /** agent 结果；null = 本地超时先到（runAgentRound 的竞速结论）。 */
       result: SeatDispatchResult | null;
+      /** 定向派发目标基址（add-pool-multinode 2.3）：cancel 必须命中同一属主。 */
+      targetBaseUrl?: string;
     }
   ): Promise<DispatchOutcome> {
-    const { identityId, leaseId, binding, rebindReason, result } = ctx;
+    const { identityId, leaseId, binding, rebindReason, result, targetBaseUrl } = ctx;
 
     // 本地超时：不等 agent 结论，cancel（对已结束引用是 no-op）后照超时路径收尾。
     if (result === null) {
-      await this.agent.cancel(req.attemptId);
+      await this.agent.cancel(req.attemptId, targetBaseUrl);
       return this.finishCancelledOrTimeout(req, identityId, leaseId, 'timeout');
     }
 
@@ -563,11 +572,11 @@ export class DispatchService {
 
     if (result.outcome === 'client_cancelled') {
       // brief：取消路径也 cancel agent——对 agent 已自行结论的引用是 no-op，不做二次区分。
-      await this.agent.cancel(req.attemptId);
+      await this.agent.cancel(req.attemptId, targetBaseUrl);
       return this.finishCancelledOrTimeout(req, identityId, leaseId, 'cancelled');
     }
     if (result.outcome === 'timeout') {
-      await this.agent.cancel(req.attemptId);
+      await this.agent.cancel(req.attemptId, targetBaseUrl);
       return this.finishCancelledOrTimeout(req, identityId, leaseId, 'timeout');
     }
 

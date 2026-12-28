@@ -32,6 +32,12 @@ export interface SeatDispatchRequest {
    * session_key 兜底值。同一会话两次传入恒等（SHA-256 摘要），上游据它派生稳定会话。
    */
   sessionKey?: string;
+  /**
+   * 定向派发目标基址（add-pool-multinode tasks 2.3/design D4）：属主 Pod 的稳定基址
+   * （SeatAgentDirectory 按身份查表产出）；缺省 undefined 走客户端构造基址
+   * （单节点兼容回退）。cancel 同参转发，保证取消命中同一属主。
+   */
+  targetBaseUrl?: string;
   /** 取消信号：已 abort 时 dispatch 不再发起派发，立即返回 client_cancelled。 */
   signal?: AbortSignal;
   /** OpenAI 请求面消息（chat completions messages 数组），转发给 seat-agent。 */
@@ -87,7 +93,8 @@ export type SeatDispatchResult =
 /** seat-agent 客户端端口：调度侧只依赖本接口，不感知上游通道实现（真实 agent / fake）。 */
 export interface SeatAgentClient {
   dispatch(req: SeatDispatchRequest): Promise<SeatDispatchResult>;
-  cancel(attemptRef: string): Promise<void>;
+  /** targetBaseUrl（add-pool-multinode 2.3）：多节点定向派发按属主 Pod 覆盖基址；缺省用构造基址。 */
+  cancel(attemptRef: string, targetBaseUrl?: string): Promise<void>;
 }
 
 /** client_cancelled 结果的唯一定义处：cancel 与 signal 两条取消路径共用同一逐字值。 */

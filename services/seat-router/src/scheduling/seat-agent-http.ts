@@ -110,7 +110,7 @@ export class HttpSeatAgent implements SeatAgentClient {
 
     try {
       const upstream = await this.fetchImpl(
-        `${this.baseUrl}/v1/identities/${encodeURIComponent(req.identityId)}/rounds`,
+        `${req.targetBaseUrl ?? this.baseUrl}/v1/identities/${encodeURIComponent(req.identityId)}/rounds`,
         {
           method: 'POST',
           headers: {
@@ -201,9 +201,9 @@ export class HttpSeatAgent implements SeatAgentClient {
   }
 
   /** 尽力而为的取消：网络失败与已结束引用（404）一律吞掉，不向调用方抛错。 */
-  async cancel(attemptRef: string): Promise<void> {
+  async cancel(attemptRef: string, targetBaseUrl?: string): Promise<void> {
     try {
-      await this.fetchImpl(`${this.baseUrl}/v1/rounds/${encodeURIComponent(attemptRef)}/cancel`, {
+      await this.fetchImpl(`${targetBaseUrl ?? this.baseUrl}/v1/rounds/${encodeURIComponent(attemptRef)}/cancel`, {
         method: 'POST',
         headers: { authorization: `Bearer ${this.token}` },
         signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),

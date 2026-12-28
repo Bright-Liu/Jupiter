@@ -348,3 +348,42 @@ describe('loadConfig PAYG（add-payg-fallback-guard tasks 1.7）', () => {
     expect(config.vertexProject).toBeUndefined();
   });
 });
+
+describe('SEAT_AGENT_OWNER_MAP / SEAT_AGENT_POD_URL_TEMPLATE（add-pool-multinode 2.2）', () => {
+  const baseEnv = () => ({ ...VALID_MINIMAL_ENV });
+
+  it('合法映射解析为 identityId→podName；空/未配置为空 map（单节点回退）', () => {
+    const parsed = loadConfig({
+      ...baseEnv(),
+      SEAT_AGENT_OWNER_MAP: 'agy-1:seat-agent-0,agy-2:seat-agent-1',
+      SEAT_AGENT_POD_URL_TEMPLATE: 'http://{pod}.seat-agent-headless.ns.svc:8790',
+    });
+    expect(parsed.seatAgentOwnerMap).toEqual({ 'agy-1': 'seat-agent-0', 'agy-2': 'seat-agent-1' });
+    const empty = loadConfig(baseEnv());
+    expect(empty.seatAgentOwnerMap).toEqual({});
+  });
+
+  it.each([
+    ['bad-entry-no-colon', '无冒号条目'],
+    ['agy-1:BAD_POD', '非法 pod 名'],
+    ['AGY-1:seat-agent-0', '大写 identityId'],
+    ['agy-1:seat-agent-0,agy-1:seat-agent-1', '重复 identityId'],
+  ])('%s 启动失败且报错点名变量不回显值', (raw, desc) => {
+    try {
+      loadConfig({ ...baseEnv(), SEAT_AGENT_OWNER_MAP: raw });
+      expect.unreachable(desc);
+    } catch (err) {
+      expect((err as Error).message).toContain('SEAT_AGENT_OWNER_MAP');
+      expect((err as Error).message).not.toContain(raw);
+    }
+  });
+
+  it('模板含未知占位符不校验（契约面 fail-closed 由 directory 运行时裁决）', () => {
+    const parsed = loadConfig({
+      ...baseEnv(),
+      SEAT_AGENT_OWNER_MAP: 'agy-1:seat-agent-0',
+      SEAT_AGENT_POD_URL_TEMPLATE: 'http://{pod}:{ns}:8790',
+    });
+    expect(parsed.seatAgentPodUrlTemplate).toBe('http://{pod}:{ns}:8790');
+  });
+});

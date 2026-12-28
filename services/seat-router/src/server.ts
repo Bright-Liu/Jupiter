@@ -12,6 +12,8 @@ import { registerAdminRoutes } from './admin/routes.js';
 import { registerSchedulingAdminRoutes } from './admin/scheduling-routes.js';
 import { AuditRepository } from './audit/audit-repository.js';
 import { registerInferenceRoutes, buildApp, type InferenceRouteDeps } from './app.js';
+import { SchedulingUnavailableError } from './scheduling/scheduling-errors.js';
+import { createSeatAgentDirectory } from './scheduling/seat-agent-directory.js';
 import { createCallerAuthHook } from './auth/caller-auth.js';
 import { CapacityDrainRepository } from './capacity/capacity-drain-repository.js';
 import { CapacityMetrics } from './capacity/capacity-metrics.js';
@@ -315,6 +317,10 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
       },
       responsesCompatDropUnsupported: config.responsesCompatDropUnsupported,
       capacityDrainGateEnabled: config.capacityDrainGateEnabled,
+      seatAgentOwnerMap: config.seatAgentOwnerMap,
+      ...(config.seatAgentPodUrlTemplate !== undefined
+        ? { seatAgentPodUrlTemplate: config.seatAgentPodUrlTemplate }
+        : {}),
       capacityMetrics,
     });
     dispatchHandler = stack;
@@ -394,6 +400,10 @@ function assembleDispatchStack(deps: {
 
   /** 排空候选过滤开关（CAPACITY_DRAIN_GATE_ENABLED）：false 时装配裸 CandidateSelector（D4.5）。 */
   capacityDrainGateEnabled: boolean;
+  /** 属主映射（SEAT_AGENT_OWNER_MAP 解析产物，add-pool-multinode 2.3）；空=单节点回退。 */
+  seatAgentOwnerMap: Record<string, string>;
+  /** 每 Pod 基址模板（SEAT_AGENT_POD_URL_TEMPLATE）；属主映射非空时 MUST 提供。 */
+  seatAgentPodUrlTemplate?: string;
   /**
    * 排空排除计数 sink 的最小结构面（CapacityMetrics 满足）；缺省不注入、选择器不计数。
    * 用结构类型而非具体类：装配层只依赖 recordExcluded 一个方法。
@@ -487,6 +497,22 @@ function assembleDispatchStack(deps: {
     baseUrl: deps.seatAgentUrl,
     token: deps.seatAgentToken,
   });
+  // 属主目录（add-pool-multinode tasks 2.3/design D4）：多节点查表定向派发；
+  // fail-closed（映射缺条目/模板缺失）抛 SchedulingUnavailableError 503 不发起 agent 调用。
+  const seatAgentDirectory = createSeatAgentDirectory({
+    ownerMap: deps.seatAgentOwnerMap ?? {},
+    ...(deps.seatAgentPodUrlTemplate !== undefined
+      ? { podUrlTemplate: deps.seatAgentPodUrlTemplate }
+      : {}),
+  });
+  const resolveOwner = (identityId: string): { podName: string; baseUrl: string } | null => {
+    const resolved = seatAgentDirectory.resolve(identityId);
+    if (resolved.mode === 'single-node-fallback') return null;
+    if (resolved.mode === 'fail-closed') {
+      throw new SchedulingUnavailableError(`dispatch owner unresolved (${resolved.reason})`, 30);
+    }
+    return { podName: resolved.podName, baseUrl: resolved.baseUrl };
+  };
   const dispatchService = new DispatchService({
     sticky,
     selector: dispatchSelector,
@@ -495,6 +521,7 @@ function assembleDispatchStack(deps: {
     events: schedulingEvents,
     agent,
     podId: deps.podId,
+    resolveOwner,
     leaseTtlMs: deps.lease.ttlMs,
     leaseRenewEnabled: deps.lease.renewEnabled,
     leaseRenewIntervalMs: deps.lease.renewIntervalMs,
