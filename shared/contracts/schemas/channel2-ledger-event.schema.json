@@ -196,47 +196,75 @@
       "type": "object"
     },
     "usage": {
-      "additionalProperties": false,
-      "properties": {
-        "cached_tokens": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
-          "type": "integer"
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cached_tokens": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "candidates_tokens": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "prompt_tokens": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "quotatype": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "thoughts_tokens": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total_tokens": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "prompt_tokens",
+            "candidates_tokens",
+            "thoughts_tokens",
+            "cached_tokens",
+            "total_tokens",
+            "quotatype"
+          ],
+          "type": "object"
         },
-        "candidates_tokens": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "prompt_tokens": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "quotatype": {
-          "minLength": 1,
-          "type": "string"
-        },
-        "thoughts_tokens": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "total_tokens": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
-          "type": "integer"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "enum": [
+                "upstream_error",
+                "cancelled",
+                "timeout",
+                "usage_unavailable",
+                "intermediate_suppressed"
+              ],
+              "type": "string"
+            },
+            "status": {
+              "const": "missing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "prompt_tokens",
-        "candidates_tokens",
-        "thoughts_tokens",
-        "cached_tokens",
-        "total_tokens",
-        "quotatype"
-      ],
-      "type": "object"
+      ]
     }
   },
   "required": [

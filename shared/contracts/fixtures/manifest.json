@@ -1,6 +1,6 @@
 {
   "$comment": "黄金测试向量清单（add-contracts-neutral-artifacts design.md D5 / tasks 3.1）。每条向量对应 vectors/<id>.json，文件字段为 id、kind、target、input、expected。kind=schema 的向量由 test/golden-vectors.test.ts（Zod 正本）与 test/schema-cross-validation.test.ts（ajv）双消费，两侧判定必须一致。kind=policy 的向量走 TS 运行时（errorCodeSchema、buildStickyKey/parseStickyKey）与 data/error-codes.json 的 draft 标记判定，不进 ajv，未来 Go 直接读本清单与目录数据复现同样判定。明确排除且不得新增夹具的主题：usageSource: intermediate 防双计、usage.raw 日志剥离、*_local 后缀字段；它们是 agy-runtime 行为，不是 contracts 规则。本向量集也不声称覆盖 agy-shell 映射规则（design.md Risks 第四条）。",
-  "vector_count": 34,
+  "vector_count": 47,
   "vectors": [
     {
       "id": "channel1-ledger-event-valid",
@@ -78,6 +78,55 @@
       "target": "channel2LedgerEventSchema",
       "file": "vectors/channel2-unknown-field-rejected.json",
       "expected": "reject"
+    },
+    {
+      "id": "error-class-caller-rpm-limit-exceeded",
+      "kind": "policy",
+      "target": "ledgerErrorClassBucket",
+      "file": "vectors/error-class-caller-rpm-limit-exceeded.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-class-channel-frozen",
+      "kind": "policy",
+      "target": "ledgerErrorClassBucket",
+      "file": "vectors/error-class-channel-frozen.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-class-model-not-allowed",
+      "kind": "policy",
+      "target": "ledgerErrorClassBucket",
+      "file": "vectors/error-class-model-not-allowed.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-class-round-timeout",
+      "kind": "policy",
+      "target": "ledgerErrorClassBucket",
+      "file": "vectors/error-class-round-timeout.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-class-unregistered-string",
+      "kind": "policy",
+      "target": "ledgerErrorClassBucket",
+      "file": "vectors/error-class-unregistered-string.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-class-upstream-status-403",
+      "kind": "policy",
+      "target": "ledgerErrorClassBucket",
+      "file": "vectors/error-class-upstream-status-403.json",
+      "expected": "accept"
+    },
+    {
+      "id": "error-class-upstream-status-429",
+      "kind": "policy",
+      "target": "ledgerErrorClassBucket",
+      "file": "vectors/error-class-upstream-status-429.json",
+      "expected": "accept"
     },
     {
       "id": "error-code-available-caller-rpm-limit-exceeded",
@@ -176,6 +225,48 @@
       "target": "identityStateEnum",
       "file": "vectors/identity-state-warm-idle.json",
       "expected": "accept"
+    },
+    {
+      "id": "ingest-error-class-free-string-accepted",
+      "kind": "schema",
+      "target": "ledgerIngestEnvelopeSchema",
+      "file": "vectors/ingest-error-class-free-string-accepted.json",
+      "expected": "accept"
+    },
+    {
+      "id": "ingest-invalid-received-at-rejected",
+      "kind": "schema",
+      "target": "ledgerIngestEnvelopeSchema",
+      "file": "vectors/ingest-invalid-received-at-rejected.json",
+      "expected": "reject"
+    },
+    {
+      "id": "ingest-missing-required-field-rejected",
+      "kind": "schema",
+      "target": "ledgerIngestEnvelopeSchema",
+      "file": "vectors/ingest-missing-required-field-rejected.json",
+      "expected": "reject"
+    },
+    {
+      "id": "ingest-missing-usage-finish-valid",
+      "kind": "schema",
+      "target": "ledgerIngestEnvelopeSchema",
+      "file": "vectors/ingest-missing-usage-finish-valid.json",
+      "expected": "accept"
+    },
+    {
+      "id": "ingest-start-item-valid",
+      "kind": "schema",
+      "target": "ledgerIngestEnvelopeSchema",
+      "file": "vectors/ingest-start-item-valid.json",
+      "expected": "accept"
+    },
+    {
+      "id": "ingest-unknown-field-rejected",
+      "kind": "schema",
+      "target": "ledgerIngestEnvelopeSchema",
+      "file": "vectors/ingest-unknown-field-rejected.json",
+      "expected": "reject"
     },
     {
       "id": "sticky-key-components-caller-contains-separator",

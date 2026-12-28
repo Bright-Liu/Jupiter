@@ -1,0 +1,7 @@
+{
+  "id": "error-class-caller-rpm-limit-exceeded",
+  "kind": "policy",
+  "target": "ledgerErrorClassBucket",
+  "input": { "error_class": "caller_rpm_limit_exceeded", "bucket": "rate_limited" },
+  "expected": "accept"
+}

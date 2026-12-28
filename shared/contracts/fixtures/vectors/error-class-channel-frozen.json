@@ -1,0 +1,7 @@
+{
+  "id": "error-class-channel-frozen",
+  "kind": "policy",
+  "target": "ledgerErrorClassBucket",
+  "input": { "error_class": "channel_frozen", "bucket": "forbidden" },
+  "expected": "accept"
+}

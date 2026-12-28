@@ -1,0 +1,7 @@
+{
+  "id": "error-class-unregistered-string",
+  "kind": "policy",
+  "target": "ledgerErrorClassBucket",
+  "input": { "error_class": "not_in_the_vocabulary", "bucket": "unclassified" },
+  "expected": "accept"
+}

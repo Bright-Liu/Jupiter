@@ -24,13 +24,18 @@ import { z } from 'zod';
 
 import {
   ERROR_CODE_CATALOG,
+  FORBIDDEN_ERROR_CLASSES,
+  LEDGER_ERROR_CLASS_VALUES,
   METRIC_CATALOG,
+  RATE_LIMITED_ERROR_CLASSES,
   callerKeyComponentSchema,
   channel1LedgerEventSchema,
   channel2LedgerEventSchema,
   errorCodeEntrySchema,
   identityKeyComponentSchema,
   identityStateSchema,
+  ledgerIngestEnvelopeSchema,
+  ledgerIngestItemSchema,
   metricDefinitionSchema,
   sessionDigestSchema,
 } from '../src/index.js';
@@ -60,6 +65,8 @@ const SCHEMA_ARTIFACTS: readonly (readonly [string, z.ZodType])[] = [
   ['schemas/identity-state.schema.json', identityStateSchema],
   ['schemas/session-key-components.schema.json', sessionKeyComponentsSchema],
   ['schemas/metric-definition.schema.json', metricDefinitionSchema],
+  ['schemas/ledger-ingest-item.schema.json', ledgerIngestItemSchema],
+  ['schemas/ledger-ingest-envelope.schema.json', ledgerIngestEnvelopeSchema],
 ];
 
 /**
@@ -121,6 +128,16 @@ export function buildArtifacts(): Record<string, string> {
   }
   artifacts['data/error-codes.json'] = serializeArtifact(buildCatalogArtifact('entries', ERROR_CODE_CATALOG));
   artifacts['data/metrics.json'] = serializeArtifact(buildCatalogArtifact('metrics', METRIC_CATALOG));
+  // 台账错误分类词表（complete-ledger-pipeline tasks 1.1）：值与桶成员分开登记，
+  // 供告警与非 TS 消费方按桶计数；桶成员是聚合 SQL ANY($n) 的唯一参数来源。
+  artifacts['data/error-classes.json'] = serializeArtifact({
+    $comment: GENERATED_COMMENT,
+    values: LEDGER_ERROR_CLASS_VALUES,
+    buckets: {
+      rate_limited: RATE_LIMITED_ERROR_CLASSES,
+      forbidden: FORBIDDEN_ERROR_CLASSES,
+    },
+  });
   return artifacts;
 }
 

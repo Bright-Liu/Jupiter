@@ -10,6 +10,7 @@
 export const CONTRACTS_VERSION = '0.1.0';
 
 export * from './error-codes.js';
+export * from './error-classes.js';
 export * from './correlation.js';
 export * from './ledger-event.js';
 export * from './identity-state.js';

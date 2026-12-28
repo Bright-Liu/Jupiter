@@ -1,0 +1,7 @@
+{
+  "id": "error-class-round-timeout",
+  "kind": "policy",
+  "target": "ledgerErrorClassBucket",
+  "input": { "error_class": "round_timeout", "bucket": "unclassified" },
+  "expected": "accept"
+}

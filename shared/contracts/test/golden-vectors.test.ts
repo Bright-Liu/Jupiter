@@ -6,13 +6,16 @@ import { z } from 'zod';
 import { describe, expect, it } from 'vitest';
 
 import {
+  LEDGER_ERROR_CLASS_VALUES,
   buildStickyKey,
   callerKeyComponentSchema,
   channel1LedgerEventSchema,
   channel2LedgerEventSchema,
+  classifyLedgerErrorClass,
   errorCodeSchema,
   identityKeyComponentSchema,
   identityStateSchema,
+  ledgerIngestEnvelopeSchema,
   parseStickyKey,
   sessionDigestSchema,
 } from '../src/index.js';
@@ -98,9 +101,10 @@ const SCHEMA_TARGETS: Record<string, z.ZodType> = {
   channel2LedgerEventSchema: channel2LedgerEventSchema,
   identityStateEnum: identityStateSchema,
   sessionKeyComponentsSchema: sessionKeyComponentsZod,
+  ledgerIngestEnvelopeSchema: ledgerIngestEnvelopeSchema,
 };
 
-const POLICY_TARGETS = ['errorCodeAvailability', 'stickyKeyRoundtrip'] as const;
+const POLICY_TARGETS = ['errorCodeAvailability', 'stickyKeyRoundtrip', 'ledgerErrorClassBucket'] as const;
 
 const schemaVectors = manifestEntries
   .filter((entry) => entry.kind === 'schema')
@@ -246,6 +250,32 @@ describe('policy 类向量：错误码可用性（tasks 3.2）', () => {
       expect(errorCodeSchema.safeParse(code).success).toBe(false);
     }
   });
+});
+
+describe('policy 类向量：台账 error_class 词表→分类桶映射（complete-ledger-pipeline 1.1）', () => {
+  const bucketVectors = policyVectors.filter((v) => v.target === 'ledgerErrorClassBucket');
+
+  interface ClassificationInput {
+    error_class: string;
+    bucket: string;
+  }
+
+  it('分类向量覆盖三个桶且至少含一条未登记字符串', () => {
+    const inputs = bucketVectors.map((v) => v.input as ClassificationInput);
+    expect(new Set(inputs.map((i) => i.bucket))).toEqual(
+      new Set(['rate_limited', 'forbidden', 'unclassified']),
+    );
+    expect(inputs.some((i) => !LEDGER_ERROR_CLASS_VALUES.includes(i.error_class as never))).toBe(true);
+  });
+
+  for (const vector of bucketVectors) {
+    it(`${vector.id}：classifyLedgerErrorClass → ${JSON.stringify(vector.input)}`, () => {
+      const input = vector.input as ClassificationInput;
+      // 「词表→分类桶」映射断言：分类结果必须等于向量声明的桶（D8）。
+      expect(classifyLedgerErrorClass(input.error_class)).toBe(input.bucket);
+      expect(vector.expected).toBe('accept');
+    });
+  }
 });
 
 describe('policy 类向量：粘性键 build/parse 往返（tasks 3.2）', () => {

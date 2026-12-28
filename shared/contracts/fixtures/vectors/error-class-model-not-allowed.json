@@ -1,0 +1,7 @@
+{
+  "id": "error-class-model-not-allowed",
+  "kind": "policy",
+  "target": "ledgerErrorClassBucket",
+  "input": { "error_class": "model_not_allowed", "bucket": "forbidden" },
+  "expected": "accept"
+}

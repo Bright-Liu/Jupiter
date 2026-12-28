@@ -14,6 +14,7 @@ import {
   channel2LedgerEventSchema,
   identityKeyComponentSchema,
   identityStateSchema,
+  ledgerIngestEnvelopeSchema,
   sessionDigestSchema,
 } from '../src/index.js';
 
@@ -98,12 +99,14 @@ function resolveJsonPointer(document: unknown, pointer: string): unknown {
 }
 
 describe('schema cross-validation（design.md D6）', () => {
-  it('schemas/ 目录提交恰好 6 个 JSON Schema 文件', () => {
+  it('schemas/ 目录提交恰好 8 个 JSON Schema 文件', () => {
     expect(schemaFiles).toEqual([
       'channel1-ledger-event.schema.json',
       'channel2-ledger-event.schema.json',
       'error-code-entry.schema.json',
       'identity-state.schema.json',
+      'ledger-ingest-envelope.schema.json',
+      'ledger-ingest-item.schema.json',
       'metric-definition.schema.json',
       'session-key-components.schema.json',
     ]);
@@ -160,6 +163,10 @@ const VECTOR_SCHEMA_TARGETS: Record<string, { schemaFile: string; zod: z.ZodType
   sessionKeyComponentsSchema: {
     schemaFile: 'session-key-components.schema.json',
     zod: sessionKeyComponentsZod,
+  },
+  ledgerIngestEnvelopeSchema: {
+    schemaFile: 'ledger-ingest-envelope.schema.json',
+    zod: ledgerIngestEnvelopeSchema,
   },
 };
 

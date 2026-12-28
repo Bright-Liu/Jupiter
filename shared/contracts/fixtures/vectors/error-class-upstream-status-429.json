@@ -1,0 +1,7 @@
+{
+  "id": "error-class-upstream-status-429",
+  "kind": "policy",
+  "target": "ledgerErrorClassBucket",
+  "input": { "error_class": "upstream_status_429", "bucket": "rate_limited" },
+  "expected": "accept"
+}

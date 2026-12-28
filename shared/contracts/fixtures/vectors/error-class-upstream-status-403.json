@@ -1,0 +1,7 @@
+{
+  "id": "error-class-upstream-status-403",
+  "kind": "policy",
+  "target": "ledgerErrorClassBucket",
+  "input": { "error_class": "upstream_status_403", "bucket": "forbidden" },
+  "expected": "accept"
+}
