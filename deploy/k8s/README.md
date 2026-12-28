@@ -174,6 +174,62 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
 # 逐字一致（X-Request-Id 透传链）。
 ```
 
+## PodDisruptionBudget 与维护窗口（harden-delivery-baseline）
+
+PodDisruptionBudget（PDB，自愿中断预算）限制自愿驱逐一次最多拿掉多少副本。
+自愿驱逐指 `kubectl drain`、节点滚动升级这类主动操作；节点宕机、OOM 属非自愿
+故障，PDB 不约束它们。
+
+### 双副本 workload：minAvailable: 1
+
+- seat-router、assistant-adapter、web-console 三个 Deployment 各配一个
+  `minAvailable: 1` 的 PDB，定义在各自 yaml 文件末尾。
+- 效果：维护期任意时刻最多被自愿驱逐 1 个副本，至少 1 个副本保持服务。
+- PDB 的 selector 逐字复用各自 Deployment `spec.selector.matchLabels` 的
+  单键 `app.kubernetes.io/name: <svc>`。
+
+### 单副本组件不配 PDB 的原因
+
+seat-ledger、seat-agent、in-cluster PG 与 Redis（StatefulSet）都不配 PDB：
+
+- 单副本配 `minAvailable: 1`：任何自愿驱逐都不满足预算，驱逐请求被永久拒绝，
+  节点 drain 卡死。
+- 单副本配 `maxUnavailable: 0`：全部驱逐同样被拒，与上一条等价。
+- 这四个组件不是无状态多副本服务，PDB 给不出真实的零中断保证；这里选择
+  如实暴露中断窗口，不配假保护。
+
+### seat-ledger 的中断取舍
+
+- Deployment 策略是 Recreate（原因见 seat-ledger.yaml 文件头注释）：旧 Pod
+  全部退出后新 Pod 才启动，避免滚动期双实例并发跑迁移。
+- 驱逐或重建后的新 Pod 启动时自动重跑迁移；迁移幂等，已应用的版本直接跳过。
+- drain 前的操作顺序：先确认无在途台账写入，再执行 drain。
+- 「确认无在途写入」目前没有专用命令口径：本 README 既有观测手段只有第 5 步
+  的 port-forward + curl（证明服务可用，不证明无写入）。现场先停掉产生台账
+  流量的入口（New API 侧渠道管理）再 drain；停写步骤由现场流程执行，本小节
+  不新增命令。
+
+### seat-ledger 的 startupProbe 口径
+
+- seat-ledger 容器配了 startupProbe：GET /health/live，
+  periodSeconds 10 × failureThreshold 30 = 300 秒启动预算。
+- 该预算覆盖 seat-ledger「先跑迁移后监听」（src/server.ts）的启动窗口；
+  startupProbe 成功前 kubelet 不执行 liveness/readiness。
+- 迁移超过 300 秒未完成则容器被重启重来；现场迁移更慢时，在
+  deploy/k8s/seat-ledger.yaml 的 startupProbe 段调大 failureThreshold。
+
+### 已知限制
+
+- 三个 PDB 都未配 Pod 反亲和或拓扑分布约束，两个副本可能调度到同一节点。
+- drain 该节点时，PDB 会拦下第二个副本的驱逐，直到第一个副本在其他节点
+  重建完成；结果是 drain 变慢，而不是破坏 minAvailable: 1。
+- 反亲和与拓扑分布约束留待后续加固，本小节先如实登记。
+
+### 占位符
+
+本小节无新增占位符：PDB 与 startupProbe 只复用已有占位符 `<NAMESPACE>`，
+不引入新值。
+
 ## seat-agent 上线前置与身份准备（通道二派发，add-seat-dispatch）
 
 ### 池节点主机前置
