@@ -85,7 +85,7 @@ function issueToFieldPaths(issue: IssueLike): string[] {
 }
 
 /** 从 zod error 提取全部字段路径，保证不含字段值。 */
-function toFieldPaths(error: { issues: readonly unknown[] }): string[] {
+export function toFieldPaths(error: { issues: readonly unknown[] }): string[] {
   return error.issues.flatMap((issue) => issueToFieldPaths(issue as IssueLike));
 }
 

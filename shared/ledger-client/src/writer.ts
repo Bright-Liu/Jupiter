@@ -2,46 +2,32 @@
  * 台账批量写入客户端（tasks 2.2、2.3）。
  *
  * 职责：把事件产生方（agy-runtime、assistant-adapter 等）的 start/end 事件
- * 缓冲进有界队列，按批在单事务里 upsert 进 seat_ledger.attempts，并在同一
- * 事务内、COMMIT 之前调用聚合重算注入（真身在 tasks 3.1 的 aggregate 模块）。
+ * 缓冲进有界队列，按批交由 pg-sink 的 persistEventBatch 在单事务里 upsert 进
+ * seat_ledger.attempts，并在同一事务内、COMMIT 之前调用聚合重算注入。
  *
  * 可靠性边界（design.md D2）：响应已开始后台账故障不得中断模型流——
  * startAttempt/completeAttempt 只入队、同步返回、绝不触库；flush 失败按
  * baseBackoffMs * 2^n（上限 5s）指数退避重试，批次原样放回队头；重试预算
  * 耗尽（超过 maxRetries）按队列策略牺牲一项（优先最旧 end）并计丢弃数。
  * 退避等待期抑制间隔触发的 flush，避免间隔与重试计时器级联出尝试风暴。
+ *
+ * 导出面拆分（complete-ledger-pipeline tasks 2.1 / design.md Risks 2）：PG
+ * 事务写入与 SQL 构造在 pg-sink.ts（服务端持久化面，ingest 路由复用），
+ * 本文件只保留队列/退避/关停的客户端编排；事务数据类型经此处再导出兼容
+ * 既有导入（aggregate.ts、hung.ts、test）。
  */
 
 import type { Pool } from 'pg';
 
 import type { LedgerEvent } from '@jupiter/contracts';
 
-import { deriveLedgerKind, recomputeAggregates, windowStartFor } from './aggregate.js';
 import { buildStartRecord, validateEndEvent, type StartAttemptInput, type StartRecord } from './events.js';
+import { persistEventBatch, type AggregateRecomputer } from './pg-sink.js';
+import { recomputeAggregates } from './aggregate.js';
 import { BoundedQueue, type QueueItem } from './queue.js';
 
-/** 聚合重算的受影响分组键：与聚合表主键维度一致。 */
-export interface AffectedKey {
-  identity_id: string;
-  ledger_kind: string;
-  /** ISO 8601 的窗口起点（UTC）。 */
-  window_start: string;
-  model: string;
-}
-
-/** 事务内单条查询的最小结果面：rowCount 供写入方判断，rows 供用量查询读取。 */
-export interface TransactionQueryResult {
-  rowCount: number | null;
-  rows: unknown[];
-}
-
-/** 事务内查询面：PoolClient 与 fake client 都满足该结构。 */
-export interface TransactionRunner {
-  query: (sql: string, params?: unknown[]) => Promise<TransactionQueryResult>;
-}
-
-/** 聚合重算注入：在写入事务内、COMMIT 之前执行（Task 7 提供真身）。 */
-export type AggregateRecomputer = (runner: TransactionRunner, keys: AffectedKey[]) => Promise<void>;
+export type { AffectedKey, AggregateRecomputer, TransactionRunner } from './pg-sink.js';
+export { buildEndInsert, buildStartInsert, deriveAffectedKeys, persistEventBatch } from './pg-sink.js';
 
 export interface LedgerClientOptions {
   /** 队列容量，默认 10000（design.md D2 有界队列）。 */
@@ -98,8 +84,6 @@ export class LedgerClient {
   private processing = false;
   private retries = 0;
   private closed = false;
-  /** 已挂过 error 监听的借出连接（pg Pool 复用同一 client 对象，防监听累积）。 */
-  private readonly errorHookedClients = new WeakSet<object>();
 
   constructor(pool: Pool, options: LedgerClientOptions = {}) {
     this.pool = pool;
@@ -151,7 +135,7 @@ export class LedgerClient {
     this.processing = true;
     let failed = false;
     try {
-      await this.writeBatch(batch);
+      await persistEventBatch(this.pool, batch, { recomputeAggregates: this.recompute });
       this.counters.writeSuccess += batch.length;
       this.retries = 0;
     } catch (error) {
@@ -190,7 +174,7 @@ export class LedgerClient {
     const batch = this.queue.drain(this.options.batchSize ?? DEFAULTS.batchSize);
     if (batch.length === 0) return;
     try {
-      await this.writeBatch(batch);
+      await persistEventBatch(this.pool, batch, { recomputeAggregates: this.recompute });
       this.counters.writeSuccess += batch.length;
     } catch (error) {
       this.counters.writeFailure += 1;
@@ -239,229 +223,4 @@ export class LedgerClient {
       this.options.onDropped?.(evicted.kind);
     }
   }
-
-  /**
-   * 单事务写一批：BEGIN → start/end 各一条多 VALUES INSERT → 聚合重算注入
-   * → COMMIT；任何一步失败 ROLLBACK 后把异常抛给调用方计数与重试。
-   */
-  private async writeBatch(batch: QueueItem[]): Promise<void> {
-    const client = (await this.pool.connect()) as PoolClientLike;
-    // 借出期间连接被对端杀掉时 pg 会在 client 上发 'error'：吞掉即可，
-    // 在途查询已以异常收场，错误经 flush 的 catch 进入计数与退避。
-    // 每个连接对象只挂一次（pg 会复用连接对象，重复挂会让监听无上限累积）。
-    if (!this.errorHookedClients.has(client)) {
-      client.on('error', () => {});
-      this.errorHookedClients.add(client);
-    }
-    try {
-      await client.query('BEGIN');
-      const starts = batch.filter((item) => item.kind === 'start').map((item) => item.record as StartRecord);
-      const ends = batch.filter((item) => item.kind === 'end').map((item) => item.record as LedgerEvent);
-      if (starts.length > 0) {
-        const { sql, params } = buildStartInsert(starts);
-        await client.query(sql, params);
-      }
-      if (ends.length > 0) {
-        const { sql, params } = buildEndInsert(ends);
-        await client.query(sql, params);
-      }
-      const keys = deriveAffectedKeys(batch);
-      if (keys.length > 0) {
-        await this.recompute(client, keys);
-      }
-      await client.query('COMMIT');
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // 回滚失败不再掩盖原始异常：连接即将随 release 归还/销毁。
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-}
-
-/** 事务 client 的最小结构面（真实 PoolClient 与 fake client 都满足）。 */
-interface PoolClientLike extends TransactionRunner {
-  release: () => void;
-  /** 监听连接意外终止（如数据库被杀）；避免 pg client error 无人接管变成 uncaught。 */
-  on: (event: string, listener: (...args: unknown[]) => void) => void;
-}
-
-/** start 记录 → 单条多 VALUES INSERT（重复开始幂等：命中 attempt_id 什么都不做）。 */
-function buildStartInsert(records: StartRecord[]): { sql: string; params: unknown[] } {
-  const columns = [
-    'attempt_id',
-    'correlation_id',
-    'new_api_request_id',
-    'caller_id',
-    'model',
-    'channel',
-    'identity_id',
-    'scope',
-    'pod',
-    'slot',
-    'internal_session_id',
-    'status',
-    'switched_identity',
-    'attempt_no',
-    'received_at',
-    'started_at',
-    'window_reset_at',
-  ] as const;
-  const values: string[] = [];
-  const params: unknown[] = [];
-  records.forEach((record, index) => {
-    const base = index * columns.length;
-    values.push(`(${columns.map((_, i) => `$${base + i + 1}`).join(', ')})`);
-    params.push(
-      record.attempt_id,
-      record.correlation_id,
-      record.new_api_request_id ?? null,
-      record.caller_id,
-      record.model,
-      record.channel,
-      record.identity_id,
-      record.scope,
-      record.pod,
-      record.slot,
-      record.internal_session_id,
-      'started',
-      record.switched_identity,
-      record.attempt_no,
-      record.received_at,
-      record.started_at ?? null,
-      record.window_reset_at ?? null,
-    );
-  });
-  const sql = `INSERT INTO attempts (${columns.join(', ')}) VALUES ${values.join(', ')} ON CONFLICT (correlation_id, attempt_no) DO NOTHING`;
-  return { sql, params };
-}
-
-/** 结束事件 → 单条多 VALUES INSERT，唯一仲裁键 (correlation_id, attempt_no)（见 Ruling-10）。 */
-function buildEndInsert(events: LedgerEvent[]): { sql: string; params: unknown[] } {
-  const columns = [
-    'attempt_id',
-    'correlation_id',
-    'new_api_request_id',
-    'caller_id',
-    'model',
-    'channel',
-    'identity_id',
-    'scope',
-    'pod',
-    'slot',
-    'internal_session_id',
-    'status',
-    'error_class',
-    'switched_identity',
-    'attempt_no',
-    'first_chunk_ms',
-    'total_ms',
-    'query_count',
-    'prompt_tokens',
-    'candidates_tokens',
-    'thoughts_tokens',
-    'cached_tokens',
-    'total_tokens',
-    'quotatype',
-    'received_at',
-    'started_at',
-    'finished_at',
-    'window_reset_at',
-  ] as const;
-  const values: string[] = [];
-  const params: unknown[] = [];
-  events.forEach((event, index) => {
-    const base = index * columns.length;
-    values.push(`(${columns.map((_, i) => `$${base + i + 1}`).join(', ')})`);
-    const isChannel1 = event.channel === 'channel1';
-    params.push(
-      event.correlation.attempt_id ?? null,
-      event.correlation.correlation_id,
-      event.correlation.new_api_request_id ?? null,
-      event.correlation.caller_id,
-      event.correlation.model,
-      event.channel,
-      event.seat.identity_id,
-      event.seat.scope,
-      event.seat.pod,
-      event.seat.slot,
-      event.seat.internal_session_id,
-      event.result.status,
-      event.result.error_class,
-      event.result.switched_identity,
-      event.result.attempt_no,
-      event.result.first_chunk_ms,
-      event.result.total_ms,
-      isChannel1 ? 1 : null,
-      isChannel1 ? null : event.usage.prompt_tokens,
-      isChannel1 ? null : event.usage.candidates_tokens,
-      isChannel1 ? null : event.usage.thoughts_tokens,
-      isChannel1 ? null : event.usage.cached_tokens,
-      isChannel1 ? null : event.usage.total_tokens,
-      isChannel1 ? null : event.usage.quotatype,
-      event.time.received_at,
-      event.time.started_at,
-      event.time.finished_at,
-      event.time.window_reset_at,
-    );
-  });
-  const updateColumns = [
-    'new_api_request_id',
-    'status',
-    'error_class',
-    'switched_identity',
-    'first_chunk_ms',
-    'total_ms',
-    'query_count',
-    'prompt_tokens',
-    'candidates_tokens',
-    'thoughts_tokens',
-    'cached_tokens',
-    'total_tokens',
-    'quotatype',
-    'started_at',
-    'finished_at',
-    'window_reset_at',
-  ];
-  const updateSet = updateColumns.map((column) => `${column} = EXCLUDED.${column}`).join(', ');
-  const sql =
-    `INSERT INTO attempts (${columns.join(', ')}) VALUES ${values.join(', ')} ` +
-    `ON CONFLICT (correlation_id, attempt_no) DO UPDATE SET ${updateSet}`;
-  return { sql, params };
-}
-
-/** 从一批待写事件推导受影响聚合分组（去重后交给注入点）。 */
-function deriveAffectedKeys(batch: QueueItem[]): AffectedKey[] {
-  const keys = new Map<string, AffectedKey>();
-  for (const item of batch) {
-    if (item.kind === 'start') {
-      const record = item.record as StartRecord;
-      const kind = deriveLedgerKind(record.channel, record.model);
-      const windowAt = record.started_at ?? record.received_at;
-      addKey(keys, {
-        identity_id: record.identity_id,
-        ledger_kind: kind,
-        window_start: windowStartFor(kind === 'functional' ? 'daily' : kind, new Date(windowAt)).toISOString(),
-        model: record.model,
-      });
-      continue;
-    }
-    const event = item.record as LedgerEvent;
-    const kind = deriveLedgerKind(event.channel, event.correlation.model);
-    addKey(keys, {
-      identity_id: event.seat.identity_id,
-      ledger_kind: kind,
-      window_start: windowStartFor(kind === 'functional' ? 'daily' : kind, new Date(event.time.finished_at)).toISOString(),
-      model: event.correlation.model,
-    });
-  }
-  return [...keys.values()];
-}
-
-function addKey(keys: Map<string, AffectedKey>, key: AffectedKey): void {
-  keys.set(JSON.stringify(key), key);
 }

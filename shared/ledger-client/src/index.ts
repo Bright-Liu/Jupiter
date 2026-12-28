@@ -10,5 +10,6 @@ export * from './aggregate.js';
 export * from './db.js';
 export * from './events.js';
 export * from './hung.js';
+export * from './pg-sink.js';
 export * from './queue.js';
 export * from './writer.js';
