@@ -1,0 +1,688 @@
+# Jupiter 容量管理 API OpenAPI 契约。
+#
+# 来源：services/seat-router/src/capacity/capacity-routes.ts（add-capacity-control
+# 七端点 + complete-capacity-runtime 组2 新增 cancel 端点）。与实现的一致性由
+# test/capacity-api-routes.test.ts 做双向比对校验（路径、方法、错误码）。
+#
+# 写作纪律（与 admin-api.yaml 相同）：以路由实际行为为准，不理想化。
+# - 请求体字段是 camelCase（activeTarget、maxTotalSlots、identityId、timeoutMs），
+#   响应体是 snake_case（active_target、max_total_slots、drain_id），与
+#   capacity-schemas.ts / capacity-routes.ts 逐字段一致；
+# - 管理面错误码（admin_unauthorized、drain_conflict 等）是 seat-router errors.ts
+#   注册表之外的带外码（AppError 允许显式 statusCode），不在 shared/contracts
+#   错误码目录的可用集合内；平台层码（internal_error）以错误码目录为准。
+# - drain_conflict 的 409 错误体在统一 error 对象之外追加 active_drain_id 字段
+#   （活跃任务标识），由路由层渲染包装实现，见 POST /capacity/drain 的 409 说明。
+openapi: 3.1.0
+info:
+  title: Jupiter 容量管理 API（seat-router /admin/v1/capacity）
+  version: 0.2.0
+  description: |
+    容量管理面：容量总览（快照 + 配置 + data_quality + turnover）、有序扩容建议、
+    容量配置调整、身份/Pod 排空任务（提交、列表、取消）、容量事件台账与 Pod 扩容
+    事件留痕。契约单一来源为 shared/contracts/openapi/capacity-api.yaml。
+
+    ## 鉴权
+
+    凭证只从 `Authorization: Bearer` 读取，与接入方 APIKey（sk-seat-…）体系完全独立。
+    两类静态 token（多值配置以支持轮换）：
+
+    - admin（ADMIN_TOKENS）：读 + 写全部容量操作；
+    - ops（OPS_TOKENS）：只读，访问写操作返回 403 `admin_forbidden`。
+
+    各操作的 `x-allowed-roles` 扩展字段机读声明允许角色。凭证缺失或未知返回
+    401 `admin_unauthorized`。
+
+    ## 关联 ID
+
+    每个响应（含错误响应）都带 `X-Request-Id` 与 `X-Oneapi-Request-Id` 两个响应头，
+    值为同一个 correlation_id（语义见 shared/contracts/src/correlation.ts）。
+
+    ## 错误响应
+
+    统一为 OpenAI 兼容 error 对象（见 components/schemas/Error）。`code` 是稳定错误码：
+
+    - 平台层错误码目录：shared/contracts/src/error-codes.ts（ERROR_CODE_CATALOG），
+      容量路由可触达的平台码仅 `internal_error`（500）；
+    - 容量管理面专属错误码（admin_unauthorized、admin_forbidden、invalid_request_body、
+      invalid_capacity_params、invalid_capacity_query、identity_not_found、
+      drain_not_found、drain_conflict）是 seat-router 管理层的带外码，不在
+      ERROR_CODE_CATALOG 内，语义在各响应 description 中说明；
+    - 各响应的 `x-error-codes` 扩展字段机读列出该状态码下可能返回的错误码，
+      一致性校验测试对其与路由实现双向比对。
+
+    ## 诚实桩与数据质量注记
+
+    排队子系统与登入管道未接线：`queue_depth`/`dispatch_wait_p95_ms` 恒为 0/null、
+    `logins_last_hour`/`login_failure_rate` 恒为 0/null，均为带 data_quality 注记
+    （dispatch_rejects_no_queue_subsystem、login_pipeline_not_wired_stub、
+    baseline_not_established_e7_pending）的占位读数。消费方（控制台）MUST NOT 把
+    桩值解读为真实「零排队/零登入」。
+tags:
+  - name: overview
+    description: 容量总览与建议
+  - name: config
+    description: 容量配置调整
+  - name: drain
+    description: 排空任务（提交、列表、取消）
+  - name: events
+    description: 容量事件与扩容留痕
+paths:
+  /admin/v1/capacity:
+    get:
+      tags: [overview]
+      summary: 容量总览（快照 + 配置 + data_quality + turnover）
+      description: |
+        返回容量快照（静态槽位源 + 身份状态 + 桩源占位读数）、当前配置摘要
+        （未初始化为 null）、data_quality 注记与 turnover 评估块。admin 与 ops 均可调用。
+      operationId: getCapacityOverview
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      responses:
+        '200':
+          description: 容量总览
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CapacityOverview' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/capacity/recommendations:
+    get:
+      tags: [overview]
+      summary: 有序扩容建议
+      description: |
+        按固定顺序生成建议（先利用现有身份余量，再提高 active_target，最后建议加 Pod）。
+        mode 为 off 或配置未初始化时 items=[]。admin 与 ops 均可调用。
+      operationId: getCapacityRecommendations
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      responses:
+        '200':
+          description: 建议列表（含 data_quality 注记）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecommendationView' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/capacity/config:
+    patch:
+      tags: [config]
+      summary: 调整容量配置
+      description: |
+        语义校验 + 同事务落库（配置 upsert + 审计 + capacity_config_updated 事件）。
+        mode 仅允许 off/manual（auto 400，E4/E7 未校准）；active_target 越上限 400
+        （reason 含 max_active_identities）；patch 触及 maxTotalSlots 时对已声明物理
+        槽位总和做收紧校验（收紧到槽位之下 400，reason 含 max_total_slots）。
+        请求体字段为 camelCase，reason 必填（1..512）。
+      operationId: updateCapacityConfig
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateCapacityConfigInput' }
+      responses:
+        '200':
+          description: 更新后的配置记录（十五字段全量）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [config]
+                properties:
+                  config: { $ref: '#/components/schemas/CapacityConfig' }
+        '400': { $ref: '#/components/responses/InvalidCapacityParams' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '422': { $ref: '#/components/responses/InvalidRequestBody' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/capacity/drain:
+    post:
+      tags: [drain]
+      summary: 提交排空任务（identity/pod 二分支）
+      description: |
+        scope=identity：身份不存在 404 `identity_not_found`；同身份已有活跃（draining）
+        任务 409 `drain_conflict`（错误体带 active_drain_id）；可立即退出（无在途回合且
+        无未过期粘滞绑定）→ 同事务 create+finish 为 completed；否则保持 draining。
+        scope=pod：podId 形状 400、timeoutMs 正整数 400（`invalid_capacity_params`）。
+        202 响应含 limit_warnings：身份排空按「近一小时完成计数 + 1」投影
+        max_identity_turnover 阈值，越阈值给一条非阻断警告（Pod 排空恒空数组）。
+      operationId: submitCapacityDrain
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitDrainInput' }
+      responses:
+        '202':
+          description: 任务已受理（completed 受理即时终态；draining 等待收尾）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [drain, limit_warnings]
+                properties:
+                  drain: { $ref: '#/components/schemas/DrainTask' }
+                  limit_warnings:
+                    type: array
+                    description: 非阻断上限警告（身份排空的 turnover 投影；不拒绝安全排空）
+                    items: { $ref: '#/components/schemas/LimitWarning' }
+        '400': { $ref: '#/components/responses/InvalidCapacityParams' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/IdentityNotFound' }
+        '409':
+          description: |
+            同 target 已有活跃（draining）排空任务。错误体在统一 error 对象之外追加
+            `active_drain_id`（活跃任务 id；并发提交在途时可能为 null，以索引兜底转换）。
+          x-error-codes: [drain_conflict]
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DrainConflictError' }
+        '422': { $ref: '#/components/responses/InvalidRequestBody' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [drain]
+      summary: 排空任务列表（逐条惰性求值）
+      description: |
+        列出全部排空任务并逐条惰性求值：身份任务可退出则同事务收尾（completed 且
+        身份 enabled=false、Redis frozen）；pod 任务过 deadline 仍有 pending → timeout
+        并附未完成清单。admin 与 ops 均可调用。
+      operationId: listCapacityDrains
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      responses:
+        '200':
+          description: 排空任务列表（pod 任务附 pending 未完成清单）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [drains]
+                properties:
+                  drains:
+                    type: array
+                    items: { $ref: '#/components/schemas/DrainTaskWithPending' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/capacity/drain/{drainId}/cancel:
+    post:
+      tags: [drain]
+      summary: 取消排空任务
+      description: |
+        单 POST 动作（后端无 confirm 字段；两段式确认是控制台交互职责）。
+        draining → cancelled（写审计 capacity.drain 与 drain_cancelled 事件，取消即释放
+        候选排除，身份保持原 enabled/Redis 状态）；cancelled 重复取消幂等返回原记录；
+        completed/timeout 终态不可取消 409 `drain_conflict`。body 可省略（reason 可选，
+        缺省审计 reason=null）。仅 admin 可调用。
+      operationId: cancelCapacityDrain
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      parameters:
+        - $ref: '#/components/parameters/DrainIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CancelDrainInput' }
+      responses:
+        '200':
+          description: 取消成功或幂等返回（cancelled 终态记录）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [drain]
+                properties:
+                  drain: { $ref: '#/components/schemas/DrainTask' }
+        '400': { $ref: '#/components/responses/InvalidCapacityParams' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/DrainNotFound' }
+        '409':
+          description: 终态（completed/timeout）不可取消；错误体同 drain_conflict 形状
+          x-error-codes: [drain_conflict]
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DrainConflictError' }
+        '422': { $ref: '#/components/responses/InvalidRequestBody' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/capacity/events:
+    get:
+      tags: [events]
+      summary: 容量事件台账
+      description: |
+        查询容量相关调度事件（capacity_config_updated、drain_requested、drain_cancelled
+        等全集，kind 缺省 = 全集过滤），limit/offset 分页。admin 与 ops 均可调用。
+        查询参数未知或形状非法返回 400 `invalid_capacity_query`。
+      operationId: listCapacityEvents
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          description: 按事件 kind 过滤（不匹配的 kind 得空结果，不算非法）
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数上限，缺省 50
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: offset
+          in: query
+          required: false
+          description: 分页偏移，缺省 0
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: 事件页（events + total）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CapacityEventPage' }
+        '400': { $ref: '#/components/responses/InvalidCapacityQuery' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/capacity/pod-scale-events:
+    post:
+      tags: [events]
+      summary: 提交 Pod 扩容事件（SRE 领地，本服务不执行扩容）
+      description: |
+        只留痕不扩容：pod_scale_requested 事件 + 审计同事务落库，返回事件行作回执。
+        可选 slots（拟新增 Pod 槽位数，正整数）：config 行存在时以「当前静态槽位总和 +
+        slots」投影校验 max_total_slots，越界 400 且零事件/审计写入；无 config 行跳过
+        强制（advisory 留痕）。slots 进事件 details 与审计 afterData。仅 admin 可调用。
+      operationId: submitPodScaleEvent
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PodScaleEventInput' }
+      responses:
+        '201':
+          description: 已留痕，返回事件回执
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event]
+                properties:
+                  event: { $ref: '#/components/schemas/CapacityEvent' }
+        '400': { $ref: '#/components/responses/InvalidCapacityParams' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '422': { $ref: '#/components/responses/InvalidRequestBody' }
+        '500': { $ref: '#/components/responses/InternalError' }
+components:
+  securitySchemes:
+    adminBearerAuth:
+      type: http
+      scheme: bearer
+      description: 管理端静态 token（admin 或 ops 角色），与接入方 APIKey 体系独立。
+  parameters:
+    DrainIdPath:
+      name: drainId
+      in: path
+      required: true
+      description: 排空任务 id（正整数；0/负数/小数/非数字 400）
+      schema: { type: integer, minimum: 1 }
+  responses:
+    AdminUnauthorized:
+      description: 凭证缺失或未知
+      x-error-codes: [admin_unauthorized]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    AdminForbidden:
+      description: ops 凭证访问了仅 admin 可用的写操作
+      x-error-codes: [admin_forbidden]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidRequestBody:
+      description: 请求体不是合法 JSON 对象（数组、标量、null 都拒绝；形状校验归路由层）
+      x-error-codes: [invalid_request_body]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidCapacityParams:
+      description: 语义校验失败（mode 取值域、数值域、podId 形状、timeoutMs、上限收紧、drainId 路径参数等）
+      x-error-codes: [invalid_capacity_params]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidCapacityQuery:
+      description: 查询参数非法或含未知参数
+      x-error-codes: [invalid_capacity_query]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    IdentityNotFound:
+      description: 排空目标身份不存在
+      x-error-codes: [identity_not_found]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    DrainNotFound:
+      description: 排空任务 id 不存在
+      x-error-codes: [drain_not_found]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: 未分类服务端错误（错误码目录平台层条目）
+      x-error-codes: [internal_error]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code, request_id]
+          properties:
+            message:
+              type: string
+              description: 可读错误消息
+            type:
+              type: string
+              description: 4xx 为 invalid_request_error，5xx 为 service_error
+            code:
+              type: string
+              description: 稳定错误码，见文档 description 的错误码说明
+            request_id:
+              type: string
+              description: 本次请求的 correlation_id，与响应头 X-Request-Id 同值
+    DrainConflictError:
+      type: object
+      description: drain_conflict 的 409 错误体 = 统一 error 对象 + active_drain_id 扩展
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code, request_id, active_drain_id]
+          properties:
+            message: { type: string }
+            type: { type: string }
+            code:
+              type: string
+              enum: [drain_conflict]
+            request_id: { type: string }
+            active_drain_id:
+              type: [integer, 'null']
+              description: 活跃排空任务 id；并发提交在途（READ COMMITTED 不可见）时为 null
+    CapacityOverview:
+      type: object
+      description: GET /capacity 响应：snapshot + config + data_quality + turnover（追加键，不改既有键）
+      required: [snapshot, config, data_quality, turnover]
+      properties:
+        snapshot:
+          type: object
+          description: 容量快照（queue/login 为桩源占位读数，data_quality 注记承载可信度）
+          required:
+            [collected_at, slot_capacity, active_target, actual_active, state_counts, dispatchable_concurrency,
+             queue_depth, dispatch_wait_p95_ms, slot_utilization, inflight_total, reserve, logins_last_hour,
+             login_failure_rate, sticky_bindings, rebinds_last_hour, data_quality]
+          properties:
+            collected_at: { type: string, format: date-time }
+            slot_capacity:
+              type: object
+              required: [total, per_pod]
+              properties:
+                total: { type: integer }
+                per_pod:
+                  type: object
+                  additionalProperties: { type: integer }
+                  description: podId → 槽位数（SLOT_CAPACITY_PODS 静态解析产物）
+            active_target: { type: [integer, 'null'], description: null = config 未初始化 }
+            actual_active: { type: integer }
+            state_counts:
+              type: object
+              required: [reserve, cold, warm_idle, busy, rate_limited, cooldown, frozen]
+              additionalProperties: { type: integer }
+            dispatchable_concurrency: { type: integer }
+            queue_depth: { type: integer, description: 桩源恒 0（data_quality.queue 注记） }
+            dispatch_wait_p95_ms: { type: [number, 'null'], description: 桩源恒 null }
+            slot_utilization: { type: [number, 'null'], description: null = 在岗上限和为 0 }
+            inflight_total: { type: integer }
+            reserve: { type: integer }
+            logins_last_hour: { type: integer, description: 桩源恒 0（data_quality.logins 注记） }
+            login_failure_rate: { type: [number, 'null'], description: 桩源恒 null }
+            sticky_bindings: { type: integer }
+            rebinds_last_hour: { type: integer }
+            data_quality: { $ref: '#/components/schemas/DataQuality' }
+        config:
+          description: 当前配置摘要；未初始化为 null
+          oneOf:
+            - { $ref: '#/components/schemas/CapacityConfig' }
+            - type: 'null'
+        data_quality: { $ref: '#/components/schemas/DataQuality' }
+        turnover: { $ref: '#/components/schemas/TurnoverView' }
+    DataQuality:
+      type: object
+      description: 数据质量注记（诚实桩标记；消费方不得把桩值当真实零值）
+      required: [queue, logins, cache]
+      properties:
+        queue:
+          type: string
+          enum: [dispatch_rejects_no_queue_subsystem]
+        logins:
+          type: string
+          enum: [login_pipeline_not_wired_stub]
+        cache:
+          type: string
+          enum: [baseline_not_established_e7_pending]
+    TurnoverView:
+      type: object
+      description: |
+        身份周转评估块（complete-capacity-runtime tasks 4.3）：计数真实但只覆盖
+        「排空完成」分量，enforced 恒 false（硬拦截属登入/激活管道，不存在）。
+      required: [turns_last_hour, active_target, threshold, exceeded, enforced, basis]
+      properties:
+        turns_last_hour: { type: integer, description: 近一小时 completed 身份排空行数 }
+        active_target: { type: [integer, 'null'], description: config 无行时为 null }
+        threshold: { type: [integer, 'null'], description: max_identity_turnover_percent；config 无行时为 null }
+        exceeded: { type: boolean }
+        enforced:
+          type: boolean
+          enum: [false]
+        basis:
+          type: string
+          enum: [completed_identity_drains_1h]
+    CapacityConfig:
+      type: object
+      description: 容量配置记录（十五字段全量；snake_case）
+      required:
+        [mode, active_target, max_total_slots, max_active_identities, max_new_logins_per_hour,
+         max_identity_turnover_percent, scale_up_step_max, scale_down_step_max, scale_up_cooldown_ms,
+         scale_down_cooldown_ms, evaluation_interval_ms, daily_pool, version, updated_by, updated_at]
+      properties:
+        mode: { type: string, enum: [off, manual], description: auto 在校准前被 400 拒绝 }
+        active_target: { type: integer }
+        max_total_slots: { type: integer }
+        max_active_identities: { type: integer }
+        max_new_logins_per_hour: { type: integer, description: 登入管道未接线，暂无运行时执行点 }
+        max_identity_turnover_percent: { type: integer, description: 0-100 }
+        scale_up_step_max: { type: integer }
+        scale_down_step_max: { type: integer }
+        scale_up_cooldown_ms: { type: integer }
+        scale_down_cooldown_ms: { type: integer }
+        evaluation_interval_ms: { type: integer }
+        daily_pool:
+          description: 通道一日池三元组；null = 未设置（E8 校准前估算展示）
+          oneOf:
+            - type: object
+              required: [demand, dailyCap, targetRatio]
+              properties:
+                demand: { type: integer }
+                dailyCap: { type: integer }
+                targetRatio: { type: number }
+            - type: 'null'
+        version: { type: integer }
+        updated_by: { type: string }
+        updated_at: { type: string, format: date-time }
+    UpdateCapacityConfigInput:
+      type: object
+      description: PATCH 配置请求体（camelCase）；reason 必填，至少一个配置字段；未知字段拒绝
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 512 }
+        mode: { type: string, description: 仅 off/manual 合法；auto 400（E4/E7 未校准） }
+        activeTarget: { type: number }
+        maxTotalSlots: { type: number, description: 触及时对已声明槽位总和做收紧校验 }
+        maxActiveIdentities: { type: number }
+        maxNewLoginsPerHour: { type: number }
+        maxIdentityTurnoverPercent: { type: number }
+        scaleUpStepMax: { type: number }
+        scaleDownStepMax: { type: number }
+        scaleUpCooldownMs: { type: number }
+        scaleDownCooldownMs: { type: number }
+        evaluationIntervalMs: { type: number }
+        dailyPool:
+          oneOf:
+            - type: object
+              required: [demand, dailyCap, targetRatio]
+              additionalProperties: false
+              properties:
+                demand: { type: number }
+                dailyCap: { type: number }
+                targetRatio: { type: number }
+            - type: 'null'
+    RecommendationView:
+      type: object
+      required: [mode, items, data_quality]
+      properties:
+        mode: { type: string, description: off / manual（配置未初始化按 off） }
+        items:
+          type: array
+          items:
+            type: object
+            required: [action, reason]
+            properties:
+              action: { type: string, description: raise_active_target / add_pod / hold }
+              reason: { type: string }
+              suggested_step: { type: integer, description: raise_active_target 时携带 }
+              blocked_by:
+                type: array
+                description: raise_active_target 时携带的上限校验结果
+                items:
+                  type: object
+                  properties:
+                    ok: { type: boolean }
+                    code: { type: string }
+                    reason: { type: string }
+              stop_conditions:
+                type: array
+                description: hold 时携带
+                items: { type: string }
+        data_quality: { $ref: '#/components/schemas/DataQuality' }
+    SubmitDrainInput:
+      type: object
+      description: 排空提交请求体（camelCase）；scope 判别二分支，未知字段拒绝
+      additionalProperties: false
+      required: [scope, reason]
+      properties:
+        scope: { type: string, enum: [identity, pod] }
+        identityId: { type: string, description: scope=identity 必填 }
+        podId: { type: string, description: 'scope=pod 必填；形状 ^[-a-z0-9.]{1,64}$' }
+        reason: { type: string, minLength: 1, maxLength: 512 }
+        timeoutMs: { type: number, description: scope=pod 必填；正整数毫秒 }
+    CancelDrainInput:
+      type: object
+      description: 取消请求体；body 可整体省略，reason 可选（缺省审计 reason=null）
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 512 }
+    DrainTask:
+      type: object
+      description: 排空任务行（capacity_drains 全量；任务行不物理删除）
+      required:
+        [drain_id, scope, target_id, reason, requested_by, requested_at, deadline_at, finished_at, status]
+      properties:
+        drain_id: { type: integer }
+        scope: { type: string, enum: [identity, pod] }
+        target_id: { type: string, description: 身份 ID 或 podId }
+        reason: { type: string }
+        requested_by: { type: string }
+        requested_at: { type: string, format: date-time }
+        deadline_at: { type: [string, 'null'], format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time, description: 终态时刻（含 cancelled） }
+        status: { type: string, enum: [draining, completed, timeout, cancelled] }
+    DrainTaskWithPending:
+      type: object
+      description: 列表视图 = 排空任务行 + pod 任务的未完成清单
+      allOf:
+        - $ref: '#/components/schemas/DrainTask'
+        - type: object
+          properties:
+            pending:
+              type: array
+              description: pod 排空的未完成项（身份 ID、在途回合、粘滞计数）
+              items:
+                type: object
+                required: [identity_id, inflight, sticky_count]
+                properties:
+                  identity_id: { type: string }
+                  inflight: { type: integer }
+                  sticky_count: { type: integer }
+    LimitWarning:
+      type: object
+      description: 非阻断上限警告（202 响应 limit_warnings 条目）
+      required: [code, reason]
+      properties:
+        code:
+          type: string
+          enum: [max_identity_turnover]
+        reason: { type: string }
+    CapacityEventPage:
+      type: object
+      required: [events, total]
+      properties:
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/CapacityEvent' }
+        total: { type: integer }
+    CapacityEvent:
+      type: object
+      description: 容量相关调度事件行（scheduling_events 台账，只追加）
+      required:
+        [event_id, ts, identity_id, caller_id, kind, reason, correlation_id, actor, source_ip,
+         before_state, after_state, details]
+      properties:
+        event_id: { type: integer, description: bigserial，pg 返回 int8 为字符串，DTO 已转 number }
+        ts: { type: string, format: date-time }
+        identity_id: { type: [string, 'null'] }
+        caller_id: { type: [string, 'null'] }
+        kind:
+          type: string
+          description: 已知取值含 capacity_config_updated、pod_scale_requested、drain_requested、drain_cancelled
+        reason: { type: [string, 'null'] }
+        correlation_id: { type: [string, 'null'] }
+        actor: { type: [string, 'null'] }
+        source_ip: { type: [string, 'null'] }
+        before_state: { type: [string, 'null'] }
+        after_state: { type: [string, 'null'] }
+        details:
+          type: object
+          additionalProperties: true
+          description: 结构随 kind 而定（pod_scale_requested 携带 slots；config_updated 携带 before/after/version）
+    PodScaleEventInput:
+      type: object
+      description: Pod 扩容事件请求体（camelCase）；slots 可选（提供时投影校验 max_total_slots）
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 512 }
+        slots:
+          type: integer
+          minimum: 1
+          description: 拟新增 Pod 的槽位数；config 行存在时以「静态槽位总和 + slots」投影校验

@@ -25,7 +25,13 @@ import {
 import { type CapacityDrainRecord, CapacityDrainRepository } from './capacity-drain-repository.js';
 import { CapacityEventRepository } from './capacity-event-repository.js';
 import { CAPACITY_EVENT_KINDS } from './capacity-events.js';
-import { type CapacityLimitsConfig, checkActiveTarget, checkSlotCapacity, checkTurnover } from './capacity-limits.js';
+import {
+  type CapacityLimitsConfig,
+  type LimitCheck,
+  checkActiveTarget,
+  checkSlotCapacity,
+  checkTurnover,
+} from './capacity-limits.js';
 import type { CapacityMetrics } from './capacity-metrics.js';
 import { CapacityMetricsReporter } from './capacity-metrics-reporter.js';
 import {
@@ -448,9 +454,12 @@ export interface CapacityTurnoverView {
   basis: 'completed_identity_drains_1h';
 }
 
-/** 排空 202 响应的 limit_warnings 条目（tasks 4.4）：投影越阈值时的非阻断警告。 */
+/**
+ * 排空 202 响应的 limit_warnings 条目（tasks 4.4）：投影越阈值时的非阻断警告。
+ * code 取自 capacity-limits 的 LimitCheck 失败码联合（单一事实源，本文件不重复字面量）。
+ */
 export interface CapacityLimitWarning {
-  code: 'max_identity_turnover';
+  code: Extract<LimitCheck, { ok: false }>['code'];
   reason: string;
 }
 

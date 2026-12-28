@@ -1,8 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-
-import { parse } from 'yaml';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 import { ERROR_CODE_CATALOG } from '../src/error-codes.js';
 
@@ -227,11 +226,11 @@ describe('OpenAPI 文档自身质量', () => {
     }
   });
 
-  it('openapi 目录下的待维护文档恰为 admin-api.yaml 与 ledger-api.yaml 两个（多或少都失败）', () => {
+  it('openapi 目录下的待维护文档恰为 admin-api.yaml、ledger-api.yaml 与 capacity-api.yaml 三个（多或少都失败）', () => {
     const dir = fileURLToPath(new URL('../openapi/', import.meta.url));
     const files = readdirSync(dir)
       .filter((name) => name.endsWith('.yaml') || name.endsWith('.yml'))
       .sort();
-    expect(files).toEqual(['admin-api.yaml', 'ledger-api.yaml']);
+    expect(files).toEqual(['admin-api.yaml', 'capacity-api.yaml', 'ledger-api.yaml']);
   });
 });

@@ -221,18 +221,18 @@ describe('容量指标同口输出（CapacityMetrics 挂 ServiceMetrics.registry
     } as const;
   }
 
-  it('observeCapacity 与 recordExcluded 的序列出现在 render 输出里', async () => {
+  it('observeCapacity 与 recordExcluded 的序列出现在 render 输出里（含 pod 标签渲染）', async () => {
     const metrics = new ServiceMetrics();
     const capacity = new CapacityMetrics({ registry: metrics.registry });
     metrics.observeResponse({ route: '/v1/chat/completions', statusCode: 401 });
-    capacity.observeCapacity(makeSnapshot());
+    capacity.observeCapacity({ ...makeSnapshot(), slotCapacity: { total: 4, perPod: { 'pod-a': 4 } } });
     capacity.recordExcluded(2);
 
     const body = await metrics.render();
-    expect(body).toContain('jupiter_slot_capacity');
-    expect(body).toContain('jupiter_active_target');
-    expect(body).toContain('jupiter_queue_depth');
-    expect(body).toContain('jupiter_slot_utilization');
+    expect(body).toContain('jupiter_slot_capacity{pod="pod-a"} 4');
+    expect(body).toContain('jupiter_active_target 0');
+    expect(body).toContain('jupiter_queue_depth 0');
+    expect(body).toContain('jupiter_slot_utilization 0');
     expect(body).toContain('jupiter_drain_excluded_total 2');
     // 既有指标不受影响，同口输出。
     expect(body).toContain('jupiter_request_rejections_total');
