@@ -56,6 +56,19 @@ info:
 
     审计说明：所有写操作（创建、修改、吊销）按管理操作审计 MUST 落审计行，
     含来源 IP 与 correlation_id；读操作不入审计。
+
+    ## PAYG 付费兜底管理面（add-payg-fallback-guard）
+
+    `/admin/v1/payg/*` 五个端点管理 PAYG（Pay As You Go，按量付费）兜底的全局开关、
+    授权策略、预算窗口用量与 kill switch（紧急全停）。读端点（settings/policies/
+    budget 的 GET）admin 与 ops 均可调用，写端点仅 admin。
+
+    凭据红线：Google 凭据（Gemini API key、Vertex 服务账号 JSON）的真值永远只经
+    k8s Secret/部署通道配置；管理 API 请求体顶层出现疑似凭据字段一律
+    422 `payg_secret_rejected` 拒绝，审计 before/after 只含非敏感配置快照。
+
+    审计 action 词表：`payg_settings_updated`、`payg_kill_switch_set`、
+    `payg_policy_created`、`payg_policy_updated`。
 tags:
   - name: callers
     description: 接入方管理
@@ -63,6 +76,8 @@ tags:
     description: 接入方 APIKey 管理
   - name: audit
     description: 管理操作审计查询
+  - name: payg
+    description: PAYG 付费兜底管理（全局开关、授权策略、预算用量、kill switch）
 paths:
   /admin/v1/callers:
     get:
@@ -303,6 +318,223 @@ paths:
         '401': { $ref: '#/components/responses/AdminUnauthorized' }
         '403': { $ref: '#/components/responses/AdminForbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/payg/settings:
+    get:
+      tags: [payg]
+      summary: PAYG 全局设置查询
+      description: |
+        返回 PAYG 兜底全局设置（enabled/kill_switch/active_policy_id）与乐观锁版本。
+        行缺失（从未配置过）返回全 false/null 与 version 0，判定层按 false 处理
+        （默认零付费流量红线）。admin 与 ops 均可调用。
+      operationId: getPaygSettings
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      responses:
+        '200':
+          description: PAYG 全局设置（version 0 表示尚未初始化）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaygSettings' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [payg]
+      summary: 部分更新 PAYG 全局设置
+      description: |
+        部分更新全局设置（请求体字段为 camelCase，至少一个可写字段）。
+        `enabled` 从 false 变 true（含行缺失时的首次开启）MUST 携带
+        `confirmEnable: true`，否则 400 `invalid_payg_confirm`（两段式确认的 API 侧强校验）。
+        写入走 version 条件更新：并发修改返回 409 `payg_settings_conflict`；
+        行缺失时本请求即引导首配置。成功落审计 action=payg_settings_updated
+        （before/after 仅 enabled/kill_switch/active_policy_id/version 四字段）。
+        请求体顶层出现疑似凭据字段返回 422（凭据只经部署 Secret 通道）。
+      operationId: patchPaygSettings
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdatePaygSettingsInput' }
+      responses:
+        '200':
+          description: 更新后的 PAYG 全局设置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaygSettings' }
+        '400': { $ref: '#/components/responses/InvalidPaygConfirm' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '409': { $ref: '#/components/responses/PaygSettingsConflict' }
+        '422': { $ref: '#/components/responses/PaygWriteBodyRejected' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/payg/policies:
+    get:
+      tags: [payg]
+      summary: PAYG fallback policy 列表
+      description: |
+        列出全部 PAYG 兜底授权与预算分组策略（fallback policy：一组 allowed_models、
+        触发类别、日/月预算上限与 provider 选择）。admin 与 ops 均可调用。
+      operationId: listPaygPolicies
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      responses:
+        '200':
+          description: fallback policy 列表（按 policy_id 排序）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policies]
+                properties:
+                  policies:
+                    type: array
+                    items: { $ref: '#/components/schemas/PaygPolicy' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [payg]
+      summary: 创建 PAYG fallback policy
+      description: |
+        创建兜底授权与预算分组。请求体字段为 camelCase；语义校验失败（policy_id 形态、
+        provider 枚举、allowed_models 非空且元素合法、trigger_classes 子集且去重、
+        预算上限非负整数、alertThresholdPct 1-100、modelMap 键值形态）返回
+        400 `payg_policy_invalid`。一期管理 API 拒绝 NULL 预算：monthTokenLimit 与
+        dayRequestLimit 缺省按 0（=拒绝全部）写入，显式 null 拒绝。重复 policy_id 返回
+        409 `payg_policy_conflict`。不提供 DELETE，停用走 PATCH enabled=false。
+      operationId: createPaygPolicy
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePaygPolicyInput' }
+      responses:
+        '201':
+          description: 已创建，返回 fallback policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaygPolicy' }
+        '400': { $ref: '#/components/responses/PaygPolicyInvalid' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '409': { $ref: '#/components/responses/PaygPolicyConflict' }
+        '422': { $ref: '#/components/responses/PaygWriteBodyRejected' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/payg/policies/{policyId}:
+    get:
+      tags: [payg]
+      summary: PAYG fallback policy 详情
+      description: 单个 fallback policy 详情。admin 与 ops 均可调用。
+      operationId: getPaygPolicy
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - $ref: '#/components/parameters/PaygPolicyIdPath'
+      responses:
+        '200':
+          description: fallback policy 详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaygPolicy' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '404': { $ref: '#/components/responses/PaygPolicyNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [payg]
+      summary: 部分更新 PAYG fallback policy
+      description: |
+        部分更新（同 POST 校验规则的部分载荷；policyId 不可改，传入即 400）。
+        停用即 PATCH enabled=false（无物理删除，保留审计关联）。
+        成功落审计 action=payg_policy_updated。
+      operationId: patchPaygPolicy
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      parameters:
+        - $ref: '#/components/parameters/PaygPolicyIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdatePaygPolicyInput' }
+      responses:
+        '200':
+          description: 更新后的 fallback policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaygPolicy' }
+        '400': { $ref: '#/components/responses/PaygPolicyInvalid' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '404': { $ref: '#/components/responses/PaygPolicyNotFound' }
+        '422': { $ref: '#/components/responses/PaygWriteBodyRejected' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/payg/budget:
+    get:
+      tags: [payg]
+      summary: PAYG 预算窗口用量
+      description: |
+        查询指定 policy 在 day/month 窗口的预算用量（Redis 计数：已用 token、预留
+        token、请求数）与窗口键名、重置时刻（UTC 次日/次月 00:00），并附从 policy
+        读出的上限与用量比（月 token 与日请求上限为 null 表示不限）。计数窗口是
+        平台自我保护闸，不等同 Google 太平洋时间账单日。admin 与 ops 均可调用。
+      operationId: getPaygBudget
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin, ops]
+      parameters:
+        - name: policy_id
+          in: query
+          required: true
+          description: fallback policy 标识
+          schema: { type: string, pattern: '^pol-[a-z0-9-]{1,60}$' }
+        - name: period
+          in: query
+          required: true
+          description: 计数窗口
+          schema: { type: string, enum: [day, month] }
+      responses:
+        '200':
+          description: 预算窗口用量与上限
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaygBudgetUsage' }
+        '400': { $ref: '#/components/responses/InvalidPaygBudgetQuery' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '404': { $ref: '#/components/responses/PaygPolicyNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /admin/v1/payg/kill-switch:
+    post:
+      tags: [payg]
+      summary: 设置 PAYG kill switch（紧急全停）
+      description: |
+        一键全停/恢复 PAYG 兜底。body 为 camelCase：active 必填布尔；reason 必填
+        非空说明文字（≤200 字符），缺失返回 400 `invalid_kill_switch_request`。
+        置位时先写 Redis 即时键 payg:kill（编排器每请求强读，秒级生效），再持久化
+        到 PG 设置行并 PUBLISH 配置失效；持久行并发冲突返回 409
+        `payg_settings_conflict`（此时 Redis 全停已生效，重试补齐持久行）。
+        reason 是管理员输入的说明文字（非密钥），进入审计
+        action=payg_kill_switch_set 的 before/after（active/reason/version）。
+      operationId: setPaygKillSwitch
+      security: [{ adminBearerAuth: [] }]
+      x-allowed-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KillSwitchInput' }
+      responses:
+        '200':
+          description: 设置后的 kill switch 状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaygKillSwitchState' }
+        '400': { $ref: '#/components/responses/InvalidKillSwitchRequest' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '403': { $ref: '#/components/responses/AdminForbidden' }
+        '409': { $ref: '#/components/responses/PaygSettingsConflict' }
+        '422': { $ref: '#/components/responses/PaygWriteBodyRejected' }
+        '500': { $ref: '#/components/responses/InternalError' }
 components:
   securitySchemes:
     adminBearerAuth:
@@ -322,6 +554,12 @@ components:
       required: true
       description: APIKey 标识（UUID）
       schema: { type: string }
+    PaygPolicyIdPath:
+      name: policyId
+      in: path
+      required: true
+      description: fallback policy 标识（与 payg_fallback_policies 表 CHECK 同口径）
+      schema: { type: string, pattern: '^pol-[a-z0-9-]{1,60}$' }
   responses:
     AdminUnauthorized:
       description: 凭证缺失或未知
@@ -380,6 +618,62 @@ components:
     KeyNotFound:
       description: key 不存在、不属于该接入方或已不是 active 状态
       x-error-codes: [key_not_found]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PaygWriteBodyRejected:
+      description: |
+        PAYG 写端点请求体被拒：不是合法 JSON 对象（数组、标量、null 都拒绝；
+        settings 补丁不含任何可写字段同此），或顶层出现疑似凭据字段
+        （api[_-]key / sa[_-]json / gemini / vertex secret 形态键名）——
+        凭据只允许经部署 Secret 通道配置。
+      x-error-codes: [invalid_request_body, payg_secret_rejected]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidPaygConfirm:
+      description: 'enabled 从 false 变 true（含首次开启）但请求未携带 confirmEnable: true'
+      x-error-codes: [invalid_payg_confirm]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PaygSettingsConflict:
+      description: 设置行已被并发修改或尚未初始化而本请求携带过期版本，请重读后重试
+      x-error-codes: [payg_settings_conflict]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PaygPolicyInvalid:
+      description: |
+        fallback policy 请求体字段缺失、类型错误、含未知字段或取值非法
+        （policy_id 形态、provider 枚举、allowed_models 非空且元素合法、
+        trigger_classes 子集且去重、预算上限非负整数、alertThresholdPct 1-100、
+        modelMap 键值形态；显式 null 预算被拒绝）
+      x-error-codes: [payg_policy_invalid]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PaygPolicyNotFound:
+      description: fallback policy 不存在
+      x-error-codes: [payg_policy_not_found]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PaygPolicyConflict:
+      description: policy_id 已存在
+      x-error-codes: [payg_policy_conflict]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidKillSwitchRequest:
+      description: kill switch 请求缺 active 布尔或缺非空 reason（≤200 字符）
+      x-error-codes: [invalid_kill_switch_request]
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidPaygBudgetQuery:
+      description: 预算查询参数非法（policy_id 形态不符或 period 不是 day/month）
+      x-error-codes: [invalid_payg_budget_query]
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -528,7 +822,7 @@ components:
         audit_id: { type: string, description: bigserial，pg 返回 int8 为字符串 }
         actor: { type: string, description: 操作者标识（角色:token 摘要前8位），不含凭证本体 }
         actor_role: { type: string, description: 当前取值 admin / ops }
-        action: { type: string, description: 已知取值 caller.create、caller.update、key.create、key.revoke }
+        action: { type: string, description: '已知取值：caller.create、caller.update、key.create、key.revoke、payg_settings_updated、payg_kill_switch_set、payg_policy_created、payg_policy_updated' }
         caller_id: { type: [string, 'null'] }
         key_id: { type: [string, 'null'] }
         correlation_id: { type: [string, 'null'], description: 写操作请求的关联 ID，语义见 correlation 契约 }
@@ -542,3 +836,151 @@ components:
           description: 变更后非敏感字段快照，结构随 action 而定
           additionalProperties: true
         created_at: { type: string, format: date-time }
+    PaygSettings:
+      type: object
+      description: PAYG 全局设置线格式；version 0 与 updated_at null 表示尚未初始化（判定层按 false）
+      required: [enabled, kill_switch, active_policy_id, version, updated_by, updated_at]
+      properties:
+        enabled: { type: boolean, description: 全局兜底开关；false 时任何 caller 授权都不产生付费调用 }
+        kill_switch: { type: boolean, description: 紧急全停标志（PG 持久行；Redis 即时键 payg:kill 双轨） }
+        active_policy_id:
+          type: [string, 'null']
+          description: 登记中的全局缺省 policy；一期不参与授权判定（判定链只认 caller 绑定）
+        version: { type: integer, description: 乐观锁版本，条件更新成功自增；0=未初始化 }
+        updated_by: { type: [string, 'null'], description: 最后写操作的管理 actor（审计主体，非密钥） }
+        updated_at: { type: [string, 'null'], format: date-time, description: null 表示从未写过 }
+    UpdatePaygSettingsInput:
+      type: object
+      description: 部分更新请求体，字段为 camelCase，至少一个可写字段；未知字段 422 拒绝
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean, description: 'false→true（含首次开启）MUST 同请求携带 confirmEnable: true' }
+        killSwitch: { type: boolean }
+        activePolicyId:
+          type: [string, 'null']
+          description: 登记中的 policy 引用（形态 ^pol-[a-z0-9-]{1,60}$）；显式 null 即清空登记
+        confirmEnable: { type: boolean, description: 打开付费兜底的二次确认；仅 enabled true 且当前为 false 时强制 }
+    PaygPolicy:
+      type: object
+      description: PAYG fallback policy（授权与预算分组）线格式；响应为 snake_case
+      required:
+        [policy_id, display_name, enabled, provider, allowed_models, trigger_classes,
+         day_token_limit, month_token_limit, day_request_limit, alert_threshold_pct, model_map, created_at, updated_at]
+      properties:
+        policy_id: { type: string, pattern: '^pol-[a-z0-9-]{1,60}$' }
+        display_name: { type: string }
+        enabled: { type: boolean, description: 停用走 PATCH enabled=false（无物理删除） }
+        provider: { type: string, enum: [gemini-dev, vertex] }
+        allowed_models:
+          type: array
+          description: 可兜底的内部模型 pattern（精确名或结尾单 * 前缀）；空列表=拒绝全部
+          items: { type: string }
+        trigger_classes:
+          type: array
+          description: 允许触发兜底的失败类别；upstream_403 默认排除（条款类熔断不兜底）
+          items: { type: string, enum: [pool_exhausted, upstream_429, upstream_403, upstream_timeout] }
+        day_token_limit: { type: integer, description: 日 token 上限；0=拒绝全部（不用 0 表示无限） }
+        month_token_limit:
+          type: [integer, 'null']
+          description: 月 token 上限；一期管理 API 拒绝 NULL，缺省按 0 写入，null 仅库层语义
+        day_request_limit:
+          type: [integer, 'null']
+          description: 日请求数上限；语义同上
+        alert_threshold_pct: { type: integer, minimum: 1, maximum: 100, description: 用量比告警阈值 }
+        model_map:
+          type: object
+          description: 内部模型 pattern → Google 官方模型名（^[a-z0-9.\-]+$）显式映射；未映射模型拒绝兜底
+          additionalProperties: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreatePaygPolicyInput:
+      type: object
+      description: 创建请求体，字段为 camelCase；monthTokenLimit/dayRequestLimit 缺省按 0（=拒绝）写入
+      required: [policyId, displayName, provider, allowedModels, dayTokenLimit, alertThresholdPct]
+      additionalProperties: false
+      properties:
+        policyId: { type: string, pattern: '^pol-[a-z0-9-]{1,60}$' }
+        displayName: { type: string, minLength: 1, maxLength: 256 }
+        enabled: { type: boolean, default: false }
+        provider: { type: string, enum: [gemini-dev, vertex] }
+        allowedModels:
+          type: array
+          minItems: 1
+          items: { type: string, description: 精确模型名或以单个 * 结尾的前缀 }
+        triggerClasses:
+          type: array
+          description: 缺省为 [pool_exhausted, upstream_429, upstream_timeout]（upstream_403 默认排除）
+          items: { type: string, enum: [pool_exhausted, upstream_429, upstream_403, upstream_timeout] }
+        dayTokenLimit: { type: integer, minimum: 0 }
+        monthTokenLimit: { type: integer, minimum: 0, description: 显式 null 拒绝（一期强制填预算） }
+        dayRequestLimit: { type: integer, minimum: 0, description: 显式 null 拒绝 }
+        alertThresholdPct: { type: integer, minimum: 1, maximum: 100 }
+        modelMap:
+          type: object
+          description: '键为内部 pattern，值为 Google 官方模型名（^[a-z0-9.\-]+$）；缺省 {}'
+          additionalProperties: { type: string }
+    UpdatePaygPolicyInput:
+      type: object
+      description: 部分更新请求体，字段为 camelCase，至少一个；policyId 不可改（传入即 400）
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        displayName: { type: string, minLength: 1, maxLength: 256 }
+        enabled: { type: boolean }
+        provider: { type: string, enum: [gemini-dev, vertex] }
+        allowedModels:
+          type: array
+          minItems: 1
+          items: { type: string }
+        triggerClasses:
+          type: array
+          items: { type: string, enum: [pool_exhausted, upstream_429, upstream_403, upstream_timeout] }
+        dayTokenLimit: { type: integer, minimum: 0 }
+        monthTokenLimit: { type: integer, minimum: 0, description: 显式 null 拒绝 }
+        dayRequestLimit: { type: integer, minimum: 0, description: 显式 null 拒绝 }
+        alertThresholdPct: { type: integer, minimum: 1, maximum: 100 }
+        modelMap:
+          type: object
+          additionalProperties: { type: string }
+    PaygBudgetUsage:
+      type: object
+      description: 预算窗口用量（Redis 计数）+ 从 policy 读出的上限与用量比
+      required: [policy_id, period, used_tokens, reserved_tokens, requests, window_key, resets_at, token_limit, usage_ratio, request_limit, request_usage_ratio]
+      properties:
+        policy_id: { type: string }
+        period: { type: string, enum: [day, month] }
+        used_tokens: { type: integer, description: 本窗口已结算 token }
+        reserved_tokens: { type: integer, description: 本窗口在途预留 token（预留-结算原子记账） }
+        requests: { type: integer, description: 本窗口兜底请求数 }
+        window_key: { type: string, description: UTC 窗口键名段（day=YYYY-MM-DD，month=YYYY-MM） }
+        resets_at: { type: string, format: date-time, description: 窗口重置时刻（UTC 次日/次月 00:00） }
+        token_limit:
+          type: [integer, 'null']
+          description: token 上限（day→day_token_limit，month→month_token_limit）；null=不限
+        usage_ratio:
+          type: [number, 'null']
+          description: (used+reserved)/token_limit；上限 null 或 0 时为 null
+        request_limit:
+          type: [integer, 'null']
+          description: 请求数上限（仅 day 窗口取 day_request_limit；month 恒 null）
+        request_usage_ratio:
+          type: [number, 'null']
+          description: requests/request_limit；上限 null 或 0 时为 null
+    KillSwitchInput:
+      type: object
+      description: kill switch 请求体，字段为 camelCase；未知字段 422 拒绝
+      required: [active, reason]
+      additionalProperties: false
+      properties:
+        active: { type: boolean, description: true=全停（Redis SET payg:kill），false=解除（DEL） }
+        reason: { type: string, minLength: 1, maxLength: 200, description: 管理员输入的说明文字（非密钥），进入审计 }
+    PaygKillSwitchState:
+      type: object
+      description: 设置后的 kill switch 状态
+      required: [active, reason, kill_switch, version]
+      properties:
+        active: { type: boolean, description: 本次请求设置的目标状态 }
+        reason: { type: string, description: 本次请求携带的说明文字 }
+        kill_switch: { type: boolean, description: 设置后的 PG 持久行 kill_switch }
+        version: { type: integer, description: 设置后的设置行版本 }

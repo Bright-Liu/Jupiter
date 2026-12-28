@@ -6,14 +6,15 @@ import { parse } from 'yaml';
 import { ERROR_CODE_CATALOG } from '../src/error-codes.js';
 
 /**
- * 管理 API OpenAPI 与 seat-router 实际注册管理路由的一致性校验（Task 2.6）。
+ * 管理 API OpenAPI 与 seat-router 实际注册管理路由的一致性校验（Task 2.6，
+ * add-payg-fallback-guard 任务 3.7 扩展到 payg 路由）。
  *
  * 只把 `services/seat-router/src/` 当作文本读取解析，不 import 其代码，
  * 因此本包依赖列表不包含 services/ 下任何包（spec「独立编译」场景）。
  * seat-router 管理路由变更会在这里直接暴露为失败，提示同步更新 OpenAPI。
  *
  * 比对方向：
- * - 路由 → OpenAPI：routes.ts 里每个 /admin/ 前缀注册都必须有文档条目（无未文档化路由）；
+ * - 路由 → OpenAPI：管理路由源文件里每个 /admin/ 前缀注册都必须有文档条目（无未文档化路由）；
  * - OpenAPI → 路由：文档里每个路径×方法都必须有实际注册（无已下线路由）；
  * - 错误码：各响应 x-error-codes 与路由层可触达错误码双向比对，
  *   目录内平台码（internal_error）的 HTTP 状态以错误码目录为准。
@@ -25,10 +26,14 @@ const OPENAPI_PATH = fileURLToPath(new URL('../openapi/admin-api.yaml', import.m
 /** 管理面错误码的抛出点：路由层、鉴权、领域服务与输入校验。 */
 const ADMIN_SOURCE_FILES = [
   'admin/routes.ts',
+  'admin/payg-routes.ts',
   'auth/admin-auth.ts',
   'callers/service.ts',
   'callers/validation.ts',
 ] as const;
+
+/** 路由注册清单的解析来源：基础管理路由 + PAYG 管理路由（admin/payg-routes.ts）。 */
+const REGISTRATION_SOURCE_FILES = ['admin/routes.ts', 'admin/payg-routes.ts'] as const;
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
 
@@ -37,8 +42,8 @@ function fastifyPathToOpenApi(path: string): string {
   return path.replace(/:([A-Za-z0-9_]+)/g, '{$1}');
 }
 
-/** 从 routes.ts 文本解析 `app.<method>('<path>'` 注册清单，只取 /admin/ 前缀。 */
-function parseRegisteredAdminRoutes(source: string): Map<string, Set<Method>> {
+/** 从单个管理路由源文件文本解析 `app.<method>('<path>'` 注册清单，只取 /admin/ 前缀。 */
+function parseRegisteredAdminRoutes(source: string, file: string): Map<string, Set<Method>> {
   const routes = new Map<string, Set<Method>>();
   for (const match of source.matchAll(/\bapp\.(get|post|put|patch|delete)\(\s*'([^']+)'/g)) {
     const method = match[1] as Method;
@@ -50,9 +55,23 @@ function parseRegisteredAdminRoutes(source: string): Map<string, Set<Method>> {
     routes.set(path, methods);
   }
   if (routes.size === 0) {
-    throw new Error('routes.ts 未解析到任何 /admin/ 路由注册，解析器与实现脱节');
+    throw new Error(`${file} 未解析到任何 /admin/ 路由注册，解析器与实现脱节`);
   }
   return routes;
+}
+
+/** 跨全部注册源文件合并注册清单（admin/routes.ts 与 admin/payg-routes.ts 各自非空守卫）。 */
+function parseAllRegisteredAdminRoutes(): Map<string, Set<Method>> {
+  const merged = new Map<string, Set<Method>>();
+  for (const file of REGISTRATION_SOURCE_FILES) {
+    const routes = parseRegisteredAdminRoutes(readFileSync(`${SEAT_ROUTER_SRC}${file}`, 'utf8'), file);
+    for (const [path, methods] of routes) {
+      const existing = merged.get(path) ?? new Set<Method>();
+      for (const method of methods) existing.add(method);
+      merged.set(path, existing);
+    }
+  }
+  return merged;
 }
 
 /** 从 OpenAPI paths 解析 路径 → 方法集合。 */
@@ -120,7 +139,7 @@ function parseDocumentedErrorCodes(doc: {
 const openapiDoc = parse(readFileSync(OPENAPI_PATH, 'utf8')) as Parameters<typeof parseOpenApiRoutes>[0] & {
   components?: object;
 };
-const registered = parseRegisteredAdminRoutes(readFileSync(`${SEAT_ROUTER_SRC}admin/routes.ts`, 'utf8'));
+const registered = parseAllRegisteredAdminRoutes();
 const documented = parseOpenApiRoutes(openapiDoc);
 
 const adminSources = new Map<string, string>(
@@ -142,9 +161,9 @@ describe('OpenAPI 路径清单与 seat-router 管理路由一致性', () => {
 
   it('OpenAPI 里每个路径×方法都有实际注册（无已下线路由）', () => {
     for (const [path, methods] of documented) {
-      expect(registered.has(path), `OpenAPI 中的 ${path} 未在 routes.ts 注册`).toBe(true);
+      expect(registered.has(path), `OpenAPI 中的 ${path} 未在管理路由源文件注册`).toBe(true);
       for (const method of methods) {
-        expect(registered.get(path)?.has(method), `${method.toUpperCase()} ${path} 未在 routes.ts 注册`).toBe(true);
+        expect(registered.get(path)?.has(method), `${method.toUpperCase()} ${path} 未在管理路由源文件注册`).toBe(true);
       }
     }
   });

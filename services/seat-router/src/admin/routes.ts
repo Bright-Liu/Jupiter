@@ -93,8 +93,11 @@ function parseJsonObjectBody(request: FastifyRequest): Record<string, unknown> {
   return parsed.data;
 }
 
-/** preHandler 已保证身份存在；缺失属装配错误，按 500 内部错误处理。 */
-function adminPrincipal(request: FastifyRequest): AdminActor {
+/**
+ * preHandler 已保证身份存在；缺失属装配错误，按 500 内部错误处理。
+ * 导出给同层 payg-routes.ts 复用（add-payg-fallback-guard 任务 3.3：审计助手单一出处，避免三处漂移）。
+ */
+export function adminPrincipal(request: FastifyRequest): AdminActor {
   const principal: AdminPrincipal | undefined = request.adminPrincipal;
   if (!principal) {
     throw new AppError('admin authentication missing', { code: 'internal_error', statusCode: 500 });
@@ -106,8 +109,9 @@ function adminPrincipal(request: FastifyRequest): AdminActor {
  * 审计维度上下文：correlationId 来自 Task 1 的关联 ID 钩子；sourceIp 用 Task 5 的
  * resolveSourceIp 解析——对端在可信代理网段内才采信 X-Forwarded-For，否则按直连对端地址
  * （spec「伪造转发头」：直连调用方不能借转发头伪造来源；直连场景行为与一期一致）。
+ * 导出给同层 payg-routes.ts 复用（add-payg-fallback-guard 任务 3.3）。
  */
-function auditContext(request: FastifyRequest, trustedProxyCidrs: readonly string[]): AuditContext {
+export function auditContext(request: FastifyRequest, trustedProxyCidrs: readonly string[]): AuditContext {
   return {
     sourceIp: resolveSourceIp(request.ip, request.headers['x-forwarded-for'], trustedProxyCidrs),
     correlationId: request.correlationId,
