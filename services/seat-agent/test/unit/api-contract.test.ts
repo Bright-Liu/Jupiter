@@ -631,3 +631,35 @@ describe('认证边界（token 已配置）', () => {
     await server.close();
   });
 });
+
+// add-multimodal-image-input tasks 2.8：多图 messages 转发保形——parts 与顺序
+// 原样到达上游（JSON.stringify 转发不丢字段）；bodyLimit 8 MiB 已在 server 固定。
+test('2.8 多图透传：parts 与顺序原样到达上游，关联字段剥离不变', async () => {
+  const upstream = await startStubUpstream('json');
+  const stub = makeStub('agy-mm', 'ready', 0, upstream.port);
+  const server = createServer(new InstanceRegistry([stub]), {});
+  const base = await listen(server);
+  try {
+    const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const userContent = [
+      { type: 'text', text: 'look' },
+      { type: 'image_url', image_url: `data:image/png;base64,${PNG}` },
+      { type: 'text', text: 'and' },
+      { type: 'image_url', image_url: { url: `data:image/png;base64,${PNG}` } },
+    ];
+    const res = await fetch(`${base}/v1/identities/agy-mm/rounds`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(roundBody({ messages: [{ role: 'user', content: userContent }] })),
+    });
+    expect(res.status).toBe(200);
+    const forwarded = JSON.parse(upstream.seen.body) as {
+      messages: Array<{ role: string; content: unknown }>;
+    };
+    expect(forwarded.messages).toHaveLength(1);
+    expect(forwarded.messages[0]!.content).toEqual(userContent);
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});

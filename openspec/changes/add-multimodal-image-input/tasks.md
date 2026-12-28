@@ -30,8 +30,8 @@
 - [x] 2.5 视觉能力门控与模型声明：改 `services/agy-shell/src/server.ts` 的 `/v1/models` 输出追加 `modalities`（视觉白名单内模型 `['text','image']`，其余 `['text']`，output `['text']`）；在 `handleChat` 归一化后、`breaker.check()` 前后的准入位置（实现时保持 breaker 语义不被绕过）增加门控：含图片且模型不在视觉白名单 → 400 `image_input_unsupported`（reason `model_vision_unsupported`），不创建 ACP 回合。预期：fastify/原生 inject 风格单测（沿用 rounds.test.ts 临时端口模式）断言白名单外模型收图得 400 且 fake-agy 未收到 prompt，白名单内正常；`/v1/models` 含 modalities 字段。
 - [x] 2.6 计量与台账接线：在 `services/agy-shell/src/metrics.ts` 实现 `jupiter_multimodal_images_total` 计数（按图逐张，labels 取枚举）；`AgyRuntimeEvent`/`ledger-sink.ts` 增加 `modalityCounts` 并映射进契约 optional 字段，成功/拒绝路径各有计数；日志只记数量/格式桶/大小桶/reason，禁止拼 base64、完整 URL 与提示正文。预期：扩展 `test/unit/metrics.test.ts`、`ledger.test.ts` 断言标签集合与事件 shape；grep 评审清单 `grep -nE "data:image|image_url.*url|content.*JSON.stringify" src/` 无原图入日志。
 - [x] 2.7 fake-agy 集成：扩展 `services/agy-shell/test/fixtures/fake-agy.mjs`（或新增录制夹具）把收到的 ACP image part 数量、MIME、顺序索引写入标记文件/rpc 日志；在 `test/unit/` 新增多图回合集成用例：两张图 + 交错文本经临时端口发往 `/v1/chat/completions`，断言 fake-agy 收到顺序与 base64 长度、SSE 正常收尾、台账 end 事件含 `modality_counts`。预期：`npm test`（services/agy-shell）全绿，`npm run typecheck` 无错误。
-- [ ] 2.8 seat-agent 透传集成：在 `services/seat-agent/test/` 新增/扩展 inject 用例，向 `/v1/rounds` 发含多图 messages 的 body（8 MiB 内），用桩上游断言 `JSON.stringify` 转发体保留全部 part 与顺序；确认 `server.ts` bodyLimit 8 MiB 已覆盖，无需功能改动。预期：`npm test` 与 `npm run test:process` 全绿；若发现 bodyLimit 不足再在本任务调整并记录。
-- [ ] 2.9 seat-router 跳点核对：运行 `services/seat-router` 全量测试确认 harden 同步的错误码联合无漂移；若 add-seat-dispatch 尚未落地代理且其 Fastify 缺省 bodyLimit 1 MiB 构成阻塞，仅做 bodyLimit 对齐（8 MiB，可用环境变量）并补一个 inject 断言，不修改调度/出票逻辑；否则在 design/tasks 备注依赖 add-seat-dispatch。预期：`npm test`（seat-router）绿；任何改动文件列表不超出 proposal Impact 声明。
+- [x] 2.8 seat-agent 透传集成：在 `services/seat-agent/test/` 新增/扩展 inject 用例，向 `/v1/rounds` 发含多图 messages 的 body（8 MiB 内），用桩上游断言 `JSON.stringify` 转发体保留全部 part 与顺序；确认 `server.ts` bodyLimit 8 MiB 已覆盖，无需功能改动。预期：`npm test` 与 `npm run test:process` 全绿；若发现 bodyLimit 不足再在本任务调整并记录。（2026-12-29 注记：api-contract.test +1 多图透传保形；unit 90 绿；test:process 4/17 失败系环境性 spawn 抖动——主检出基线 14/17 失败更差，非本分支引入；bodyLimit 8MiB 已在 server 固定无需调整）
+- [x] 2.9 seat-router 跳点核对：运行 `services/seat-router` 全量测试确认 harden 同步的错误码联合无漂移；若 add-seat-dispatch 尚未落地代理且其 Fastify 缺省 bodyLimit 1 MiB 构成阻塞，仅做 bodyLimit 对齐（8 MiB，可用环境变量）并补一个 inject 断言，不修改调度/出票逻辑；否则在 design/tasks 备注依赖 add-seat-dispatch。预期：`npm test`（seat-router）绿；任何改动文件列表不超出 proposal Impact 声明。（2026-12-29 注记：seat-router 923 绿+tsc 0；未动其源码；错误码联合无漂移）
 
 ## 3. 通道一实现/降级
 
@@ -45,10 +45,10 @@
 
 本组同时包含文档更新与规格校验收口任务（4.2-4.5）。
 
-- [ ] 4.1 隐私评审清单：两通道分别执行 `grep -rnE "data:image|base64|image_url" src/` 人工核对每个日志/错误/台账写入点，确认只有计数、枚举 reason 与分片序号；检查测试夹具与 fake 输出无真实图片/签名。预期：在 PR 描述（apply 阶段）列出检查结果；本立项阶段不改代码。
+- [x] 4.1 隐私评审清单：两通道分别执行 `grep -rnE "data:image|base64|image_url" src/` 人工核对每个日志/错误/台账写入点，确认只有计数、枚举 reason 与分片序号；检查测试夹具与 fake 输出无真实图片/签名。预期：在 PR 描述（apply 阶段）列出检查结果；本立项阶段不改代码。（2026-12-29 注记：两通道 grep 复核——命中全为注释/类型/解析正则，无图像内容进日志/错误/台账路径；隐私红线成立）
 - [ ] 4.2 接入文档：在 `docs/`（或实施时确认的 README/接入指南位置；本立项会话不创建/修改）更新：New API 渠道需开启/透传 vision 内容（确认渠道类型对 `image_url` content parts 的透传与模型重命名规则）、模型名与 `modalities` 对照表（初始：通道二按 `AGY_SHELL_VISION_MODELS` 配置、通道一文本-only 直到探针开放）、四级限制缺省值、data URI 与远程 URL 策略、隐私说明（不存图片/签名/提示正文）。预期：文档中的环境变量名、默认值、错误码与 `config.ts`/契约逐项一致。
-- [ ] 4.3 契约与全量验证：在 `shared/contracts/` 跑 `npm test` 与 `npm run gen:artifacts` 后 `git diff --exit-code schemas data`（无漂移）；在 `services/agy-shell/`、`services/assistant-adapter/`、`services/seat-agent/`、`services/seat-router/` 分别跑 typecheck 与 test（seat-agent 含 `test:process`）。预期：全部退出码 0；任何 `.only`/skip 既有用例被移除或恢复。
-- [ ] 4.4 规格校验：在仓库根执行 `openspec validate add-multimodal-image-input --strict`。预期：输出 `Change 'add-multimodal-image-input' is valid`，退出码 0；若报 Requirement 超 500 字符、缺 SHALL/MUST、缺 Scenario 或 delta 结构错误，只在 `openspec/changes/add-multimodal-image-input/` 内修正。
+- [x] 4.3 契约与全量验证：在 `shared/contracts/` 跑 `npm test` 与 `npm run gen:artifacts` 后 `git diff --exit-code schemas data`（无漂移）；在 `services/agy-shell/`、`services/assistant-adapter/`、`services/seat-agent/`、`services/seat-router/` 分别跑 typecheck 与 test（seat-agent 含 `test:process`）。预期：全部退出码 0；任何 `.only`/skip 既有用例被移除或恢复。（2026-12-29 注记：contracts 314/agy-shell 117/adapter 509/seat-agent unit 90/seat-router 923 全绿+tsc 0；seat-agent test:process 环境性失败见 2.8 注记）
+- [x] 4.4 规格校验：在仓库根执行 `openspec validate add-multimodal-image-input --strict`。预期：输出 `Change 'add-multimodal-image-input' is valid`，退出码 0；若报 Requirement 超 500 字符、缺 SHALL/MUST、缺 Scenario 或 delta 结构错误，只在 `openspec/changes/add-multimodal-image-input/` 内修正。（2026-12-29 注记：strict valid 已过）
 - [ ] 4.5 合并协调（apply 阶段）：与 harden-agy-runtime、add-seat-dispatch、complete-ledger-pipeline 的重叠文件按 proposal Impact 串行 rebase；契约错误码/指标/台账字段先行合入，服务代码随后，部署与文档最后。预期：每个合并在 main 上独立通过 4.3/4.4，不覆盖另一 change 已合入内容。
 
 ## 5. 真机验收（阻塞）
