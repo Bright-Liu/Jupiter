@@ -1,0 +1,41 @@
+# Tasks
+
+> 合并纪律：本 change 与 add-seat-pool-scheduling、add-capacity-control 同占 `services/seat-router/`，MUST 串行合并。本地验证只跑单测与 fake 集成（fastify inject）；真实 Redis/PG 集成、双副本与 migrate 统一后移九江真机（沿用既有约定）。
+
+## 1. 真实 SeatAgentClient
+
+- [ ] 1.1 端口扩展：`SeatDispatchRequest` 增加 `messages`、`stream`、`sessionKey`，`SeatDispatchResult` 成功分支增加内容回程（流式句柄或 JSON 体），FakeSeatAgent 同步适配；预期单测全绿。
+- [ ] 1.2 实现 HTTP 客户端（undici）：`POST /v1/identities/:identityId/rounds`（体按 design D2 白名单映射）、Bearer 服务令牌、cancel 调 `POST /v1/rounds/:roundId/cancel`、回合超时上限与 AbortSignal 透传；预期 mock fetch 单测覆盖成功/上游 5xx/401/超时/取消五类结果。
+
+## 2. 推理路由接线与错误映射
+
+- [ ] 2.1 `/v1/chat/completions` 替换 501 占位：准入 → DispatchService → 真实客户端 → 内容回程（流式 SSE 直通与非流式 JSON 分叉），`X-Request-Id` 关联头保持；`/v1/responses`、`/v1/messages` 维持 501。预期 fastify inject + FakeSeatAgent 集成测试覆盖流式/非流式/占位三路径。
+- [ ] 2.2 FaultHandler/classifier 接入运行链路：outcome → 错误码/状态映射（无候选 503 `identity_unavailable`、上游 5xx/超时/不可达对应 5xx、401 令牌错误为不可重试），断言上游失败不改写粘滞绑定。预期单测与集成测试通过。
+- [ ] 2.3 `config.ts` 新增 `SEAT_AGENT_URL`（默认 Service DNS）与 `SEAT_AGENT_SERVICE_TOKEN`（Secret 注入）并接入装配；预期 config 校验单测通过，令牌不落日志。
+
+## 3. 部署物更新
+
+- [ ] 3.1 `deploy/k8s/seat-agent.yaml` 补 ClusterIP Service（8790，标签选择器对齐 Deployment）；预期 YAML 语法校验通过且 README 冒烟节改用 Service DNS。
+- [ ] 3.2 `deploy/k8s/seat-router.yaml` 增加 `SEAT_AGENT_URL` 与 `SEAT_AGENT_SERVICE_TOKEN`（Secret keyRef）；README 占位符清单补两字段及取值来源。预期逐项对照模板无遗漏。
+- [ ] 3.3 README 补 seat-agent 上线章节：池节点主机前置（`/data/identities` uid 1000 0700、`/opt/agy` 发布物与收据）、身份目录 agy 授权态灌入步骤、部署顺序插位、通道二真实回合冒烟步骤。预期按章节空走字段替换无缺漏。
+
+## 4. 镜像与集群上线（外部依赖：九江现场）
+
+- [ ] 4.1 `deploy/scripts/buildx-push.sh` 构建并推送 seat-agent、agy-shell、seat-router 三镜像（git-sha tag）。预期 Harbor 可拉取同 tag 三镜像。
+- [ ] 4.2 BLOCKED-ON-现场：池节点主机前置就位（目录属主与权限、agy 发布物），身份凭据由用户提供并灌入身份目录。预期节点侧 `agy` 可执行且收据版本与 version-pin 校验一致。
+- [ ] 4.3 应用 seat-agent Secret（实值）+ Deployment + Service。预期 Pod ready、`/healthz` 200、运行树灌入成功（agy-shell 探活 200）。
+- [ ] 4.4 seat-router 滚动更新（携带新配置）。预期 rollout 完成且启动日志无配置错误。
+- [ ] 4.5 注册最小身份池：`POST /admin/v1/identities` 登记 ≥1 身份并触发 seat-agent start。预期管理 API 返回身份记录、`/healthz` healthy ≥ 1、身份状态 ready。
+
+## 5. 验收与文档收口
+
+- [ ] 5.1 九江冒烟：集群内直调 `/v1/chat/completions` 完成真实回合（非流式与流式各一次，烧额度前经用户确认）。预期两次均返回真实模型内容而非 501。
+- [ ] 5.2 BLOCKED-ON-5.1：New API 渠道「璇坐席」测试。预期渠道测试返回成功，New API 侧 `request_id` 与 seat-router 侧 `correlation_id` 逐字一致。
+- [ ] 5.3 真机抽验取消路径：中断一次流式回合。预期 seat-agent 日志回合终止、并发租约计数回落、粘滞绑定不变。
+- [ ] 5.4 验证报告回填本 change：逐任务预期/实际/结论、e6 判据演进注记（501 历史判据保留）、未实测项状态更新（运行树灌入与真实 agy 链路首次实测结论）。预期报告落盘且 README 验证状态节同步。
+- [ ] 5.5 `openspec validate add-seat-dispatch --strict` 通过；本地 `scripts/verify-all.sh` 全绿（单测与类型检查）。
+
+## Workflow follow-up
+
+- 合并执行串行纪律：确认 add-seat-pool-scheduling 与 add-capacity-control 无在途 seat-router 改动后按 worktree 流程合并。
+- 归档走 openspec-archive-change，规格合入 `openspec/specs/seat-dispatch/` 与 k8s-deployment。
