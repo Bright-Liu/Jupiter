@@ -12,8 +12,8 @@
 #   其 npm ci 必须在 contracts 构建之后；本脚本先构建后逐包验证，该条件天然满足。
 # - npm 默认 registry（npmmirror）不实现 npm audit 接口，audit 必须显式
 #   --registry=https://registry.npmjs.org/。
-# - services/seat-ledger 尚无单元测试，其 vitest.config.ts 配置了 passWithNoTests，
-#   npm test 绿灯属预期。
+# - services/seat-ledger 的 unit 用例为合并闸门（complete-ledger-pipeline 4.5/4.6）：
+#   vitest 无 passWithNoTests，test/unit 缺失或全空时 npm test 直接失败。
 
 set -euo pipefail
 
@@ -68,7 +68,7 @@ done
 #   （admission、contracts、console 没有独立 package-lock.json，目录内 npm ci 会直接报错）。
 # - services/* 不在 workspaces：每包先独立 npm ci。
 # - agy-shell 排在 contracts 构建之后，满足其 file: 依赖对 dist 的要求。
-# - seat-ledger 的 npm test 因 passWithNoTests 绿灯属预期（暂无单元测试）。
+# - seat-ledger 的 npm test 是 unit 用例闸门：缺失即失败（不再空跑报绿）。
 PKGS=(
   shared/admission
   shared/contracts
