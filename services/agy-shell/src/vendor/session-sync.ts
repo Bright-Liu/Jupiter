@@ -1,5 +1,8 @@
 // Vendor 来源：dsh-agy-native @ a93fb2b，经 pocs/03-agy-shell 迁入本服务。
-// 本 change 内的修改清单：（当前为空，文件保持 POC 原样）。
+// 本 change（harden-agy-runtime）内的修改清单：
+// - 2026-12-28（#21）：buildIncrementalPromptParts 的工具结果回灌改走
+//   vendor/tool-result-escape.ts 的 wrapToolResultText（属性转义 + 正文转义），使工具
+//   输出无法伪造 </tool_result> 闭合或 harness 指令标签；其余逻辑保持 POC 原样。
 import crypto from 'node:crypto';
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type {
@@ -14,6 +17,7 @@ import type {
   AgyReplayMetadata,
   McpToolResultContentItem,
 } from './types.js';
+import { wrapToolResultText } from './tool-result-escape.js';
 
 export type ImageBytesLoader = (
   ref: ImageAttachmentRef,
@@ -503,9 +507,10 @@ export async function buildIncrementalPromptParts(opts: {
     if (msg.role === 'tool') {
       const toolMsg = msg as ToolResultMessage;
       const out = blocksToPlainText(toolMsg.content);
+      // #21 防注入：属性与正文统一经 wrapToolResultText 转义，工具输出只能作为数据存在。
       appendTextPart(
         parts,
-        `<tool_result id="${toolMsg.toolCallId}" status="${toolMsg.isError ? 'error' : 'ok'}">\n${out}\n</tool_result>`,
+        wrapToolResultText(String(toolMsg.toolCallId ?? ''), toolMsg.isError ? 'error' : 'ok', out),
       );
     }
   }

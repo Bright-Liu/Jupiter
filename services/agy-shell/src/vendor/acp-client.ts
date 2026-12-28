@@ -1,5 +1,11 @@
 // Vendor 来源：dsh-agy-native @ a93fb2b，经 pocs/03-agy-shell 迁入本服务。
-// 本 change 内的修改清单：（当前为空，文件保持 POC 原样）。
+// 本 change（harden-agy-runtime）内的修改清单：
+// - 2026-12-28（#19）：#writeJsonRpc 改为不抛出的写入容错边界——序列化（循环引用等）
+//   与 stdin 写入（管道破裂/已销毁）异常统一归类为传输失败并走既有 #handleFatalClose
+//   （pending RPC 全量 reject），四个调用点（#rpc 请求帧、cancelPrompt、session/
+//   request_permission 响应、未支持方法错误响应）全部经该边界；cancelPrompt 原有的
+//   局部 try/catch 因此移除。修复 stdout data 回调内的响应写在管道死亡时把异常变成
+//   EventEmitter 回调未捕获抛出、击穿 agy-shell 进程的缺陷。其余逻辑保持 POC 原样。
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -384,14 +390,11 @@ export class AcpWorkerClient {
   /** Request graceful cancellation of an in-flight `session/prompt` turn. */
   cancelPrompt(sessionId: string): void {
     if (!this.alive) return;
-    try {
-      this.#writeJsonRpc({
-        method: 'session/cancel',
-        params: { sessionId },
-      });
-    } catch {
-      // Ignore write failure on dying stream
-    }
+    // #19：写失败由 #writeJsonRpc 边界归类为传输失败（fatal close），不再本地吞异常。
+    this.#writeJsonRpc({
+      method: 'session/cancel',
+      params: { sessionId },
+    });
   }
 
   async closeSession(sessionId: string): Promise<void> {
@@ -581,11 +584,33 @@ export class AcpWorkerClient {
     });
   }
 
+  /**
+   * #19 写入容错边界（不抛出）：出站帧序列化失败（循环引用等）与 stdin 写入失败
+   * （管道破裂、进程退出后已销毁、已 closed）统一归类为传输失败，走既有
+   * #handleFatalClose——会话端点 dispose、全部 pending RPC 以同一传输错误 reject。
+   * 四个调用点（#rpc 请求帧、cancelPrompt、request_permission 响应、未支持方法错误
+   * 响应）全部经此边界，写异常不再从 stdout data 回调击穿为未捕获异常。
+   */
   #writeJsonRpc(payload: Record<string, unknown>): void {
-    if (!this.#proc || this.#closed) {
-      throw this.#closeError ?? new Error('dsh-agy-native: cannot write to closed worker');
+    let line: string;
+    try {
+      line = JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n';
+    } catch (err) {
+      this.#handleFatalClose(
+        new Error(`Antigravity JSON-RPC serialization failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+      return;
     }
-    this.#proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
+    try {
+      if (!this.#proc || this.#closed) {
+        throw this.#closeError ?? new Error('dsh-agy-native: cannot write to closed worker');
+      }
+      this.#proc.stdin.write(line);
+    } catch (err) {
+      this.#handleFatalClose(
+        new Error(`Antigravity JSON-RPC write failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    }
   }
 
   #handleFatalClose(error: Error): void {

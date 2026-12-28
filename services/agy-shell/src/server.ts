@@ -12,9 +12,13 @@
  * 观测面（tasks.md 2.3 / Task 6）：回合登记发 start、终态收敛发 end 事件给 server.sinks
  * （默认日志 sink persisted:false，测试可再注入内存 sink）；运行指标在 finishRound 与
  * cancel 路由计数/观测，GET /internal/metrics 输出快照；/healthz 携带身份、在途回合数、
- * 最近活动时刻、用量缺失计数与台账未落库标记。
+ * 最近活动时刻、用量缺失计数与台账未落库标记；harden-agy-runtime #18 起 ok 反映熔断
+ * （HTTP 恒 200），#20 起图像输入仅接受白名单 data URI（其余 400 image_input_unsupported），
+ * #22 起挂起工具回合有独立 TTL，#24 起轨迹库按保留期清理。
  */
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { attemptIdSchema, correlationIdSchema } from '@jupiter/contracts';
@@ -35,13 +39,17 @@ import {
 } from './round-registry.js';
 import { normalizeUsage, type NormalizedUsage } from './usage.js';
 import type { ShellConfig } from './shell-config.js';
+import { cleanupExpiredTrajectoryFiles } from './vendor/trajectory-retention.js';
+import type { ImageBytesLoader } from './vendor/session-sync.js';
 import {
   buildGenerateOptions,
   collectTurn,
   deriveSessionKey,
   streamTurnAsSse,
   buildAssistantMessage,
+  validateImageInputs,
   type ChatCompletionRequest,
+  type ImageByteStore,
   type SessionStore,
   type TurnResult,
 } from './openai-translate.js';
@@ -102,15 +110,39 @@ function ledgerErrorClass(reason: RoundEndReason, err?: unknown): string | null 
 
 export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   const log = createLogger();
+  // #17 模型目录缓存身份隔离：identityRoot 存在时派生每身份缓存目录
+  // `<identityRoot>/cache/model-catalog/`，消除同 Pod 多身份共享 ~/.dsh/cache 串目录
+  // （design D5：不用 checkAgyStateDirectory——其落盘路径与 --gemini-dir 的真实关系
+  // 未经真机验证）。目录创建失败只降级（catalog 写缓存本就是尽力而为），服务照常启动。
+  let catalogCacheDir: string | undefined;
+  if (cfg.identityRoot !== undefined) {
+    catalogCacheDir = path.join(cfg.identityRoot, 'cache', 'model-catalog');
+    try {
+      fs.mkdirSync(catalogCacheDir, { recursive: true });
+    } catch (err) {
+      log.warn('model_catalog_cache_dir_unavailable', {
+        dir: catalogCacheDir,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
   const catalog = new AgyModelCatalog({
-    cacheDir: undefined,
+    ...(catalogCacheDir !== undefined ? { cacheDir: catalogCacheDir } : {}),
     getMaxContextWindow: () => cfg.agy.maxContextWindow,
   });
   const mcpBridge = new LoopbackMcpBridge();
+  // #20 图像字节装载：openai-translate 合成的附件引用按 attachmentId 解析 base64；
+  // #22 TTL 到期回调接线为 MCP 超时指标 +1。
+  const imageBytesById: ImageByteStore = new Map();
+  const loadImage: ImageBytesLoader = async (ref) => imageBytesById.get(ref.attachmentId);
   const pool = new AgyWorkerPool({
     getConfig: () => cfg.agy,
     mcpBridge,
     catalog,
+    loadImage,
+    onToolPendingTimeout: () => {
+      metrics.counter('jupiter_agy_mcp_timeouts_total');
+    },
   });
   const breaker = new ChannelBreaker(cfg.breaker);
   const sessions: SessionStore = new Map();
@@ -173,6 +205,14 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     }
     if (!parsed || typeof parsed.model !== 'string' || !Array.isArray(parsed.messages)) {
       openAiError(res, 400, 'invalid_request', 'model and messages are required');
+      return;
+    }
+
+    // #20 图像输入白名单校验：非法形态（远程 URL/缺失/非白名单 MIME/空 data）在回合
+    // 登记前返回 400 image_input_unsupported，不静默丢弃、不发起 ACP 回合。
+    const imageError = validateImageInputs(parsed);
+    if (imageError !== null) {
+      openAiError(res, 400, 'image_input_unsupported', imageError.message);
       return;
     }
 
@@ -319,7 +359,7 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       });
     };
 
-    const options = buildGenerateOptions(parsed, sessionKey, sessions, abort.signal);
+    const options = buildGenerateOptions(parsed, sessionKey, sessions, abort.signal, imageBytesById);
     const result: TurnResult = { assistantBlocks: [] };
 
     /** 回合失败响应：本地终止决策（超时/取消）优先，其余按 mapUpstreamError 分类映射；
@@ -464,12 +504,24 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     void (async () => {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname === '/healthz') {
-        // Task 6 观测面：seat-agent 健康聚合消费 identity/在途回合/最近活动/用量缺失；
-        // persisted:false 是台账未落库事实（事件仅进程内 sink 与日志）。
+        // Task 6 观测面 + harden-agy-runtime #18：ok 反映熔断状态（冻结或冷却未到期为
+        // false），HTTP 恒 200——熔断是单身份上游能力问题，不是进程死亡，不得让 k8s
+        // 摘流/重启误伤其余身份（design D1）。seat-agent 周期消费 ok/degraded_reason；
+        // 旧版 seat-agent 不读这些字段，行为不变（ShellHealth.ok 本就可选）。
         const usageMissingTotal = metrics.snapshot().find((m) => m.name === 'jupiter_agy_usage_missing_total')?.value ?? 0;
+        const breakerSnapshot = breaker.snapshot();
+        const now = Date.now();
+        const ok = !breakerSnapshot.frozen && now >= breakerSnapshot.cooldownUntil;
+        const degradedReason = breakerSnapshot.frozen
+          ? 'channel_frozen'
+          : now < breakerSnapshot.cooldownUntil
+            ? 'identity_cooldown'
+            : undefined;
         const body = JSON.stringify({
-          ok: true,
-          breaker: breaker.snapshot(),
+          ok,
+          status: ok ? 'ok' : 'degraded',
+          ...(degradedReason !== undefined ? { degraded_reason: degradedReason } : {}),
+          breaker: breakerSnapshot,
           turns: usageLedger.length,
           identity_id: cfg.identityId ?? null,
           active_rounds: registry.snapshot().length,
@@ -549,6 +601,43 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     server.listen(cfg.port, '127.0.0.1', () => resolve());
   });
 
+  // #24 轨迹保留清理：启动后清扫一次，此后每 24h 周期执行（unref，不阻塞退出）。
+  // 目录解析与轨迹库读取同源（vendor/trajectory-retention.ts → resolveConversationsDir），
+  // 清理的就是读取的目录。ENABLED=false 时不调度任何清理任务。
+  let retentionTimer: NodeJS.Timeout | undefined;
+  if (cfg.trajectoryCleanupEnabled) {
+    const runRetentionCleanup = (): void => {
+      try {
+        const result = cleanupExpiredTrajectoryFiles({
+          retentionDays: cfg.trajectoryRetentionDays,
+          dryRun: cfg.trajectoryCleanupDryRun,
+        });
+        // 指标按实际删除文件数累计；dry-run 只记录待删清单（不计数、不删除）。
+        for (let i = 0; i < result.deletedFiles; i++) {
+          metrics.counter('jupiter_agy_trajectory_files_deleted_total');
+        }
+        if (result.matchedFiles > 0) {
+          log.info('trajectory_retention_cleanup', {
+            dir: result.dir,
+            matched_files: result.matchedFiles,
+            matched_bytes: result.matchedBytes,
+            deleted_files: result.deletedFiles,
+            deleted_bytes: result.deletedBytes,
+            dry_run: cfg.trajectoryCleanupDryRun,
+          });
+        }
+      } catch (err) {
+        // 清理是尽力而为的维护任务，异常不拖垮服务。
+        log.warn('trajectory_retention_cleanup_failed', {
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+    runRetentionCleanup();
+    retentionTimer = setInterval(runRetentionCleanup, 24 * 60 * 60 * 1000);
+    retentionTimer.unref?.();
+  }
+
   return {
     port: (server.address() as AddressInfo).port,
     breaker,
@@ -558,6 +647,10 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     metrics,
     sinks,
     close: async () => {
+      if (retentionTimer !== undefined) {
+        clearInterval(retentionTimer);
+        retentionTimer = undefined;
+      }
       server.close();
       await pool.dispose();
       await mcpBridge.close();

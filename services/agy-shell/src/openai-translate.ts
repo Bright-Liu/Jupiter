@@ -16,6 +16,7 @@ import type {
   StreamChunk,
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { AgyWorkerPool } from './vendor/worker-pool.js';
 import type { AcpPromptUsage } from './vendor/types.js';
 import type { NormalizedUsage } from './usage.js';
@@ -71,6 +72,144 @@ export interface SessionStoreEntry {
 
 export type SessionStore = Map<string, SessionStoreEntry>;
 
+/**
+ * #20 图像输入（harden-agy-runtime）。
+ *
+ * OpenAI 面 `image_url` 只接受白名单 MIME 的 base64 data URI；远程 http(s) URL 一律
+ * 400 `image_input_unsupported`（远程抓取与 SSRF 防护归 add-multimodal-image-input），
+ * 不静默丢弃。合法 data URI 翻译为 vendor 图像块：与 vendor `AcpPromptPart` 的
+ * `{type:'image', data: base64, mimeType}` 语义对齐，走 session-sync 既有的
+ * ImageBytesLoader 形态——请求翻译时合成一个 `ImageAttachmentRef`（attachmentId 为
+ * 本进程内随机 id）并把 base64 登记进 ImageByteStore，worker 池的 loader 按 id 取回
+ * 字节（server.ts 接线）。
+ */
+export type ImageByteStore = Map<string, { base64: string; mimeType: string }>;
+
+/** 长生命周期进程的 base64 引用存储上限：超出按插入序淘汰最早条目，防内存无界增长。 */
+export const IMAGE_BYTE_STORE_LIMIT = 64;
+
+/** 白名单 MIME：与 dsh-attachment 的 ImageMediaType 枚举一致。 */
+const ALLOWED_IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+const DATA_URI_IMAGE_RE = /^data:([a-z]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i;
+
+/** 图像输入被拒原因（进 ImageInputError.reason 与日志，不含图像数据本身）。 */
+export type ImageInputErrorReason =
+  | 'missing_url'
+  | 'remote_url'
+  | 'unsupported_scheme'
+  | 'unsupported_mime'
+  | 'invalid_data_uri'
+  | 'empty_data'
+  | 'undecodable_data';
+
+/** 图像输入非法（harden-agy-runtime #20）：message 面向调用方，reason 供日志与测试。 */
+export class ImageInputError extends Error {
+  readonly reason: ImageInputErrorReason;
+
+  constructor(reason: ImageInputErrorReason, message: string) {
+    super(message);
+    this.name = 'ImageInputError';
+    this.reason = reason;
+  }
+}
+
+const REMOTE_URL_MESSAGE =
+  'image_input_unsupported: remote http(s) image URLs are not supported (remote fetching and SSRF protection are owned by add-multimodal-image-input); only data:image/png|jpeg|webp|gif;base64 URIs are accepted';
+
+function imageUrlOfPart(part: Record<string, unknown>): { url?: string; missing: boolean } {
+  const source: unknown = part.image_url;
+  if (typeof source === 'string') return { url: source, missing: false };
+  if (source !== null && typeof source === 'object' && typeof (source as { url?: unknown }).url === 'string') {
+    return { url: (source as { url: string }).url, missing: false };
+  }
+  return { missing: true };
+}
+
+/** 校验单个 image_url part；合法返回 {mime, base64}，非法返回 ImageInputError。 */
+function validateImageUrlPart(part: Record<string, unknown>): { mime: string; base64: string } | ImageInputError {
+  const { url, missing } = imageUrlOfPart(part);
+  if (missing || url === undefined || url.trim() === '') {
+    return new ImageInputError('missing_url', 'image_url is missing its url field or is empty');
+  }
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return new ImageInputError('remote_url', REMOTE_URL_MESSAGE);
+  }
+  if (!trimmed.startsWith('data:')) {
+    return new ImageInputError('unsupported_scheme', 'image_url only supports data: URIs (whitelisted base64 images)');
+  }
+  const match = DATA_URI_IMAGE_RE.exec(trimmed);
+  if (match === null) {
+    return new ImageInputError('invalid_data_uri', 'image_url is not a valid base64 data URI');
+  }
+  const mime = match[1]!.toLowerCase();
+  if (!ALLOWED_IMAGE_MEDIA_TYPES.has(mime)) {
+    return new ImageInputError(
+      'unsupported_mime',
+      `image MIME '${mime}' is not in the whitelist (image/png, image/jpeg, image/webp, image/gif)`,
+    );
+  }
+  const base64 = match[2]!;
+  if (base64.length === 0) {
+    return new ImageInputError('empty_data', 'image data URI carries no base64 payload');
+  }
+  // 可解码校验：解码再回编比较（解码器会静默丢弃非法字符，回编不等即非法）。
+  const decoded = Buffer.from(base64, 'base64');
+  if (decoded.length === 0) {
+    return new ImageInputError('undecodable_data', 'image data URI payload cannot be decoded');
+  }
+  const reencoded = decoded.toString('base64').replace(/=+$/, '');
+  if (reencoded !== base64.replace(/=+$/, '')) {
+    return new ImageInputError('undecodable_data', 'image data URI payload is not valid base64');
+  }
+  return { mime, base64 };
+}
+
+/** 校验请求内全部 image_url 输入（回合登记前调用，非法 → 400 image_input_unsupported）。 */
+export function validateImageInputs(req: ChatCompletionRequest): ImageInputError | null {
+  for (const message of req.messages) {
+    if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type !== 'image_url') continue;
+      const verdict = validateImageUrlPart(part);
+      if (verdict instanceof ImageInputError) return verdict;
+    }
+  }
+  return null;
+}
+
+/** 把合法的 image_url part 合成为 vendor 图像块，并把 base64 登记进 imageStore。 */
+function imageBlockFromUrlPart(part: Record<string, unknown>, imageStore: ImageByteStore | undefined): ContentBlock {
+  const verdict = validateImageUrlPart(part);
+  if (verdict instanceof ImageInputError) throw verdict;
+  const base64 = verdict.base64;
+  const mime = verdict.mime as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  const attachmentId = `oa-img-${randomUUID()}`;
+  if (imageStore !== undefined) {
+    imageStore.set(attachmentId, { base64, mimeType: mime });
+    while (imageStore.size > IMAGE_BYTE_STORE_LIMIT) {
+      const oldest = imageStore.keys().next().value;
+      if (oldest === undefined) break;
+      imageStore.delete(oldest);
+    }
+  }
+  const attachment = {
+    attachmentId,
+    mediaType: mime,
+    bytes: Math.floor((base64.length * 3) / 4),
+    width: 0,
+    height: 0,
+    name: `image.${mime.slice('image/'.length)}`,
+  } as ImageAttachmentRef;
+  return { type: 'image', attachment } as ContentBlock;
+}
+
 function textOfContent(content: OpenAiMessage['content']): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -104,7 +243,10 @@ export function buildTools(req: ChatCompletionRequest): ToolSchema[] | undefined
 }
 
 /** Reconstruct harness request messages from the OpenAI history. */
-export function buildRequestMessages(req: ChatCompletionRequest): {
+export function buildRequestMessages(
+  req: ChatCompletionRequest,
+  imageStore?: ImageByteStore,
+): {
   system?: string;
   messages: RequestMessage[];
 } {
@@ -117,9 +259,21 @@ export function buildRequestMessages(req: ChatCompletionRequest): {
       continue;
     }
     if (m.role === 'user') {
+      // #20：user 消息的 image_url 块翻译为 vendor 图像块（与文本块并列）；非法形态
+      // 在 validateImageInputs 已被 400 拒绝，这里再抛一次属防御路径。
+      const imageBlocks: ContentBlock[] = [];
+      if (Array.isArray(m.content)) {
+        for (const part of m.content) {
+          if (part?.type !== 'image_url') continue;
+          imageBlocks.push(imageBlockFromUrlPart(part, imageStore));
+        }
+      }
       const text = textOfContent(m.content);
-      if (!text) continue;
-      messages.push({ role: 'user', content: [{ type: 'text', text }] });
+      if (!text && imageBlocks.length === 0) continue;
+      messages.push({
+        role: 'user',
+        content: [...(text ? [{ type: 'text', text }] : []), ...imageBlocks],
+      });
       continue;
     }
     if (m.role === 'assistant') {
@@ -169,8 +323,9 @@ export function buildGenerateOptions(
   sessionKey: string,
   store: SessionStore,
   signal?: AbortSignal,
+  imageStore?: ImageByteStore,
 ): GenerateOptions<string> {
-  const { system, messages } = buildRequestMessages(req);
+  const { system, messages } = buildRequestMessages(req, imageStore);
   // Attach the ACP replay envelope to the LAST assistant message so the vendored
   // session-sync treats the turn as a continuation of the hot ACP session.
   const entry = store.get(sessionKey);

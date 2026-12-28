@@ -1,5 +1,8 @@
 // Vendor 来源：dsh-agy-native @ a93fb2b，经 pocs/03-agy-shell 迁入本服务。
-// 本 change 内的修改清单：（当前为空，文件保持 POC 原样）。
+// 本 change（harden-agy-runtime）内的修改清单：
+// - 2026-12-28（#24）：抽出 resolveConversationsDir(env)（与 resolveAgyConversationDbPath
+//   同源的状态目录/conversations 解析），供 vendor/trajectory-retention.ts 的保留清理复用；
+//   resolveAgyConversationDbPath 改为基于它拼文件名。其余逻辑保持 POC 原样。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -115,6 +118,18 @@ function visibleAssistantBlocksText(blocks: readonly ContentBlock[]): string {
 }
 
 /**
+ * Resolve the conversations directory under the agy state dir
+ * (`~/.gemini/antigravity-cli/conversations`, or `$AGY_STATE_DIR/conversations` in tests).
+ * 与 resolveAgyConversationDbPath 严格同源（harden-agy-runtime #24 抽出）：轨迹库读取
+ * 与保留清理共用同一目录解析口径，保证清理的就是读取的目录。
+ */
+export function resolveConversationsDir(env: NodeJS.ProcessEnv = process.env): string {
+  const overrideDir = env.AGY_STATE_DIR?.trim();
+  const stateDir = overrideDir ? path.resolve(overrideDir) : checkAgyStateDirectory().stateDir;
+  return path.join(stateDir, 'conversations');
+}
+
+/**
  * Resolve the SQLite database path where `agy` stores a session trajectory
  * (`~/.gemini/antigravity-cli/conversations/<sessionId>.db`, or `$AGY_STATE_DIR` in tests).
  */
@@ -122,9 +137,7 @@ export function resolveAgyConversationDbPath(
   sessionId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const overrideDir = env.AGY_STATE_DIR?.trim();
-  const stateDir = overrideDir ? path.resolve(overrideDir) : checkAgyStateDirectory().stateDir;
-  return path.join(stateDir, 'conversations', `${sessionId}.db`);
+  return path.join(resolveConversationsDir(env), `${sessionId}.db`);
 }
 
 /**

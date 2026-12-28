@@ -29,6 +29,12 @@ export interface ShellConfig {
   scope: string;
   pod: string | null;
   slot: number | null;
+  /** 挂起工具回合独立 TTL（毫秒，harden-agy-runtime #22）：worker-pool 消费。 */
+  toolPendingTtlMs: number;
+  /** 轨迹会话文件保留清理（harden-agy-runtime #24）：server 调度与清理模块消费。 */
+  trajectoryRetentionDays: number;
+  trajectoryCleanupEnabled: boolean;
+  trajectoryCleanupDryRun: boolean;
   breaker: {
     /** Rolling window (ms) for counting upstream 429s. Default 10 min per production design 6.2. */
     windowMs: number;
@@ -53,6 +59,7 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     maxToolOutputBytes: 0,
     maxContextWindow: 500_000,
     resumeSessions: true,
+    toolPendingTtlMs: cfg.toolPendingTtlMs,
     ...(cfg.identityRoot !== undefined
       ? { extraAgyArgs: ['--gemini-dir', path.join(cfg.identityRoot, 'gemini'), '--app-data-dir', path.join(cfg.identityRoot, 'app-data')] }
       : {}),
@@ -69,6 +76,10 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     scope: cfg.scope,
     pod: cfg.pod,
     slot: cfg.slot,
+    toolPendingTtlMs: cfg.toolPendingTtlMs,
+    trajectoryRetentionDays: cfg.trajectoryRetentionDays,
+    trajectoryCleanupEnabled: cfg.trajectoryCleanupEnabled,
+    trajectoryCleanupDryRun: cfg.trajectoryCleanupDryRun,
     breaker: {
       windowMs: cfg.breaker.windowMs,
       rateLimitThreshold: cfg.breaker.rateLimitThreshold,

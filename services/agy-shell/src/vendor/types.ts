@@ -1,7 +1,8 @@
 // Vendor 来源：dsh-agy-native @ a93fb2b，经 pocs/03-agy-shell 迁入本服务。
-// 本 change 内的修改清单：
-// - 2026-12-22（Task 2）：ResolvedAgyAcpConfig 新增可选字段 extraAgyArgs（多身份目录隔离的
-//   agy CLI 参数注入），由 shell-config 填充、worker-pool 拼接；其余逻辑保持 POC 原样。
+// 本 change（harden-agy-runtime）内的修改清单：
+// - 2026-12-28（#22）：ResolvedAgyAcpConfig 新增可选字段 toolPendingTtlMs（挂起工具回合
+//   独立 TTL，毫秒），由 shell-config 从 AGY_SHELL_TOOL_PENDING_TTL_MS 填充、worker-pool
+//   SessionRuntime 消费；其余逻辑保持 POC 原样。
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 
 /** Recognized reasoning effort levels in ascending order of compute effort. */
@@ -147,6 +148,14 @@ export interface ResolvedAgyAcpConfig {
    * `AgyWorkerPool` before the `--process-per-session` probe.
    */
   extraAgyArgs?: readonly string[];
+  /**
+   * Pending-tool-turn TTL in ms (Jupiter addition, harden-agy-runtime #22): after a tool
+   * batch is dispatched to the caller, a continuation must arrive within this budget or the
+   * suspended MCP calls plus the in-flight ACP prompt are force-cancelled. Positive number;
+   * there is no "0 disables" semantics (an unbounded pending state is the defect this
+   * prevents — pass a huge value to effectively disable).
+   */
+  toolPendingTtlMs?: number;
 }
 
 /** Diagnostic report produced by `runDoctor()`. */

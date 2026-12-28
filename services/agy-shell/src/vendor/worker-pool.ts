@@ -1,7 +1,14 @@
 // Vendor 来源：dsh-agy-native @ a93fb2b，经 pocs/03-agy-shell 迁入本服务。
-// 本 change 内的修改清单：
+// 本 change（harden-agy-runtime）内的修改清单：
 // - 2026-12-22（Task 2）：#open() 拼接 cfg.extraAgyArgs（多身份目录隔离参数，置于
-//   --process-per-session 探测之前）；其余逻辑保持 POC 原样。
+//   --process-per-session 探测之前）。
+// - 2026-12-28（#22）：挂起工具回合独立 TTL——SessionRuntime 新增 #toolPendingTimer，
+//   工具批次派给调用方（tool-batch 事件交付）时按 cfg.toolPendingTtlMs 启动；到期执行
+//   cancelAllPending('tool pending TTL expired') + client.cancelPrompt 并触发
+//   opts.onToolPendingTimeout（server 接线为 jupiter_agy_mcp_timeouts_total +1）。
+//   TTL 在新回合开始、挂起调用全部结算、abort、prompt 正常完成、回合未交付收尾与
+//   dispose 时清除（unref timer）。AgyPoolOptions 新增可选 onToolPendingTimeout 回调。
+//   其余逻辑保持 POC 原样。
 import fs from 'node:fs';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import type {
@@ -530,6 +537,7 @@ export class SessionRuntime {
   readonly #mcpBridge: LoopbackMcpBridge;
   readonly #catalog: AgyModelCatalog;
   readonly #loadImage?: ImageBytesLoader;
+  readonly #onToolPendingTimeout?: () => void;
 
   readonly #transport: SharedTransport;
   readonly #ownsTransport: boolean;
@@ -547,6 +555,8 @@ export class SessionRuntime {
   #busy = false;
   #lastUsedAt = Date.now();
   #idleTimer?: NodeJS.Timeout;
+  /** #22 挂起工具回合 TTL 定时器：工具批次派给调用方后启动，续接/中止/完成时清除。 */
+  #toolPendingTimer?: NodeJS.Timeout;
   #boundKey?: string;
 
   constructor(opts: {
@@ -557,6 +567,7 @@ export class SessionRuntime {
     mcpBridge: LoopbackMcpBridge;
     catalog: AgyModelCatalog;
     loadImage?: ImageBytesLoader;
+    onToolPendingTimeout?: () => void;
   }) {
     this.id = opts.id;
     this.#transport = opts.transport ?? new SharedTransport();
@@ -566,6 +577,7 @@ export class SessionRuntime {
     this.#mcpBridge = opts.mcpBridge;
     this.#catalog = opts.catalog;
     this.#loadImage = opts.loadImage;
+    this.#onToolPendingTimeout = opts.onToolPendingTimeout;
   }
 
   get busy(): boolean {
@@ -608,6 +620,9 @@ export class SessionRuntime {
     }
 
     this.#clearIdleTimer();
+    // #22：本回合到达意味着调用方已回来（无论续接还是新输入），旧的挂起 TTL 失效，
+    // 若本回合再次派出工具批次会重新启动计时。
+    this.#clearToolPendingTimer();
     this.#busy = true;
     const now = Date.now();
     // Cloud Code implicit prompt caches on warm ACP sessions routinely survive 15–55 minutes.
@@ -715,6 +730,8 @@ export class SessionRuntime {
           options.signal?.reason instanceof Error
             ? options.signal.reason
             : new Error(String(options.signal?.reason ?? 'Request aborted'));
+        // #22：回合中止即无挂起可言，清 TTL 定时器。
+        this.#clearToolPendingTimer();
         if (this.#activeAcpSessionId) {
           client.cancelPrompt(this.#activeAcpSessionId);
         }
@@ -751,6 +768,10 @@ export class SessionRuntime {
               1,
               Math.ceil(resolvedChars / 4),
             );
+          }
+          // #22：挂起调用全部结算（或本就没有挂起）→ 挂起 TTL 清除，等待续接的状态结束。
+          if ((endpoint.pendingCount ?? 0) === 0) {
+            this.#clearToolPendingTimer();
           }
         } else {
           const routingBridgeToolNames =
@@ -1097,6 +1118,15 @@ export class SessionRuntime {
             }
 
             delivered = true;
+            // #22：工具批次已派给调用方（本回合以 tool_calls 收尾），挂起 TTL 启动计时；
+            // 到期由 expireToolPending 取消挂起调用与在途 prompt 并计数（server 接线指标）。
+            this.#armToolPendingTimer(cfg, () => {
+              this.#onToolPendingTimeout?.();
+              if (this.#activeAcpSessionId) {
+                client.cancelPrompt(this.#activeAcpSessionId);
+              }
+              endpoint.cancelAllPending('tool pending TTL expired');
+            });
             yield {
               type: 'finish',
               reason: { kind: 'tool-calls' },
@@ -1110,6 +1140,8 @@ export class SessionRuntime {
             const turnUsage = this.#inFlightTurnUsage;
             this.#inFlightTurnUsage = undefined;
             this.#inFlightPrompt = undefined;
+            // #22：回合正常完成（prompt 收尾）→ 无挂起，清 TTL。
+            this.#clearToolPendingTimer();
             const closed = closeOpenBlock();
             if (closed) yield closed;
 
@@ -1225,6 +1257,9 @@ export class SessionRuntime {
         detachBatch();
         queue.close();
         if (this.#activeAcpSessionId) client.setStreamCallbacks(this.#activeAcpSessionId);
+        // #22：回合未交付（失败/中止）→ 挂起状态随 abort 原语清空，TTL 一并清除；
+        // 已交付（tool-calls）保持计时等待续接，已交付（stop）在 prompt-done 分支清除。
+        if (!delivered) this.#clearToolPendingTimer();
         if (
           !delivered ||
           options.purpose === 'compaction' ||
@@ -1244,6 +1279,7 @@ export class SessionRuntime {
 
   async dispose(): Promise<void> {
     this.#clearIdleTimer();
+    this.#clearToolPendingTimer();
     this.#endpoint?.dispose();
     this.#endpoint = undefined;
     this.#inFlightTurnUsage = undefined;
@@ -1415,6 +1451,29 @@ export class SessionRuntime {
       this.#idleTimer = undefined;
     }
   }
+
+  /**
+   * #22 启动挂起工具回合 TTL（unref，不阻塞进程退出）。到期执行 onExpire：
+   * 取消全部挂起 MCP 调用 + 取消在途 ACP prompt + 触发超时回调（server 接线为
+   * jupiter_agy_mcp_timeouts_total +1），worker 槽位随之释放。
+   */
+  #armToolPendingTimer(cfg: ResolvedAgyAcpConfig, onExpire: () => void): void {
+    this.#clearToolPendingTimer();
+    const ttl = cfg.toolPendingTtlMs ?? 600_000;
+    if (!(ttl > 0)) return;
+    this.#toolPendingTimer = setTimeout(() => {
+      this.#toolPendingTimer = undefined;
+      onExpire();
+    }, ttl);
+    this.#toolPendingTimer.unref?.();
+  }
+
+  #clearToolPendingTimer(): void {
+    if (this.#toolPendingTimer) {
+      clearTimeout(this.#toolPendingTimer);
+      this.#toolPendingTimer = undefined;
+    }
+  }
 }
 
 interface AgyPoolOptions {
@@ -1422,6 +1481,11 @@ interface AgyPoolOptions {
   mcpBridge: LoopbackMcpBridge;
   catalog: AgyModelCatalog;
   loadImage?: ImageBytesLoader;
+  /**
+   * #22 挂起工具回合 TTL 到期回调（server 接线为 jupiter_agy_mcp_timeouts_total +1）。
+   * vendor 层不感知指标实现，只在该触发点回调宿主。
+   */
+  onToolPendingTimeout?: () => void;
 }
 
 /** Multiplex independent DSH conversations over one long-lived ACP connection. */

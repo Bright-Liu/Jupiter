@@ -16,6 +16,12 @@
  *   维度（Task 6 LedgerSink 映射与 jupiter_request_duration_ms 标签消费）。
  * - AGY_SHELL_POD / AGY_SHELL_SLOT：可选，容器 Pod 标识与槽位号；缺省 null（本机
  *   进程形态无 Pod/槽位），台账 seat 组允许 null。
+ * - AGY_SHELL_TOOL_PENDING_TTL_MS（600000）：挂起工具回合独立 TTL（harden-agy-runtime
+ *   #22）：工具批次派出后等待续接的上限，到期取消挂起调用与 ACP prompt 并计超时指标；
+ *   正数校验，0 不做「禁用」语义（避免再次出现无界挂起，需要等价停用时给极大值）。
+ * - AGY_SHELL_TRAJECTORY_RETENTION_DAYS（14）/ _CLEANUP_ENABLED（true）/ _DRY_RUN（false）：
+ *   轨迹会话文件保留清理（harden-agy-runtime #24）：按 mtime 清理 conversations/ 过期
+ *   .db/.db-wal/.db-shm；ENABLED=false 不调度清理任务，DRY_RUN=true 只记录待删清单不删。
  * - AGY_BIN：可选，agy 可执行文件路径。
  */
 import path from 'node:path';
@@ -47,6 +53,10 @@ export const KNOWN_ENV_NAMES: readonly string[] = [
   'AGY_SHELL_POD',
   'AGY_SHELL_SLOT',
   'AGY_SHELL_READY_FILE',
+  'AGY_SHELL_TOOL_PENDING_TTL_MS',
+  'AGY_SHELL_TRAJECTORY_RETENTION_DAYS',
+  'AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED',
+  'AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN',
   'AGY_BIN',
   'AGY_STATE_DIR',
 ];
@@ -96,6 +106,21 @@ function optionalNonNegativeInt(name: string) {
   }, z.number({ message: `${name} 必须是数字` }).int().nonnegative({ message: `${name} 必须是非负整数` }).optional());
 }
 
+/**
+ * 布尔字段（harden-agy-runtime 开关）：'1'/'true' → true，'0'/'false' → false，
+ * 未设置/空串取缺省值；其他值报字段名不报值。
+ */
+function booleanField(name: string, defaultValue: boolean) {
+  return z.preprocess((raw) => {
+    if (raw === undefined) return defaultValue;
+    const s = String(raw).trim();
+    if (s === '') return defaultValue;
+    if (s === '1' || s.toLowerCase() === 'true') return true;
+    if (s === '0' || s.toLowerCase() === 'false') return false;
+    return raw;
+  }, z.boolean({ message: `${name} 必须是布尔（1/true/0/false）` }).default(defaultValue));
+}
+
 const envSchema = z
   .object({
     AGY_SHELL_IDENTITY_ID: optionalString('AGY_SHELL_IDENTITY_ID'),
@@ -134,6 +159,16 @@ const envSchema = z
     AGY_SHELL_SCOPE: optionalString('AGY_SHELL_SCOPE'),
     AGY_SHELL_POD: optionalString('AGY_SHELL_POD'),
     AGY_SHELL_SLOT: optionalNonNegativeInt('AGY_SHELL_SLOT'),
+    AGY_SHELL_TOOL_PENDING_TTL_MS: numberField('AGY_SHELL_TOOL_PENDING_TTL_MS', 600_000, {
+      test: (n) => Number.isFinite(n) && n > 0,
+      fact: '必须大于 0',
+    }),
+    AGY_SHELL_TRAJECTORY_RETENTION_DAYS: numberField('AGY_SHELL_TRAJECTORY_RETENTION_DAYS', 14, {
+      test: (n) => Number.isInteger(n) && n > 0,
+      fact: '必须是大于 0 的整数',
+    }),
+    AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED: booleanField('AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED', true),
+    AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN: booleanField('AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN', false),
     AGY_BIN: optionalString('AGY_BIN'),
   })
   .superRefine((val, ctx) => {
@@ -189,6 +224,14 @@ export interface ProductionConfig {
   pod: string | null;
   /** 物理槽位号；本机进程形态为 null。 */
   slot: number | null;
+  /** 挂起工具回合独立 TTL（毫秒，harden-agy-runtime #22）；正数，无 0 禁用语义。 */
+  toolPendingTtlMs: number;
+  /** 轨迹会话文件保留期（天，harden-agy-runtime #24）。 */
+  trajectoryRetentionDays: number;
+  /** 轨迹清理开关：false 时清理任务不调度。 */
+  trajectoryCleanupEnabled: boolean;
+  /** 轨迹清理 dry-run：true 时只记录待删清单不删除。 */
+  trajectoryCleanupDryRun: boolean;
   breaker: {
     windowMs: number;
     rateLimitThreshold: number;
@@ -230,6 +273,10 @@ export function loadProductionConfig(env: NodeJS.ProcessEnv = process.env): Prod
     scope: v.AGY_SHELL_SCOPE ?? 'local',
     pod: v.AGY_SHELL_POD ?? null,
     slot: v.AGY_SHELL_SLOT ?? null,
+    toolPendingTtlMs: v.AGY_SHELL_TOOL_PENDING_TTL_MS,
+    trajectoryRetentionDays: v.AGY_SHELL_TRAJECTORY_RETENTION_DAYS,
+    trajectoryCleanupEnabled: v.AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED,
+    trajectoryCleanupDryRun: v.AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN,
     breaker: {
       windowMs: v.AGY_SHELL_WINDOW_MS,
       rateLimitThreshold: v.AGY_SHELL_429_THRESHOLD,
