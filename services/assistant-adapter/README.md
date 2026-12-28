@@ -23,9 +23,46 @@ Jupiter 坐席池化平台的 GE 通道服务：把 GE（Google Cloud Discovery 
 - GE 侧配额耗尽（上游 429）：分类为 `upstream_status_429`，执行编排不自动重试（429 不在输出开始前的重试范围，见 `src/executor/assist-executor.ts`）；对外 HTTP 502——上游原始状态只进指标与台账、不透传给调用方——`code` 同样恒为 `internal_error`。是否换身份重试由调度策略决定，本服务不做。
 - caller 侧限额与准入依赖故障：RPM/并发超限 429（`caller_rpm_limit_exceeded` / `caller_concurrency_limit_exceeded`，带秒级 `Retry-After`）、准入依赖故障 503 fail closed（`admission_store_unavailable`），均由共享准入包产生。
 - 日配额未实现：日池、`daily_cap` 与 `daily_quota_exhausted`（draft 码）不在本服务，本服务不会产生该错误。
-- 不支持的请求参数：`tools`、`tool_choice`、`functions`、`response_format` 出现即按 `invalid_request` 拒绝（HTTP 400，消息点名参数，见 `src/protocol/openai-request.ts`）。agent 类客户端每次请求都带 `tools`，要让它们对话需设 `ADAPTER_DROP_UNSUPPORTED_PARAMS=true`：改为丢弃并照常处理，被丢弃的参数名列在响应头 `x-jupiter-dropped-params` 与访问日志。本服务不提供函数调用能力，这类客户端在该模型上用不了工具。
+- 不支持的请求参数：`tools`、`tool_choice`、`functions`、`response_format` 出现即按 `invalid_request` 拒绝（HTTP 400，消息点名参数，见 `src/protocol/openai-request.ts`）。agent 类客户端每次请求都带 `tools`，要让它们对话需设 `ADAPTER_DROP_UNSUPPORTED_PARAMS=true`：改为丢弃并照常处理，被丢弃的参数名列在响应头 `x-jupiter-dropped-params` 与访问日志。工具调用模拟开启且 caller 命中灰度名单时，`tools`/`tool_choice` 改由模拟器消费，不再进入拒绝/丢弃清单（见下节）；`functions`/`response_format` 行为不变。
 
 多身份调度属于调度域（scheduling change）职责，不在本服务实现。
+
+## 工具调用模拟（add-adapter-tool-simulation）
+
+GE streamAssist v1 没有函数调用能力。本服务用提示词中介模拟补齐：把 OpenAI `tools` 编码进 `query.text`，把模型输出里的围栏块转回 OpenAI 兼容的 `tool_calls` 帧。缺省关闭；只在 `enabled=true` 且 caller 命中灰度名单时生效。
+
+### 环境变量（缺省值与 `src/config.ts` 一致）
+
+| 变量 | 缺省 | 说明 |
+| :--- | :--- | :--- |
+| `ADAPTER_TOOL_SIMULATION_ENABLED` | `false` | 总开关，只认字面量 `true` |
+| `ADAPTER_TOOL_SIMULATION_CALLERS` | 空 | 灰度名单，逗号分隔 caller_id，`*` 表示全部 |
+| `ADAPTER_TOOL_SIM_MAX_TOOLS` | `64` | 单请求工具数量上限 |
+| `ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES` | `32768` | 工具清单序列化字节上限 |
+| `ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST` | 空 | 允许明文进日志的工具名 |
+
+### 协议语法与回环要求
+
+- 模型侧唯一调用语法：```` ```jupiter-tool-call ```` 围栏，块内单个 JSON 对象，`calls` 为非空数组。协议版本标记 `JUPITER_TOOL_SIM_V1` 写在协议段首尾标记里。
+- 调用 ID 由 adapter 签发：`call_jup_` + 12 位小写 hex。模型 JSON 里的 `id` 字段被忽略。
+- 客户端回环：拿到 `tool_calls` 后，把结果以 `role:"tool"` 消息（带 `tool_call_id`）与原 assistant 消息一起重发全量历史。adapter 不保存任何会话状态，待匹配集合完全从本轮 `messages` 派生。
+- 孤儿 400：`role:"tool"` 的 `tool_call_id` 缺失、字符集非法或不命中本轮 assistant `tool_calls` 时拒绝（HTTP 400），错误码 `orphan_tool_message`，不调用上游。
+- 注入信任边界：工具结果正文经 JSON 转义后包进 `<jupiter-untrusted-data>` 数据段，无法伪造闭合标签或新围栏。adapter 不判参数语义、不执行任何工具，调用是否执行、是否越权由客户端全权确认。
+
+### 可观测性与能力发现
+
+- 每个聊天响应带头 `x-jupiter-tool-calling: simulated|disabled`。
+- `/v1/models` 每个 model 带 `capabilities.tool_calling`，取值同上。
+- 结构化事件 `msg=tool_simulation`：phase 四枚举（request_encoded/calls_emitted/parse_recovered/request_rejected），outcome 为 ok + 解析七枚举 + 请求拒绝四枚举；工具名只记 SHA-256 前 12 位，白名单命中才记明文。事件不含 prompt、参数值、结果正文或凭据。
+
+### 执行边界自查（任务 3.5，2026-12-28）
+
+`grep -rn "child_process|worker_threads|node:net|node:dgram|fetch(" src/protocol/tool-simulation/` 零命中：tool-simulation 模块不 import 子进程/网络模块、不创建任何 fetch、不维护工具注册表或执行器。工具调用只到「产出 OpenAI 帧」为止。配套测试断言：一次 tool_calls 响应后 executor 正常结束、连续两次请求进程内状态互不影响（`test/unit/tool-simulation-security.test.ts`）。
+
+### 探针状态与回滚
+
+- 真实 GE 探针未运行（BLOCKED-ON-USER，烧 Assistant 额度）。离线确定性语料 55 条与切分一致性测试全绿；探针 scaffolding 见 `scripts/tool-probe/README.md`（缺参拒绝运行）。go/no-go 结论待探针运行后回填本节与 change 目录 `probe-report.md`。
+- 回滚：把 `ADAPTER_TOOL_SIMULATION_ENABLED` 改回 `false` 并 `rollout restart` 即回到丢弃模式语义（ea59a52 行为）；灰度名单清空同样生效，无需回退代码。
 
 ## 回滚步骤
 
