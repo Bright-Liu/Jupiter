@@ -26,8 +26,32 @@ data:
   # 通道二派发（add-seat-dispatch）：seat-agent 服务地址（deploy/k8s/seat-agent.yaml
   # 的 Service）。未填（连同 Secret 令牌）时 /v1/chat/completions 维持 501 占位。
   SEAT_AGENT_URL: "http://seat-agent.<NAMESPACE>.svc.cluster.local:8790"
-  # 本地回合超时（毫秒）；须小于并发租约 TTL（源码 DEFAULT_LEASE_TTL_MS=120000）。
+  # 本地回合超时（毫秒）。租约续期关闭时必须小于 DISPATCH_LEASE_TTL_MS（启动闸门，
+  # 违规直接拒绝启动）；续期开启（默认）时可大于 TTL，长回合靠续期保活。
   DISPATCH_ROUND_TIMEOUT_MS: "90000"
+  # ---- 调度可靠性（harden-dispatch-state-machine design D8）----
+  # 周期对账循环：关闭则死节点重置/限速迁回/PG 恢复都不周期运行。
+  SCHEDULING_RECONCILE_ENABLED: "true"
+  SCHEDULING_RECONCILE_INTERVAL_MS: "60000"
+  # 副本心跳：关闭后健康 Pod 集合回退为身份状态扫描（旧行为），且不写心跳键。
+  SCHEDULING_POD_HEARTBEAT_ENABLED: "true"
+  SCHEDULING_POD_HEARTBEAT_INTERVAL_MS: "15000"
+  # 心跳键 TTL，必须不小于写入间隔（建议 3 倍，容忍一次 Redis 抖动）。
+  SCHEDULING_POD_HEARTBEAT_TTL_MS: "45000"
+  # 并发租约 TTL；DISPATCH_LEASE_RENEW_INTERVAL_MS 必须落在 (0, 该值) 开区间。
+  DISPATCH_LEASE_TTL_MS: "120000"
+  # 回合租约续期。关闭时启动强制 DISPATCH_ROUND_TIMEOUT_MS < DISPATCH_LEASE_TTL_MS：
+  # 现场已把回合超时调到 ≥ TTL 又想关续期时，两条解法——重新开续期，或把超时调小于 TTL。
+  DISPATCH_LEASE_RENEW_ENABLED: "true"
+  DISPATCH_LEASE_RENEW_INTERVAL_MS: "40000"
+  # 粘滞绑定命中续期（长会话不因 30 分钟 TTL 丢上游上下文）。
+  SCHEDULING_STICKY_RENEW_ENABLED: "true"
+  # 调度事件保留期清理：默认关闭（审计留存天数需用户/九江确认，开放问题 Q1）。
+  # 开启前必须与用户确认保留天数；开启后只删 ts 早于 cutoff 的事件行，分批限锁。
+  SCHEDULING_EVENT_RETENTION_ENABLED: "false"
+  SCHEDULING_EVENT_RETENTION_DAYS: "90"
+  SCHEDULING_EVENT_PRUNE_INTERVAL_MS: "86400000"
+  SCHEDULING_EVENT_PRUNE_BATCH_SIZE: "1000"
 ---
 apiVersion: v1
 kind: Secret
