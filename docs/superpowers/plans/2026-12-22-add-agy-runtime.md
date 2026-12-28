@@ -14,7 +14,7 @@
 
 所有任务隐含遵守；执行 agent 的任务简报必须逐条带上。
 
-- 工作目录固定为 worktree：`/Users/kaixin/00.github-private/Jupiter/.worktrees/add-agy-runtime`，分支 `add-agy-runtime`。所有命令在该目录内执行。
+- 工作目录固定为 worktree：`<仓库根>/.worktrees/add-agy-runtime`，分支 `add-agy-runtime`。所有命令在该目录内执行。
 - 禁止修改：`services/seat-router/`、`web/console/`、`pocs/`、根 `package.json` 与 `package-lock.json`、`.superpowers/`、`shared/contracts/src/`（contracts 是 add-platform-contracts 的领地，本 change 只消费不改动）。
 - 不接入根 workspaces；`services/agy-shell/`、`services/seat-agent/` 各自独立 package.json；contracts 依赖写 `"@jupiter/contracts": "file:../../shared/contracts"`。
 - contracts 是 workspaces 包：首次消费前在 worktree 内跑 `npm run build --prefix shared/contracts`（产物 dist/ 已被 .gitignore 覆盖，不算改源码）。

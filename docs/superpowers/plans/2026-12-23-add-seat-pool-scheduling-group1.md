@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 工作目录：worktree `/Users/kaixin/00.github-private/Jupiter/.worktrees/add-seat-pool-scheduling`，分支 `add-seat-pool-scheduling`，小步提交，不合并不推送。
+- 工作目录：worktree `<仓库根>/.worktrees/add-seat-pool-scheduling`，分支 `add-seat-pool-scheduling`，小步提交，不合并不推送。
 - 禁改：根 package.json 与 package-lock.json（不新增依赖）、shared/contracts（只读）、web/ 全部、`services/seat-router/src/admission/` 既有文件（adapter-3x 在飞）、openspec 其他 change 目录、`openspec/changes/add-contracts-neutral-artifacts/`、pocs/。
 - 不接线 app.ts/server.ts；本组只交付模块、迁移与测试。
 - draft 错误码 `daily_quota_exhausted` / `identity_unavailable` / `channel_frozen_by_tos` 不得对外使用；本组模块不抛这些码。
@@ -85,7 +85,7 @@ services:
 - [ ] **Step 2: 冷启动并起容器**
 
 ```bash
-cd /Users/kaixin/00.github-private/Jupiter/.worktrees/add-seat-pool-scheduling
+cd <仓库根>/.worktrees/add-seat-pool-scheduling
 npm ci --prefer-offline
 npm run build --prefix shared/contracts
 npm ci --prefix services/seat-router

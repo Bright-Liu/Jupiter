@@ -1,6 +1,6 @@
 # add-assistant-adapter 阶段二实施计划（3.1–3.3 + 4.1 本地化部分）
 
-> **For agentic workers**: 逐任务执行，每任务一次小步提交到分支 `add-assistant-adapter-3x`。任务内的验收命令必须全绿才算完成。工作目录固定为 worktree `/Users/kaixin/00.github-private/Jupiter/.worktrees/add-assistant-adapter-3x`，所有命令先 `cd` 到该目录。禁改主检出文件。
+> **For agentic workers**: 逐任务执行，每任务一次小步提交到分支 `add-assistant-adapter-3x`。任务内的验收命令必须全绿才算完成。工作目录固定为 worktree `<仓库根>/.worktrees/add-assistant-adapter-3x`，所有命令先 `cd` 到该目录。禁改主检出文件。
 
 ## Goal
 

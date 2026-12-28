@@ -320,7 +320,7 @@ SLOT_CAPACITY_PODS='seat-router-pod-1:4,seat-router-pod-2:4'
 构建上下文必须是仓库根，不能是 `services/seat-router/`：
 
 ```sh
-cd /Users/kaixin/00.github-private/Jupiter
+cd "$(git rev-parse --show-toplevel)"
 docker build -f services/seat-router/Dockerfile -t seat-router:test .
 ```
 

@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 工作目录：worktree `/Users/kaixin/00.github-private/Jupiter/.worktrees/add-seat-ledger`，所有命令先 `cd` 进该目录。
+- 工作目录：worktree `<仓库根>/.worktrees/add-seat-ledger`，所有命令先 `cd` 进该目录。
 - 禁止修改：`services/seat-router/`、`web/console/`、`pocs/`、根 `package.json` 与根 `package-lock.json`、`.superpowers/`。
 - 不接入根 workspaces：`shared/ledger-client/` 与 `services/seat-ledger/` 各自维护独立 `package.json` 与 `package-lock.json`；contracts 以相对路径 `file:` 依赖（ledger-client 用 `file:../contracts`，seat-ledger 用 `file:../../shared/contracts` 与 `file:../../shared/ledger-client`）。
 - 消费 contracts 前先构建：`cd shared/contracts && npm install --prefer-offline && npm run build`（产物 `dist/` 已 gitignore）。

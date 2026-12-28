@@ -47,7 +47,7 @@
 
 - [ ] **Step 1: 准备 contracts 构建产物**
 
-Run: `cd /Users/kaixin/00.github-private/Jupiter/.worktrees/add-assistant-adapter && npm ci && npm run build -w @jupiter/contracts`
+Run: `cd <仓库根>/.worktrees/add-assistant-adapter && npm ci && npm run build -w @jupiter/contracts`
 Expected: `shared/contracts/dist/index.js` 与 `dist/index.d.ts` 存在；`npm ci` 不改动 `package-lock.json`（`git status` 干净）。
 
 - [ ] **Step 2: 建工程并写配置失败测试**

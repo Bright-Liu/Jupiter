@@ -1,7 +1,7 @@
 # POC 03 agy-shell 离线测试输出（脱敏）
 - 日期：2026-12-21
 - 来源：npm test（tsc 构建 + node --test，夹具为本地 fake-agy.mjs，全程无网络、无登录态）
-- 路径脱敏：/Users/kaixin → ~
+- 路径脱敏：原机器用户主目录 → ~
 
 
 > agy-shell-poc@0.1.0 test
