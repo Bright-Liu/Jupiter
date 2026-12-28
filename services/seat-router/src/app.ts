@@ -10,6 +10,7 @@ import { AppError } from './errors.js';
 import { attachRequestObservability, registerMetricsRoute, type ServiceMetrics } from './observability/metrics.js';
 import { anthropicCredentialNormalizer } from './routes/anthropic-messages.js';
 import { anthropicErrorHandler } from './routes/anthropic-errors.js';
+import { responsesErrorHandler } from './routes/responses-errors.js';
 
 /**
  * 统一错误响应体：OpenAI 兼容的 error 对象，含稳定错误码、可读消息与关联 ID。
@@ -72,7 +73,7 @@ export interface InferenceRouteDeps {
    * chat completions 真实分发处理器（routes/chat-dispatch.ts 工厂产物）。
    * 缺省时该路径维持 501 占位——seat-agent 连接配置（SEAT_AGENT_URL/TOKEN）未装配的
    * 部署态按占位运行，回滚开关与灰度顺序都落在装配层（server.ts）。
-   * `/v1/responses` 恒为 501 占位（add-openai-responses-api 接线）。
+   * `/v1/responses` 由可选 responses 处理器承接（add-openai-responses-api）。
    */
   dispatch?: (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply | void>;
   /**
@@ -81,6 +82,12 @@ export interface InferenceRouteDeps {
    * （design D1：不另造「messages 永远占位」分支）。
    */
   anthropicDispatch?: (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply | void>;
+  /**
+   * `/v1/responses` OpenAI Responses 兼容面处理器（routes/responses-dispatch.ts 工厂产物，
+   * add-openai-responses-api）。缺省时维持 501 占位（占位错误同样经本路由的 Responses
+   * 信封渲染——param:null，design D8：全路由错误信封统一）。
+   */
+  responses?: (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply | void>;
 }
 
 /** 501 占位 handler（brief Task 7 Step 4）：通过完整准入链后明确拒绝，绝不伪造成功。 */
@@ -106,6 +113,17 @@ export function registerInferenceRoutes(app: FastifyInstance, deps: InferenceRou
       app.register(async function anthropicMessagesScope(scope) {
         scope.setErrorHandler(anthropicErrorHandler);
         scope.post(path, { preHandler: [anthropicCredentialNormalizer, deps.admission] }, handler);
+      });
+      continue;
+    }
+    if (path === '/v1/responses') {
+      const handler = deps.responses ?? placeholder;
+      app.register(async function responsesScope(scope) {
+        // 路由级 errorHandler（design D8 评审裁定）：Responses OpenAI 信封
+        // `{error:{message,type,code,param,request_id}}` 只作用于本路由（含 preHandler
+        // 抛出的准入错误），shared/admission 全局信封与 chat 路径零影响。
+        scope.setErrorHandler(responsesErrorHandler);
+        scope.post(path, { preHandler: deps.admission }, handler);
       });
       continue;
     }
