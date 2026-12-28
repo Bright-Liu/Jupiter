@@ -1,4 +1,4 @@
-import { Gauge, type Registry } from 'prom-client';
+import { Counter, Gauge, type Registry } from 'prom-client';
 
 import { findMetricDefinition, metricNameSchema } from '@jupiter/contracts';
 
@@ -7,10 +7,11 @@ import type { CapacitySnapshot } from './capacity-snapshot-service.js';
 /**
  * 容量指标观测（add-capacity-control tasks.md 2.3 指标半边 / brief Task 2）。
  *
- * 命名纪律与 SchedulingMetrics 同款（镜像两层守护）：四个指标名全部取自
- * shared/contracts METRIC_CATALOG 的 §12.2 容量行，服务内不私造 jupiter_ 新指标名
- * （增补需走 OpenSpec 契约变更）；构造时逐名过 metricNameSchema 并对照注册表
- * fail-fast，同时校验注册表声明的标签与本类使用的标签一致，契约漂移在构造即暴露。
+ * 命名纪律与 SchedulingMetrics 同款（镜像两层守护）：五个指标名全部取自
+ * shared/contracts METRIC_CATALOG 的 §12.2 容量行与 complete-capacity-runtime 登记，
+ * 服务内不私造 jupiter_ 新指标名（增补需走 OpenSpec 契约变更）；构造时逐名过
+ * metricNameSchema 并对照注册表 fail-fast，同时校验注册表声明的标签与本类使用的标签
+ * 一致，契约漂移在构造即暴露。
  *
  * 四个 gauge 的写入语义（brief 裁定）：
  * - jupiter_slot_capacity（label=pod）：每次观测先 reset 清空全部标签序列再逐 pod
@@ -32,7 +33,7 @@ import type { CapacitySnapshot } from './capacity-snapshot-service.js';
  * 不持有观测间本地状态（观测函数以 reset+set 全量覆盖，无跨观测累加）。
  */
 
-/** 四个注册指标的常量名；构造时对照契约注册表校验。 */
+/** 五个注册指标的常量名；构造时对照契约注册表校验。 */
 export const CAPACITY_METRIC_NAMES = {
   /** 各 Pod 物理槽位容量（gauge，label=pod）。 */
   slotCapacity: 'jupiter_slot_capacity',
@@ -42,14 +43,17 @@ export const CAPACITY_METRIC_NAMES = {
   queueDepth: 'jupiter_queue_depth',
   /** 槽位利用率（gauge，无标签）。 */
   slotUtilization: 'jupiter_slot_utilization',
+  /** 排空候选排除计数（counter，无标签；complete-capacity-runtime #32）。 */
+  drainExcludedTotal: 'jupiter_drain_excluded_total',
 } as const;
 
-/** 本类四个名字的预期标签（必须与 METRIC_CATALOG 声明一致，漂移即抛错）。 */
+/** 本类五个名字的预期标签（必须与 METRIC_CATALOG 声明一致，漂移即抛错）。 */
 const EXPECTED_LABELS: Readonly<Record<string, readonly string[]>> = {
   [CAPACITY_METRIC_NAMES.slotCapacity]: ['pod'],
   [CAPACITY_METRIC_NAMES.activeTarget]: [],
   [CAPACITY_METRIC_NAMES.queueDepth]: [],
   [CAPACITY_METRIC_NAMES.slotUtilization]: [],
+  [CAPACITY_METRIC_NAMES.drainExcludedTotal]: [],
 };
 
 /**
@@ -84,9 +88,10 @@ export class CapacityMetrics {
   private readonly activeTarget: Gauge<string>;
   private readonly queueDepth: Gauge<string>;
   private readonly slotUtilization: Gauge<string>;
+  private readonly drainExcludedTotal: Counter<string>;
 
   constructor(deps: CapacityMetricsDeps) {
-    // 契约守护：四个名字逐条过两层校验（未登记名与标签漂移都在构造即抛错）。
+    // 契约守护：五个名字逐条过两层校验（未登记名与标签漂移都在构造即抛错）。
     for (const [name, labels] of Object.entries(EXPECTED_LABELS)) {
       assertRegisteredCapacityMetric(name, labels);
     }
@@ -112,6 +117,11 @@ export class CapacityMetrics {
       help: '槽位利用率',
       registers: [deps.registry],
     });
+    this.drainExcludedTotal = new Counter({
+      name: CAPACITY_METRIC_NAMES.drainExcludedTotal,
+      help: 'DrainExclusionSelector 每次 select 移除的排空候选数累计',
+      registers: [deps.registry],
+    });
   }
 
   /** 观测一份容量快照：四个 gauge 全量覆盖写（见类头注释写入语义）。 */
@@ -126,5 +136,15 @@ export class CapacityMetrics {
     this.queueDepth.set(snapshot.queueDepth);
     // brief 裁定：slotUtilization null（在岗上限和为 0）→ set 0，不产生 NaN 序列。
     this.slotUtilization.set(snapshot.slotUtilization ?? 0);
+  }
+
+  /**
+   * 排空排除计数（D4.5）：DrainExclusionSelector 每次 select 实际移除 N>0 个候选时调用。
+   * 0/负数不累计（无移除的 select 不改变计数值）；prom-client 无标签 counter 恒暴露
+   * 单条 0 起点序列，观测值在其上单调累加。
+   */
+  recordExcluded(count: number): void {
+    if (!Number.isFinite(count) || count <= 0) return;
+    this.drainExcludedTotal.inc(count);
   }
 }

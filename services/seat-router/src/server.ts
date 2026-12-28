@@ -14,6 +14,7 @@ import { AuditRepository } from './audit/audit-repository.js';
 import { registerInferenceRoutes, buildApp, type InferenceRouteDeps } from './app.js';
 import { createCallerAuthHook } from './auth/caller-auth.js';
 import { CapacityDrainRepository } from './capacity/capacity-drain-repository.js';
+import { CapacityMetrics } from './capacity/capacity-metrics.js';
 import { DrainExclusionSelector } from './capacity/drain-gate.js';
 import { createDrainingIdentityProvider } from './capacity/draining-targets.js';
 import { registerCapacityAdminRoutes } from './capacity/capacity-routes.js';
@@ -99,6 +100,11 @@ export interface ShutdownComponents {
   schedulingRedis?: ShutdownRedis;
   /** 派发栈后台循环（对账/心跳/事件清理）与其专用连接；未装配派发时缺省。 */
   schedulingBackground?: SchedulingBackgroundComponents;
+  /**
+   * 容量指标周期采集停止句柄（complete-capacity-runtime D5）：app.close 后、closeDb 前
+   * clearInterval，避免关停中 tick 撞到已关闭连接池；未装配指标时缺省。
+   */
+  stopCapacityMetrics?: () => void;
   pool: Pool;
   logger: ShutdownLogger;
 }
@@ -107,6 +113,7 @@ export interface ShutdownComponents {
  * 创建幂等的关停序列（runShutdown）。
  *
  * 顺序：app.close() → 派发栈后台定时器 clearInterval（对账/心跳/事件清理）→
+ * 容量指标周期采集 stop（complete-capacity-runtime D5）→
  * 准入 Redis quit → capacity Redis quit → 派发栈 Redis quit → 后台循环 Redis quit →
  * closeDb(pool)（db/client.ts 现成的池关闭函数：等在途查询结束、关闭全部空闲连接）。
  * app.close() 停收新请求并等在途请求自然完成（在途回合的续期定时器挂在回合终态，
@@ -127,6 +134,7 @@ export function createShutdownRunner(components: ShutdownComponents): () => Prom
     stopped = true;
     await components.app.close();
     components.schedulingBackground?.stop();
+    components.stopCapacityMetrics?.();
     await closeRedisGracefully(components.admissionRedis, components.logger);
     await closeRedisGracefully(components.capacityRedis, components.logger);
     if (components.schedulingRedis !== undefined) {
@@ -214,13 +222,20 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
   // 与调度/准入的 redis 实例隔离；粘滞扫描在同一连接上只用只读 SCAN/GET 单命令，
   // 不产生 MULTI/EXEC、剥不掉任何 WATCH（capacity-routes.ts 头注释），不违反独占约定。
   const capacityRedis = createAdmissionRedis(config.redisUrl, logger);
-  registerCapacityAdminRoutes(app, {
+  // 容量指标（complete-capacity-runtime 组3，design D5）：与 /metrics、请求指标共用
+  // ServiceMetrics.registry（prom-client 同名重复注册会抛错，全进程只构造一次）；
+  // 注入 capacity 路由启动周期采集，并同时作派发链排空排除计数 sink（D4.5）。
+  const capacityMetrics = new CapacityMetrics({ registry: metrics.registry });
+  const capacityRoutesHandle = registerCapacityAdminRoutes(app, {
     adminTokens: config.adminTokens,
     opsTokens: config.opsTokens,
     pool,
     redis: capacityRedis,
     trustedProxyCidrs: config.trustedProxyCidrs,
     slotCapacityPods: config.slotCapacityPods,
+    metrics: capacityMetrics,
+    capacityMetricsIntervalMs: config.capacityMetricsIntervalMs,
+    logger,
   });
   // 模型接口：鉴权 preHandler 与 RPM 限制器共享同一批仓库与 Redis 连接。
   const keys = new ApiKeyRepository(pool);
@@ -279,6 +294,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
       },
       responsesCompatDropUnsupported: config.responsesCompatDropUnsupported,
       capacityDrainGateEnabled: config.capacityDrainGateEnabled,
+      capacityMetrics,
     });
     dispatchHandler = stack;
     schedulingBackground = stack.background;
@@ -298,6 +314,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
     capacityRedis,
     schedulingRedis,
     schedulingBackground,
+    stopCapacityMetrics: capacityRoutesHandle.stopCapacityMetrics,
     pool,
     logger,
   });

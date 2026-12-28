@@ -80,14 +80,51 @@ describe('构造契约校验（镜像 SchedulingMetrics 两层守护）', () => 
     );
   });
 
-  it('四个名字在注册表里都是 gauge', () => {
-    for (const name of Object.values(CAPACITY_METRIC_NAMES)) {
+  it('注册表类型核对：四个容量 gauge + 排空排除 counter，标签与登记一致', () => {
+    // 四个容量 gauge。
+    for (const name of [
+      CAPACITY_METRIC_NAMES.slotCapacity,
+      CAPACITY_METRIC_NAMES.activeTarget,
+      CAPACITY_METRIC_NAMES.queueDepth,
+      CAPACITY_METRIC_NAMES.slotUtilization,
+    ] as const) {
       expect(findMetricDefinition(name)?.type).toBe('gauge');
     }
+    // complete-capacity-runtime 登记的排空排除 counter。
+    expect(findMetricDefinition(CAPACITY_METRIC_NAMES.drainExcludedTotal)?.type).toBe('counter');
     expect(findMetricDefinition(CAPACITY_METRIC_NAMES.slotCapacity)?.labels).toEqual(['pod']);
     expect(findMetricDefinition(CAPACITY_METRIC_NAMES.activeTarget)?.labels).toEqual([]);
     expect(findMetricDefinition(CAPACITY_METRIC_NAMES.queueDepth)?.labels).toEqual([]);
     expect(findMetricDefinition(CAPACITY_METRIC_NAMES.slotUtilization)?.labels).toEqual([]);
+    expect(findMetricDefinition(CAPACITY_METRIC_NAMES.drainExcludedTotal)?.labels).toEqual([]);
+  });
+});
+
+describe('recordExcluded（排空排除 counter，D4.5）', () => {
+  it('正数按值累计；多次调用单调累加', async () => {
+    const registry = new Registry();
+    const metrics = new CapacityMetrics({ registry });
+
+    metrics.recordExcluded(2);
+    metrics.recordExcluded(1);
+
+    const series = await gaugeSeries(registry, CAPACITY_METRIC_NAMES.drainExcludedTotal);
+    expect(series).toEqual([{ labels: {}, value: 3 }]);
+  });
+
+  it('0 与负数不累计：计数值停留在 prom-client 无标签 counter 的 0 起点', async () => {
+    const registry = new Registry();
+    const metrics = new CapacityMetrics({ registry });
+
+    metrics.recordExcluded(0);
+    metrics.recordExcluded(-1);
+    metrics.recordExcluded(Number.NaN);
+    metrics.recordExcluded(Number.POSITIVE_INFINITY);
+
+    // prom-client 无标签 counter 恒暴露单条序列（0 起点），跳过非法入参即停在 0。
+    expect(await gaugeSeries(registry, CAPACITY_METRIC_NAMES.drainExcludedTotal)).toEqual([
+      { labels: {}, value: 0 },
+    ]);
   });
 });
 

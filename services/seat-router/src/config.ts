@@ -65,6 +65,12 @@ export interface AppConfig {
    * D4.5）：false 时装配裸 CandidateSelector，不构造 draining 名单 provider、不增加额外读。
    */
   capacityDrainGateEnabled: boolean;
+  /**
+   * 容量指标周期采集间隔毫秒（CAPACITY_METRICS_INTERVAL_MS，默认 60000，complete-capacity-runtime
+   * D5）：遥测周期属运维配置，走环境变量而非 capacity_config.evaluation_interval_ms
+   * （后者语义是未启用的 auto 评估间隔，不复用）。
+   */
+  capacityMetricsIntervalMs: number;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -168,6 +174,8 @@ const EnvSchema = z.object({
   // complete-capacity-runtime D4.5：排空候选过滤开关（envBool 只接受字面量 true/false，
   // '1'/'yes'/空串等都按非法报告变量名，与调度可靠性开关同款）。
   CAPACITY_DRAIN_GATE_ENABLED: envBool.optional(),
+  // complete-capacity-runtime D5：容量指标周期采集间隔（正整数毫秒，缺省 60000）。
+  CAPACITY_METRICS_INTERVAL_MS: z.coerce.number().int().positive().optional(),
 });
 
 /** 本地回合超时缺省值（毫秒）：默认续期开启时 90s < 120s TTL，升级即兼容。 */
@@ -294,6 +302,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       values.SCHEDULING_EVENT_PRUNE_BATCH_SIZE ?? DEFAULT_SCHEDULING_EVENT_PRUNE_BATCH_SIZE,
     responsesCompatDropUnsupported: values.RESPONSES_COMPAT_DROP_UNSUPPORTED ?? false,
     capacityDrainGateEnabled: values.CAPACITY_DRAIN_GATE_ENABLED ?? true,
+    capacityMetricsIntervalMs: values.CAPACITY_METRICS_INTERVAL_MS ?? 60_000,
   };
 }
 

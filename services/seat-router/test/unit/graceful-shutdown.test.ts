@@ -47,6 +47,7 @@ function makeHarness(options: {
   failBackgroundRedisQuit?: boolean;
   withBackground?: boolean;
   withSchedulingRedis?: boolean;
+  withCapacityMetricsStop?: boolean;
 } = {}): Harness {
   const calls: string[] = [];
   const warn = vi.fn();
@@ -56,6 +57,13 @@ function makeHarness(options: {
         calls.push('app.close');
       },
     },
+    ...(options.withCapacityMetricsStop
+      ? {
+          stopCapacityMetrics: () => {
+            calls.push('capacity-metrics.stop');
+          },
+        }
+      : {}),
     admissionRedis: {
       quit: async () => {
         if (options.failAdmissionRedisQuit) throw new Error('connection broken');
@@ -143,6 +151,29 @@ describe('createShutdownRunner', () => {
     expect(calls).toEqual([
       'app.close',
       'scheduling-background.stop',
+      'admission-redis.quit',
+      'capacity-redis.quit',
+      'scheduling-redis.quit',
+      'scheduling-background.redis.quit',
+      'pool.end',
+    ]);
+  });
+
+  it('stops capacity metrics collection after app.close and before any redis quit (complete-capacity-runtime D5)', async () => {
+    const { components, calls } = makeHarness({
+      withBackground: true,
+      withSchedulingRedis: true,
+      withCapacityMetricsStop: true,
+    });
+
+    await createShutdownRunner(components)();
+
+    // 容量指标 clearInterval 在 app.close（在途排空）之后、任一 Redis quit 之前：
+    // 关停中不再产生新的快照采集，tick 不会撞到已关闭的连接池。
+    expect(calls).toEqual([
+      'app.close',
+      'scheduling-background.stop',
+      'capacity-metrics.stop',
       'admission-redis.quit',
       'capacity-redis.quit',
       'scheduling-redis.quit',

@@ -27,6 +27,8 @@ import { CapacityDrainRepository, type CapacityDrainRecord } from './capacity-dr
 import { CapacityEventRepository } from './capacity-event-repository.js';
 import { CAPACITY_EVENT_KINDS } from './capacity-events.js';
 import { checkActiveTarget } from './capacity-limits.js';
+import { CapacityMetrics } from './capacity-metrics.js';
+import { CapacityMetricsReporter } from './capacity-metrics-reporter.js';
 import {
   CapacitySnapshotService,
   type CapacitySnapshot,
@@ -102,6 +104,21 @@ export interface CapacityAdminRouteDeps {
   trustedProxyCidrs: readonly string[];
   /** 各 Pod 物理槽位容量（SLOT_CAPACITY_PODS 解析产物）；快照的静态槽位源。 */
   slotCapacityPods: Record<string, number>;
+  /**
+   * 容量指标观测面（complete-capacity-runtime 组3，design D5）：注入（生产传与 /metrics
+   * 同 Registry 的 CapacityMetrics 实例）时模块启动周期采集 reporter；缺省（测试装配）
+   * 不构造 reporter、不启动 interval。全进程只注册一次——prom-client 同名重复注册会抛错。
+   */
+  metrics?: CapacityMetrics;
+  /** 周期采集间隔毫秒（CAPACITY_METRICS_INTERVAL_MS 解析值）；缺省 60000。 */
+  capacityMetricsIntervalMs?: number;
+  /** 采集失败告警（tick reject 只 warn 不崩溃，design D5）。 */
+  logger?: { warn(obj: Record<string, unknown>, message: string): void };
+}
+
+/** registerCapacityAdminRoutes 的返回： reporter 停止句柄（未装配指标时为 no-op，可重复调用）。 */
+export interface CapacityAdminRoutesHandle {
+  stopCapacityMetrics: () => void;
 }
 
 function isoOrNull(value: Date | null): string | null {
@@ -599,7 +616,7 @@ export class CapacityControlService {
 
 // ---- 路由注册 ----
 
-export function registerCapacityAdminRoutes(app: FastifyInstance, deps: CapacityAdminRouteDeps): void {
+export function registerCapacityAdminRoutes(app: FastifyInstance, deps: CapacityAdminRouteDeps): CapacityAdminRoutesHandle {
   const requireAdmin = adminAuth(deps, 'admin');
   const requireReader = adminAuth(deps, 'ops');
   const { trustedProxyCidrs } = deps;
@@ -640,6 +657,20 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
   });
 
   const control = new CapacityControlService({ pool: deps.pool, config: configRepository });
+
+  // 周期指标采集（complete-capacity-runtime 组3，design D5）：注入 CapacityMetrics 时与
+  // 七端点共用同一 snapshotService 实例/数据源；立即异步触发一次 tick 再 setInterval
+  // （timer unref），失败只 warn。缺省（测试装配）不构造 reporter。
+  let reporter: CapacityMetricsReporter | undefined;
+  if (deps.metrics !== undefined) {
+    reporter = new CapacityMetricsReporter({
+      snapshot: () => snapshotService.snapshot(),
+      metrics: deps.metrics,
+      intervalMs: deps.capacityMetricsIntervalMs ?? 60_000,
+      logger: deps.logger,
+    });
+    reporter.start();
+  }
 
   // ---- 读：容量总览（快照 + 配置摘要 + dataQuality） ----
   app.get('/admin/v1/capacity', { preHandler: requireReader }, async () => {
@@ -762,4 +793,8 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
     void reply.status(201);
     return { event: capacityEventDto(event) };
   });
+
+  return {
+    stopCapacityMetrics: () => reporter?.stop(),
+  };
 }

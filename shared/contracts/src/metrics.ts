@@ -146,6 +146,15 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     description: '槽位利用率',
     source: '生产设计篇 §12.2 容量行',
   },
+  // 排空候选排除计数（complete-capacity-runtime tasks 3.1，D4.5）：DrainExclusionSelector
+  // 每次 select 实际移除的排空候选数累计。无标签——身份维度基数无上界，绝不进标签。
+  {
+    name: 'jupiter_drain_excluded_total',
+    type: 'counter',
+    labels: [],
+    description: 'DrainExclusionSelector 每次 select 移除的排空候选数累计',
+    source: 'complete-capacity-runtime #32',
+  },
   // agy 运行时指标（harden-agy-runtime tasks 2.1 登记）：agy-shell /internal/metrics 与
   // seat-agent /metrics 聚合面共同消费。回合耗时信号复用上方已登记的
   // jupiter_request_duration_ms（agy-shell 按 caller_id/channel 口径写入，聚合层不改名，

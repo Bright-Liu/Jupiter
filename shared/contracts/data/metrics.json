@@ -109,6 +109,13 @@
       "type": "gauge"
     },
     {
+      "description": "DrainExclusionSelector 每次 select 移除的排空候选数累计",
+      "labels": [],
+      "name": "jupiter_drain_excluded_total",
+      "source": "complete-capacity-runtime #32",
+      "type": "counter"
+    },
+    {
       "description": "agy 进程启动失败计数（reason：sha_mismatch=发布物摘要校验未通过；config_missing=收据与期望摘要均未配置）",
       "labels": [
         "reason"

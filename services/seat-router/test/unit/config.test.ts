@@ -283,3 +283,26 @@ describe('loadConfig: CAPACITY_DRAIN_GATE_ENABLED', () => {
     }
   });
 });
+
+// complete-capacity-runtime tasks 3.6：容量指标周期采集间隔（D5，默认 60000）。
+describe('loadConfig: CAPACITY_METRICS_INTERVAL_MS', () => {
+  it('defaults to 60000 ms when unset', () => {
+    const config = loadConfig(VALID_MINIMAL_ENV);
+    expect(config.capacityMetricsIntervalMs).toBe(60_000);
+  });
+
+  it('accepts an explicit positive integer', () => {
+    const config = loadConfig({ ...VALID_MINIMAL_ENV, CAPACITY_METRICS_INTERVAL_MS: '15000' });
+    expect(config.capacityMetricsIntervalMs).toBe(15_000);
+  });
+
+  it('rejects zero, negatives, non-integers and non-numeric values by name', () => {
+    for (const badValue of ['0', '-1000', '1.5', 'abc', '']) {
+      const error = expectConfigError({ ...VALID_MINIMAL_ENV, CAPACITY_METRICS_INTERVAL_MS: badValue });
+      expect(error.message, badValue).toContain('CAPACITY_METRICS_INTERVAL_MS');
+      if (badValue !== '') {
+        expect(error.message, badValue).not.toContain(badValue);
+      }
+    }
+  });
+});

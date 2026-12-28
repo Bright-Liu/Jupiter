@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { findMetricDefinition, metricNameSchema } from '@jupiter/contracts';
 
+import { CapacityMetrics } from '../../src/capacity/capacity-metrics.js';
 import {
   ANONYMOUS_CALLER_ID,
   METRIC_NAMES,
@@ -181,5 +182,59 @@ describe('/metrics 暴露', () => {
     expect(body).not.toContain('sk-seat-');
     expect(body).not.toContain('prompt');
     expect(body).not.toContain('Bearer');
+  });
+});
+
+// complete-capacity-runtime D5：容量指标与既有指标同口输出（共享 ServiceMetrics.registry）。
+describe('容量指标同口输出（CapacityMetrics 挂 ServiceMetrics.registry）', () => {
+  /** 构造一份最小合法容量快照（空池全零）。 */
+  function makeSnapshot() {
+    return {
+      collectedAtMs: 1_700_000_000_000,
+      slotCapacity: { total: 0, perPod: {} },
+      activeTarget: null,
+      actualActive: 0,
+      stateCounts: {
+        reserve: 0,
+        cold: 0,
+        warm_idle: 0,
+        busy: 0,
+        rate_limited: 0,
+        cooldown: 0,
+        frozen: 0,
+      },
+      dispatchableConcurrency: 0,
+      queueDepth: 0,
+      dispatchWaitP95Ms: null,
+      slotUtilization: null,
+      inflightTotal: 0,
+      reserve: 0,
+      loginsLastHour: 0,
+      loginFailureRate: null,
+      stickyBindings: 0,
+      rebindsLastHour: 0,
+      dataQuality: {
+        queue: 'dispatch_rejects_no_queue_subsystem',
+        logins: 'login_pipeline_not_wired_stub',
+        cache: 'baseline_not_established_e7_pending',
+      },
+    } as const;
+  }
+
+  it('observeCapacity 与 recordExcluded 的序列出现在 render 输出里', async () => {
+    const metrics = new ServiceMetrics();
+    const capacity = new CapacityMetrics({ registry: metrics.registry });
+    metrics.observeResponse({ route: '/v1/chat/completions', statusCode: 401 });
+    capacity.observeCapacity(makeSnapshot());
+    capacity.recordExcluded(2);
+
+    const body = await metrics.render();
+    expect(body).toContain('jupiter_slot_capacity');
+    expect(body).toContain('jupiter_active_target');
+    expect(body).toContain('jupiter_queue_depth');
+    expect(body).toContain('jupiter_slot_utilization');
+    expect(body).toContain('jupiter_drain_excluded_total 2');
+    // 既有指标不受影响，同口输出。
+    expect(body).toContain('jupiter_request_rejections_total');
   });
 });

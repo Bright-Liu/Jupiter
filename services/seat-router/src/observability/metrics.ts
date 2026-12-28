@@ -38,7 +38,12 @@ export const METRIC_NAMES = {
  */
 export const ANONYMOUS_CALLER_ID = '__anonymous__';
 
-/** 通道标签占位：dispatch（通道调度）尚未接入，所有请求都还没有上游通道。 */
+/**
+ * 通道标签占位：模型请求的通道（channel）维度真实取值尚未落地——add-seat-dispatch 合并后
+ * 派发链（DispatchService→seat-agent）已接入，但本指标的 channel 标签仍固定写
+ * UNROUTED_CHANNEL='unrouted'（observeResponse 内），上游通道/渠道的归因维度待后续 change
+ * 契约扩展后填充；标签占位值保证序列稳定，后续接入时按同序列语义迁移。
+ */
 export const UNROUTED_CHANNEL = 'unrouted';
 
 /** 一次响应结束时的可观测事实；由请求可观测钩子从请求上下文收集。 */
