@@ -287,8 +287,9 @@ export async function restoreBreaker(
 
 // ---------- 熔断当前态重建（design 4.5） ----------
 //
-// 无「查询熔断器当前状态」GET 端点（tasks 1.6，承接 add-seat-pool-scheduling
-// 收尾或 complete-capacity-runtime）。过渡方案：分别取 kind ∈
+// 后端当前没有「查询熔断器当前状态」GET 端点（complete-console-operations
+// tasks 1.6 记录的事实；complete-capacity-runtime 正在并行实施取消排空端点，
+// 若其后续补状态查询端点，本重建策略整体替换）。过渡方案：分别取 kind ∈
 // {pool_breaked, channel_frozen, channel_restored} 的最新一条事件（bigserial
 // 单调，取「最新」= 以 limit=1 读 total、再取末页 1 条，两次请求/kind；事件
 // 量超过单页也不漏），按 event_id 取三个 kind 里最后一条：

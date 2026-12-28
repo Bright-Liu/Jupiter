@@ -14,7 +14,7 @@ export function getApiMode(): ApiMode {
 
 /**
  * 页面不可用的原因分类：
- * - backend：后端尚未接线，只可能出现在 live 模式；
+ * - backend：mock 模式下页面未注册 fixtures（接线缺口）；live 模式九页已全接线，不再出现；
  * - auth：缺少或丢失管理员凭证，页面改为渲染 token 输入；
  * - request：管理 API 请求失败或响应不符契约。
  */

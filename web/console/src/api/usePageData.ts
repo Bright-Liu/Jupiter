@@ -8,7 +8,7 @@ import { BackendNotReadyError } from './live.js';
 /**
  * 页面取数 hook：挂载时按当前模式加载，卸载后不再写状态。
  * 失败按原因分类成 not_ready，页面据此选择占位、凭证输入或错误提示：
- * - 后端未接线得到 backend；
+ * - mock 模式 fixtures 未注册得到 backend（live 九页已全接线，不再出现）；
  * - 缺少管理员凭证得到 auth；
  * - 其余失败（管理 API 报错、网络不通、响应不符契约）得到 request，提示按错误码语义翻译。
  * refreshKey 变化时重新加载（增改后刷新列表、凭证变化时重取）。

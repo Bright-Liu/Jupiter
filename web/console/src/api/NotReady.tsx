@@ -1,13 +1,14 @@
 /**
- * 未就绪占位组件（task 1.4）：live 模式下未接线页面展示原因，
- * 不渲染任何伪造数据。
+ * 未就绪占位组件：页面取数 not_ready 时兜底展示原因，不渲染任何伪造数据。
+ * live 模式九页已全接线，整页级 not_ready 现仅出现在 mock 模式 fixtures
+ * 未注册的接线缺口（complete-console-operations task 1.4 后不再有 live 缺页）。
  */
 export function NotReadyPlaceholder({ page, reason }: { page: string; reason: string }) {
   return (
     <div className="notready" role="status" data-testid="not-ready">
       <b>{page} · 后端未接线</b>
       <div className="why">{reason}</div>
-      <div className="why">live 模式下该页面尚未接入真实 API，不展示模拟数据。</div>
+      <div className="why">后端数据不可用，不展示模拟数据。</div>
     </div>
   );
 }
