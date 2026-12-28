@@ -87,7 +87,7 @@ function toEvent(row: EventRow): SchedulingEventRecord {
 }
 
 /**
- * scheduling_events 的数据访问（只追加：append + list，不提供 update/delete）。
+ * scheduling_events 的数据访问（append + list + 保留期清理；不提供通用 update/delete）。
  * 所有 SQL 参数化，过滤列名来自固定白名单映射，表名依赖连接池固定在 seat_control 的 search_path。
  * details 的形状校验归应用层 zod（各 kind 有自己的 schema），仓库层只管持久化往返。
  */
@@ -138,5 +138,32 @@ export class SchedulingEventRepository {
       [...values, query.limit, query.offset]
     );
     return { events: pageResult.rows.map(toEvent), total: Number(totalResult.rows[0]?.count ?? 0) };
+  }
+
+  /**
+   * 保留期分批清理（harden-dispatch-state-machine D6 / tasks.md 9.2）：删除 ts 早于
+   * cutoff 的事件行，单批上限 batchSize，循环到本批删除 0 行为止。SQL 参数化、列名
+   * 与表名固定，不接受调用方传表名/SQL 片段；append/list 语义不变。
+   * 子查询按 event_id 排序定界（idx_scheduling_events 主键序），DELETE 走 IN 子查询，
+   * 分批限锁避免长事务。返回总删除行数与批次数，供指标与结构化日志消费。
+   */
+  async pruneExpiredEvents(input: { cutoff: Date; batchSize: number }): Promise<{ deleted: number; batches: number }> {
+    const { cutoff, batchSize } = input;
+    let deleted = 0;
+    let batches = 0;
+    for (;;) {
+      const result = await this.runner.query<{ event_id: string }>(
+        `DELETE FROM scheduling_events
+         WHERE event_id IN (
+           SELECT event_id FROM scheduling_events WHERE ts < $1 ORDER BY event_id LIMIT $2
+         ) RETURNING event_id`,
+        [cutoff, batchSize]
+      );
+      batches += 1;
+      const rowsInBatch = result.rows.length;
+      deleted += rowsInBatch;
+      if (rowsInBatch < batchSize) break;
+    }
+    return { deleted, batches };
   }
 }

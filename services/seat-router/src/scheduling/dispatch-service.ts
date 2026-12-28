@@ -8,6 +8,7 @@ import type { IdentityState } from '@jupiter/contracts';
 import { CANDIDATE_EXCLUSION_REASONS } from './candidate-selector.js';
 import type { CandidateSelector, CandidateExclusion } from './candidate-selector.js';
 import type { SchedulingEventRepository } from './scheduling-event-repository.js';
+import type { DispatchReliabilityMetrics } from './reliability-metrics.js';
 import type { RoundContentSink, SeatAgentClient, SeatDispatchResult } from './seat-agent.js';
 import type { SchedulingSessionKey } from './session-resolver.js';
 import type { StickyManager } from './sticky-manager.js';
@@ -65,6 +66,11 @@ import { SchedulingUnavailableError } from './scheduling-errors.js';
  * sticky/selector/store/agent/events/podId，但「最早冷却截止」需要 PG 权威的 cooldownUntil，
  * CandidateSelector 的输出只有排除原因不带截止时刻，故追加第 6 项
  * `identities: Pick<IdentityRepository, 'findById'>`，只读不写。
+ *
+ * harden-dispatch-state-machine 增补（design D3/D4）：占用成功并 CAS busy 后启动在途
+ * 租约续期定时器（默认开，间隔 floor(TTL/3)，lost 停表、failed 下拍重试、终态统一
+ * stop）；resolveBinding 命中非悬空绑定时 best-effort 粘滞续期（默认开，失败不阻断）。
+ * 两者的结果都进已登记指标，开关关闭时行为与本文件旧版完全一致。
  *
  * DispatchOutcome 的 'unavailable' 分支按 brief 逐字保留在 union 里，但 dispatchRound 对
  * 无可用身份一律抛 SchedulingUnavailableError（brief 指定的失败信号），不会以该 status
@@ -185,6 +191,16 @@ function nowMs(): number {
   return Date.now();
 }
 
+/** 结构化事件日志最小面（pino Logger 结构性满足，测试注入捕获桩）。 */
+export interface DispatchServiceLogger {
+  warn(obj: Record<string, unknown>, message: string): void;
+}
+
+/** 续期定时器句柄：stop 幂等清表，回合终态路径统一调用（design D3）。 */
+export interface LeaseRenewalTimer {
+  stop(): void;
+}
+
 export class DispatchService {
   private readonly sticky: StickyManager;
   private readonly selector: CandidateSelector;
@@ -195,6 +211,14 @@ export class DispatchService {
   /** 本副本标识：CAS busy 时写入 entry.pod，供健康判定与排查归属。 */
   private readonly podId: string;
   private readonly leaseTtlMs: number;
+  /** 租约续期开关（DISPATCH_LEASE_RENEW_ENABLED，默认 true；关闭时回合零续期定时器）。 */
+  private readonly leaseRenewEnabled: boolean;
+  /** 续期间隔（毫秒）：默认 floor(TTL/3)，配置层已保证 0 < interval < TTL。 */
+  private readonly leaseRenewIntervalMs: number;
+  /** 粘滞命中续期开关（SCHEDULING_STICKY_RENEW_ENABLED，默认 true）。 */
+  private readonly stickyRenewEnabled: boolean;
+  private readonly metrics?: DispatchReliabilityMetrics;
+  private readonly logger?: DispatchServiceLogger;
   private readonly onUpstreamError?: UpstreamFaultDisposition;
 
   constructor(deps: {
@@ -208,6 +232,16 @@ export class DispatchService {
     podId: string;
     /** 并发租约 TTL（毫秒），默认 DEFAULT_LEASE_TTL_MS；同一身份宜保持统一 TTL。 */
     leaseTtlMs?: number;
+    /** 租约续期开关，默认 true（harden-dispatch-state-machine D3）。 */
+    leaseRenewEnabled?: boolean;
+    /** 续期间隔（毫秒），默认 floor(leaseTtlMs/3)。 */
+    leaseRenewIntervalMs?: number;
+    /** 粘滞命中续期开关，默认 true（harden-dispatch-state-machine D4）。 */
+    stickyRenewEnabled?: boolean;
+    /** 可靠性指标（续期/粘滞续期计数）；缺省不计数。 */
+    metrics?: DispatchReliabilityMetrics;
+    /** 结构化日志（续期 lost/failed 与粘滞续期失败 warn）；缺省静默。 */
+    logger?: DispatchServiceLogger;
     /** 上游故障处置回调（FaultHandler 接线点）；缺省时 upstream_error 只释放不处置。 */
     onUpstreamError?: UpstreamFaultDisposition;
   }) {
@@ -219,6 +253,11 @@ export class DispatchService {
     this.agent = deps.agent;
     this.podId = deps.podId;
     this.leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    this.leaseRenewEnabled = deps.leaseRenewEnabled ?? true;
+    this.leaseRenewIntervalMs = deps.leaseRenewIntervalMs ?? Math.floor(this.leaseTtlMs / 3);
+    this.stickyRenewEnabled = deps.stickyRenewEnabled ?? true;
+    this.metrics = deps.metrics;
+    this.logger = deps.logger;
     this.onUpstreamError = deps.onUpstreamError;
   }
 
@@ -241,6 +280,8 @@ export class DispatchService {
     if (binding !== null) {
       const stickyRecord = selection.candidates.find((record) => record.identityId === binding.identityId);
       if (stickyRecord !== undefined) {
+        // 命中即续期（D4）：活跃长会话不因固定 TTL 静默断上下文。
+        await this.renewStickyOnHit(req.session);
         orderedCandidates = [stickyRecord];
       } else {
         const exclusionReason = selection.excluded.find(
@@ -248,14 +289,18 @@ export class DispatchService {
         )?.reason;
         if (exclusionReason === undefined) {
           // 绑定指向的身份既不在候选也不在排除名单：身份已从 PG 删除，绑定悬空。
-          // 先清掉悬空绑定（下回合起按无绑定会话正常选身份），本回合按无可用拒绝；
-          // 哨兵 binding_dangling 记入事件 details，不进 rebindReason。
+          // 悬空绑定不续期（本回合就要清掉它）：先 clear（下回合起按无绑定会话正常选
+          // 身份），本回合按无可用拒绝；哨兵 binding_dangling 记入事件 details，不进
+          // rebindReason。
           await this.sticky.clear(req.session);
           return await this.rejectUnavailable(req, selection.excluded, 'selection', {
             identityId: binding.identityId,
             reason: 'binding_dangling',
           });
         }
+        // 命中即续期（D4，与本轮是否最终成功派发无关）：被暂态原因拒绝的会话仍是活跃
+        // 会话，保留绑定利于客户端重试；重绑定路径最终 bind 覆盖写，续期只是过渡延寿。
+        await this.renewStickyOnHit(req.session);
         if (!isRebindEligibleReason(exclusionReason)) {
           // 白名单外的排除不重建绑定：会话迁移修不了暂态/配置类问题，拒绝并保留绑定。
           return await this.rejectUnavailable(req, selection.excluded, 'selection', {
@@ -297,15 +342,91 @@ export class DispatchService {
     // 占用成功 → CAS busy（pod=本实例）。迁移失败不阻断派发：租约已持有，照常进行。
     await this.casTransition(identityId, () => this.busyEntry());
 
+    // 长回合租约续期（harden-dispatch-state-machine D3 / tasks.md 6.2）：CAS busy 后启动，
+    // 间隔 DISPATCH_LEASE_RENEW_INTERVAL_MS（默认 floor(TTL/3)）。try/finally 保证
+    // completed/cancelled/timeout/upstream_error 与任何异常路径都不遗留定时器。
+    const leaseRenewal = this.startLeaseRenewal(identityId, leaseId);
+    try {
+      const result = await this.runAgentRound(req, identityId, carriedUpstreamSessionId, leaseId);
+      return await this.settleRound(req, {
+        identityId,
+        leaseId,
+        binding,
+        rebindReason,
+        result,
+      });
+    } finally {
+      leaseRenewal?.stop();
+    }
+  }
 
-    const result = await this.runAgentRound(req, identityId, carriedUpstreamSessionId, leaseId);
-    return this.settleRound(req, {
-      identityId,
-      leaseId,
-      binding,
-      rebindReason,
-      result,
-    });
+  // ---- 在途租约续期与粘滞命中续期（harden-dispatch-state-machine D3/D4） ----
+
+  /**
+   * 启动本回合的租约续期定时器：间隔 leaseRenewIntervalMs，每拍调
+   * renewInflightLease 续同一 leaseId。续期结果计
+   * jupiter_dispatch_lease_renewals_total{result}：renewed 正常；lost 表示 field 已过期
+   * 或消失（记 warn 并停止本轮续期，但不强行中止上游回合——进程内没有安全中止 agy
+   * 回合的手段，最终 release 仍是幂等 no-op）；failed 为 Redis 命令异常（下一节拍重试，
+   * 定时器不自杀）。开关关闭时返回 undefined（不创建定时器）。timer unref。
+   */
+  private startLeaseRenewal(identityId: string, leaseId: string): LeaseRenewalTimer | undefined {
+    if (!this.leaseRenewEnabled) return undefined;
+    const timer = setInterval(() => {
+      void this.renewLeaseOnce(identityId, leaseId, timer);
+    }, this.leaseRenewIntervalMs);
+    timer.unref();
+    return {
+      stop: () => {
+        clearInterval(timer);
+      },
+    };
+  }
+
+  /** 单拍续期：renewed/lost/failed 三态计数与告警；lost 停表，failed 留表下拍重试。 */
+  private async renewLeaseOnce(
+    identityId: string,
+    leaseId: string,
+    timer: NodeJS.Timeout
+  ): Promise<void> {
+    try {
+      const result = await this.store.renewInflightLease(identityId, leaseId, this.leaseTtlMs);
+      if (result.renewed) {
+        this.metrics?.incLeaseRenewal('renewed');
+        return;
+      }
+      // lost：租约 field 已过期或消失（如 Redis 故障切换丢键）。
+      this.metrics?.incLeaseRenewal('lost');
+      this.logger?.warn(
+        { identityId, leaseId },
+        'dispatch lease lost; renewal stopped for this round'
+      );
+      clearInterval(timer);
+    } catch (error) {
+      // failed：Redis 命令异常；下一节拍重试，不中断回合、不自杀定时器。
+      this.metrics?.incLeaseRenewal('failed');
+      this.logger?.warn(
+        { err: error, identityId, leaseId },
+        'dispatch lease renewal failed; will retry next tick'
+      );
+    }
+  }
+
+  /**
+   * 粘滞命中续期（D4）：resolveBinding 得到非空绑定且未判悬空时调用一次，受
+   * SCHEDULING_STICKY_RENEW_ENABLED 控制。best-effort：失败只计
+   * jupiter_sticky_renewals_total{result='failed'} 与 warn，不改变选号、不抛进主链路；
+   * 成功计 {result='renewed'}。续期不修改 binding、不推进 generation、不写事件。
+   */
+  private async renewStickyOnHit(session: SchedulingSessionKey): Promise<void> {
+    if (!this.stickyRenewEnabled) return;
+    try {
+      await this.sticky.touch(session);
+      this.metrics?.incStickyRenewal('renewed');
+    } catch (error) {
+      this.metrics?.incStickyRenewal('failed');
+      this.logger?.warn({ err: error }, 'sticky binding renewal failed; dispatch continues');
+    }
   }
 
   // ---- 派发与竞速 ----

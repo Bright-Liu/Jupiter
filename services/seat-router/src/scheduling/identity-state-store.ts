@@ -10,6 +10,8 @@ import {
 } from '@jupiter/contracts';
 import type { Redis } from 'ioredis';
 
+import type { DispatchReliabilityMetrics } from './reliability-metrics.js';
+
 /**
  * 调度身份状态存储（tasks.md 1.2：Redis 七态 / 并发租约 / 429 计数 / 粘滞绑定）。
  *
@@ -30,10 +32,14 @@ import type { Redis } from 'ioredis';
  * 并发租约形态（与 admission 一致，见 src/admission/concurrency-limiter.ts + scripts/concurrency.lua）：
  * - HASH，field=服务端 randomUUID()，value=过期毫秒时间，键级 PEXPIRE=租约 TTL。
  * - release 先 HGET 原子校验 field 存在且未过期才 HDEL（WATCH/MULTI 保证）；过期或不存在
- *   返回 false 且绝不影响其他 field——「旧 Pod 过期租约释放不了新占用」的存储层保证。
- * - countInflight 只数 value > nowMs 的 field（读侧过滤，不做破坏性清理）。
- * - 同一身份的租约 TTL 应保持统一：键级 PEXPIRE 取最新一次 acquire 的 TTL，若混用悬殊的
- *   TTL，短 TTL acquire 会缩短整个键的存活（admission 场景全租约同 TTL，无此问题）。
+ *   返回 false 且绝不影响其他 field——「旧 Pod 过期租约释放不了新占用」的存储层保证；
+ *   release 遇到自身已过期的 field 时只 HDEL 该 field（惰性回收，仍返回 false）。
+ * - countInflight 只数 value > nowMs 的 field（读侧过滤）。
+ * - 惰性回收（harden-dispatch-state-machine D5）：acquire 的占用事务顺带 HDEL 本次扫描
+ *   发现的过期 field，release 回收自身过期 field；损坏 field 一律保留；键级 PEXPIRE
+ *   继续作为整键无活跃 field 时的最终回收。
+ * - 同一身份的租约 TTL 应保持统一：键级 PEXPIRE 取最新一次 acquire/renew 的 TTL，若混用
+ *   悬殊的 TTL，短 TTL acquire 会缩短整个键的存活（admission 场景全租约同 TTL，无此问题）。
  *
  * 原子性纪律（本模块不新增任何 Lua 脚本）：
  * - 多步读改写（CAS、release 校验删除、429 窗口重置、冷却 TTL 伸缩）一律 WATCH/MULTI
@@ -150,6 +156,21 @@ function hashNumberOrNull(raw: string | null | undefined): number | null {
 }
 
 /**
+ * 过期租约 field 筛选纯函数（harden-dispatch-state-machine D5 / tasks.md 8.3）：
+ * value 为有限数字且 <= nowMs 的 field 判过期（等于 now 即到期，与全仓到期比较口径一致）；
+ * 非有限数字（损坏值）不删，保留给调用方 warn。只筛列表，不做任何 IO。
+ */
+export function collectExpiredFields(entries: Record<string, string>, nowMs: number): string[] {
+  const expired: string[] = [];
+  for (const [field, rawExpireAt] of Object.entries(entries)) {
+    const expireAt = hashNumberOrNull(rawExpireAt);
+    if (expireAt === null) continue;
+    if (expireAt <= nowMs) expired.push(field);
+  }
+  return expired;
+}
+
+/**
  * 调度身份状态存储。键组件校验由 contracts 完成（Zod 抛 ZodError），本模块只负责
  * 前缀拼接、JSON 编解码、WATCH/MULTI 原子语义与 TTL 纪律。
  */
@@ -157,6 +178,7 @@ export class IdentityStateStore {
   private readonly redis: Redis;
   private readonly stickyTtlMs: number;
   private readonly logger?: StoreEventLogger;
+  private readonly metrics?: DispatchReliabilityMetrics;
 
   /** 实例级 watch 互斥锁的队尾 promise（见头注释「实例级互斥契约」）。 */
   private watchLockTail: Promise<unknown> = Promise.resolve();
@@ -168,10 +190,13 @@ export class IdentityStateStore {
     stickyTtlMs?: number;
     /** 结构化事件日志（脱敏管道由调用方负责）；缺省时脏数据路径静默降级。 */
     logger?: StoreEventLogger;
+    /** 可靠性指标（harden-dispatch-state-machine D5/D7）：惰性清理计数；缺省不计数。 */
+    metrics?: DispatchReliabilityMetrics;
   }) {
     this.redis = deps.redis;
     this.stickyTtlMs = deps.stickyTtlMs ?? DEFAULT_STICKY_TTL_MS;
     this.logger = deps.logger;
+    this.metrics = deps.metrics;
   }
 
   /**
@@ -320,8 +345,11 @@ export class IdentityStateStore {
    * value=过期毫秒（nowMs+ttlMs），键级 PEXPIRE=ttlMs（与 acquireInflightLease 同形态，
    * 同一身份的租约 TTL 应保持统一，见头注释「并发租约形态」）。
    * watch→exec 段经实例级互斥锁串行（同连接重叠调用的 WATCH 失护，见头注释）。
-   * 存活判定与 countInflight 同口径：value > nowMs；损坏 field warn 后不占名额（读侧
-   * 过滤，不做破坏性清理，留给键级 TTL 回收）。
+   * 存活判定与 countInflight 同口径：value > nowMs；损坏 field warn 后不占名额。
+   * 惰性清理（harden-dispatch-state-machine D5 / tasks.md 8.1）：占用事务对本次扫描发现
+   * 的过期 field（collectExpiredFields：有限数字且 <= nowMs）在同一 MULTI 内排队 HDEL，
+   * 实际删除数累加 jupiter_dispatch_lease_cleanup_total{trigger='acquire'}；损坏 field
+   * 不删（维持 warn 与不计数），存活 field 与其他租约不受影响。
    */
   async acquireInflightSlot(
     identityId: string,
@@ -334,6 +362,7 @@ export class IdentityStateStore {
       for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
         await this.redis.watch(key);
         const entries = await this.redis.hgetall(key);
+        const expiredFields = collectExpiredFields(entries, nowMs);
         let aliveCount = 0;
         for (const [field, rawExpireAt] of Object.entries(entries)) {
           const expireAt = hashNumberOrNull(rawExpireAt);
@@ -351,14 +380,18 @@ export class IdentityStateStore {
           return { ok: false };
         }
         const leaseId = randomUUID();
-        const execResult = await this.redis
+        const write = this.redis
           .multi()
           .hset(key, leaseId, String(nowMs + ttlMs))
-          .pexpire(key, ttlMs)
-          .exec();
+          .pexpire(key, ttlMs);
+        for (const field of expiredFields) {
+          write.hdel(key, field);
+        }
+        const execResult = await write.exec();
         if (execResult === null) continue; // WATCH 被打断：键被并发修改，重试（重读计数）。
         const execError = execResult.find(([error]) => error !== null)?.[0];
         if (execError) throw new Error(`inflight slot acquire write failed: ${key}`, { cause: execError });
+        this.metrics?.incLeaseCleanup('acquire', expiredFields.length);
         return { ok: true, leaseId };
       }
       throw new Error(`inflight slot acquire conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
@@ -367,9 +400,13 @@ export class IdentityStateStore {
 
   /**
    * 释放并发租约：true = 确有该存活租约且被本调用释放。
-   * WATCH 键 → HGET 校验 field 存在且未过期 → 才 MULTI HDEL；过期或不存在返回 false 且
+   * WATCH 键 → HGET 校验 field 存在且未过期 → 才 MULTI HDEL；不存在（nil）返回 false 且
    * 绝不影响其他 field（「旧 Pod 过期租约释放不了新占用」的存储层保证）。幂等：同一
    * leaseId 重复 release，第二次因 field 已不存在返回 false。
+   * 过期分支（harden-dispatch-state-machine D5 / tasks.md 8.2）：本 leaseId 的 value 为
+   * 有限数字且 <= nowMs 时，在 WATCH/MULTI 内只 HDEL 这一个自身 field（删除数累加
+   * jupiter_dispatch_lease_cleanup_total{trigger='release'}）后仍返回 false——语义保持
+   * 「未释放存活租约」，只是顺手回收了已无占用语义的 field；损坏 value 不删不动。
    * watch→exec 段经实例级互斥锁串行（同连接重叠调用的 WATCH 失护，见头注释）。
    */
   async releaseInflightLease(identityId: string, leaseId: string, nowMs: number = Date.now()): Promise<boolean> {
@@ -379,9 +416,19 @@ export class IdentityStateStore {
         await this.redis.watch(key);
         const rawExpireAt = await this.redis.hget(key, leaseId);
         const expireAt = hashNumberOrNull(rawExpireAt);
-        if (expireAt === null || expireAt <= nowMs) {
-          // 不存在、损坏或已过期：一律不动任何 field，靠读侧过滤与键级 TTL 回收。
+        if (expireAt === null) {
+          // 不存在或损坏：不动任何 field（损坏值维持现状不删），靠键级 TTL 最终回收。
           await this.redis.unwatch();
+          return false;
+        }
+        if (expireAt <= nowMs) {
+          // 已过期：只回收本 leaseId 自己的 field，其他 field 一概不动；返回 false 不变。
+          const execResult = await this.redis.multi().hdel(key, leaseId).exec();
+          if (execResult === null) continue; // WATCH 被打断：键被并发修改，重试。
+          const execError = execResult[0]?.[0];
+          if (execError) throw new Error(`inflight lease release failed: ${key}`, { cause: execError });
+          const deletedExpired = Number(execResult[0]?.[1] ?? 0);
+          this.metrics?.incLeaseCleanup('release', deletedExpired);
           return false;
         }
         const execResult = await this.redis.multi().hdel(key, leaseId).exec();
@@ -392,6 +439,45 @@ export class IdentityStateStore {
         return deleted === 1;
       }
       throw new Error(`inflight lease release conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
+    });
+  }
+
+  /**
+   * 续期并发租约（harden-dispatch-state-machine D3 / tasks.md 6.1）：只在 field 存在且
+   * value > nowMs（存活）时顺延过期时刻（HSET 新过期值）并对键 PEXPIRE（TTL 与 acquire
+   * 一致）。field 不存在或已过期返回 `{ renewed: false, reason: 'lost' }`——绝不新建
+   * field，不伪造续期成功（规格只承诺「Redis 可用且续期成功期间同一 leaseId 持续被
+   * 计数」，Redis 数据丢失场景经 lost 结果与日志可观测）。
+   * WATCH 冲突按既有 CAS_MAX_RETRIES 重试，仍冲突抛错。watch→exec 段经实例级互斥锁
+   * 串行（同连接重叠调用的 WATCH 失护，见头注释）。
+   */
+  async renewInflightLease(
+    identityId: string,
+    leaseId: string,
+    ttlMs: number,
+    nowMs: number = Date.now()
+  ): Promise<{ renewed: true } | { renewed: false; reason: 'lost' }> {
+    const key = this.inflightKey(identityId);
+    return this.withWatchLock(async () => {
+      for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+        await this.redis.watch(key);
+        const rawExpireAt = await this.redis.hget(key, leaseId);
+        const expireAt = hashNumberOrNull(rawExpireAt);
+        if (expireAt === null || expireAt <= nowMs) {
+          await this.redis.unwatch();
+          return { renewed: false, reason: 'lost' as const };
+        }
+        const execResult = await this.redis
+          .multi()
+          .hset(key, leaseId, String(nowMs + ttlMs))
+          .pexpire(key, ttlMs)
+          .exec();
+        if (execResult === null) continue; // WATCH 被打断：键被并发修改，重试。
+        const execError = execResult.find(([error]) => error !== null)?.[0];
+        if (execError) throw new Error(`inflight lease renew failed: ${key}`, { cause: execError });
+        return { renewed: true };
+      }
+      throw new Error(`inflight lease renew conflict after ${CAS_MAX_RETRIES + 1} attempts: ${key}`);
     });
   }
 
@@ -521,6 +607,17 @@ export class IdentityStateStore {
   }
 
   // ---- 粘滞绑定（SET sticky:{callerId}:{sessionDigest}，PX=stickyTtlMs） ----
+
+  /**
+   * 粘滞命中续期（harden-dispatch-state-machine D4 / tasks.md 7.1）：对既有绑定键发
+   * PEXPIRE 只延长过期时刻，不 GET 不 SET，不改身份绑定、generation 与上游会话标识。
+   * 键不存在时 Redis 返回 0，视为 no-op（不报错）；TTL 复用构造注入的 stickyTtlMs。
+   * 单命令原子，不进实例互斥锁（不产生 EXEC，见头注释「实例级互斥契约」）。
+   */
+  async renewStickyBinding(callerId: string, sessionDigest: string): Promise<void> {
+    const key = this.stickyKey(callerId, sessionDigest);
+    await this.redis.pexpire(key, this.stickyTtlMs);
+  }
 
   /** 写粘滞绑定（整体覆盖）。用 SET ... PX（毫秒精度）：SETEX 只有秒精度，短 TTL 测试会取整为 0。 */
   async setStickyBinding(callerId: string, sessionDigest: string, binding: StickyBinding): Promise<void> {
