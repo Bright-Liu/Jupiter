@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { AdminApiError, AdminProtocolError, describeAdminError } from './admin-errors.js';
+import { AdminApiError, describeAdminError } from './admin-errors.js';
 import {
   toCapacityConfig,
   toCapacityEvent,
