@@ -40,3 +40,4 @@
   - `usageSource: intermediate` 防双计与 `usage.raw` 日志剥离（属于 agy-shell 事件映射层，不是 contracts 台账事件 schema 的规则；前者由 agy-runtime 测试负责）。
   - `*_local` 错误码后缀（目前只是 seat-agent 计划约定，contracts 与已实现代码均无此规则；归对应运行时 change 决定）。
   - seat-ledger 6 个局部错误码是否收编进全局 `ERROR_CODE_CATALOG`（本 change 只在 ledger OpenAPI 与一致性测试中如实记录，不改全局目录语义）。
+  - 调度五类状态（认证宽限、人机验证、模型封锁、整池/通道熔断、调度事件）的键格式契约：按 add-seat-pool-scheduling 的 D1 偏差（已登记于其验证报告），这五类状态落 PG 表而非 Redis 键（迁移 20261223000001、20261224000001），contracts 不为其定义键格式；会话缓存键 schema 不构成调度状态存储全集。契约级归位如需，归未来 change。
