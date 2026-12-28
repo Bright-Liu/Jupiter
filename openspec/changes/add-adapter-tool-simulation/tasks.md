@@ -45,7 +45,7 @@
 - [x] 4.3 脱敏与契约纪律测试：新增用例把含假 Bearer/`sk-`/工具结果秘密标记的请求与上游错误跑过恢复/拒绝路径，断言日志行、错误体、SSE 帧均不含秘密原文（复用 `redactText` 与 `test/unit/redaction-e2e.test.ts` 风格）；运行 `shared/contracts` 测试确认本 change 零契约改动（若任务 0.8 后评审另行批准 Prometheus 工具指标，必须先在 `shared/contracts` 走独立变更登记，本任务默认不新增指标名）。预期：`grep -R "jupiter_adapter_tool" src` 无绕过登记的新指标；contracts 测试全绿。
 - [x] 4.4 文档收口（apply 期）：更新 `services/assistant-adapter/README.md`：五个新环境变量与缺省值、围栏协议语法与示例、工具轮客户端回环要求、孤儿 400 语义、注入信任边界（adapter 不执行工具）、探针报告结论与 go/no-go 日期、回滚步骤；更新 `deploy/k8s/README.md`「试点形态的已知限制」节第 5 条 tools 段（约 455–458 行）「尚未立项」表述为现状（模拟能力是否启用、探针结论索引、丢弃模式仍是缺省兜底）。预期：文档变量名/默认值与 `config.ts` 逐项一致（人工核对或加轻量一致性测试）；本任务不修改 `deploy/k8s/assistant-adapter.yaml`，除非 4.5 后用户单独批准灰度 env 接线（作为 5.1 的前置）。
 - [x] 4.5 全量回归与规格校验：在 `services/assistant-adapter/` 执行 `npm run typecheck`、`npm test`、`npm run test:integration`（集成需本地 PG/Redis，未启动时按套件提示 skip/失败处理并记录，不得伪造结果）；仓库根执行 `npx openspec validate add-adapter-tool-simulation --strict`，预期输出 `Change 'add-adapter-tool-simulation' is valid`、退出码 0；如有格式问题只在 `openspec/changes/add-adapter-tool-simulation/` 内修正。预期：既有全部单测零跳过（除环境依赖的集成套件）、strict 校验零 warning。
-- [ ] 4.6 合并纪律：按全局 worktree 流程小步提交（commit message 遵循写作规范，标题一件事），rebase 最新 main 后合并；与并行 `harden-agy-runtime` 无目录交叉，若其先合入 contracts/其他 adapter 无关改动，rebase 后复跑 4.5。预期：合并后 main 上 adapter 单测与 openspec strict 均绿；不推送未经用户要求的远端分支。
+- [x] 4.6 合并纪律：按全局 worktree 流程小步提交（commit message 遵循写作规范，标题一件事），rebase 最新 main 后合并；与并行 `harden-agy-runtime` 无目录交叉，若其先合入 contracts/其他 adapter 无关改动，rebase 后复跑 4.5。预期：合并后 main 上 adapter 单测与 openspec strict 均绿；不推送未经用户要求的远端分支。（2026-12-29 巡检门执行：rebase d5c6a95 双冲突并集解（config.ts/app.ts 注释），strict valid + verify-all 全绿后 FF 合入；ledger 先合按域串行）
 
 ## 5. 真机联调（阻塞）
 
