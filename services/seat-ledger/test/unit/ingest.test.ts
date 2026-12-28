@@ -37,6 +37,7 @@ function makeConfig(overrides: Partial<LedgerConfig> = {}): LedgerConfig {
     retentionDays: 180,
     aggregateRetentionDays: 400,
     retentionDryRun: false,
+    logLevel: 'info',
     ...overrides,
   };
 }

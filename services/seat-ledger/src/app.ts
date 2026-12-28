@@ -11,6 +11,7 @@ import { registerReconciliationRoutes } from './routes/reconciliation.js';
 import { registerSnapshotRoutes } from './routes/snapshots.js';
 import type { LedgerConfig } from './config.js';
 import { AppError } from './errors.js';
+import { buildLoggerOptions } from './logging.js';
 import { createLedgerMetrics, type LedgerMetrics } from './metrics.js';
 
 /** buildApp 的依赖注入集合：配置与台账连接池由调用方（入口或测试）提供。 */
@@ -21,6 +22,8 @@ export interface BuildAppDeps {
   metrics?: LedgerMetrics;
   /** /metrics 渲染前回调：把 LedgerClient 计数快照同步进指标（server 接线）。 */
   syncMetrics?: () => void;
+  /** 结构化日志写出流（tasks 4.1 测试注入捕获）；缺省 stdout。 */
+  loggerStream?: { write(chunk: string): void };
 }
 
 /**
@@ -28,9 +31,10 @@ export interface BuildAppDeps {
  * 依赖经 buildApp({ config, pool }) 注入，测试用 fastify.inject 即可覆盖，无需
  * 监听端口。
  *
- * 日志脱敏边界（task 10）：logger 保持关闭（T1 骨架姿态），请求体、查询串与
- * Authorization 头不进任何日志；错误响应体只含 message/code/request_id，
- * 不回显原始错误内容，自然不含 token 值。
+ * 日志脱敏边界（task 10 + tasks 4.1）：logger 开启结构化 JSON（src/logging.ts），
+ * redact authorization/cookie/req.body/req.query，req 序列化剥查询串，err 序列化
+ * 过 redactText；request id 从 x-request-id 读入并回写响应头。错误响应体只含
+ * message/code/request_id，不回显原始错误内容。
  *
  * 错误响应统一为 `{ error: { message, code, request_id } }`；AppError 按其
  * statusCode 渲染，其余一律 500 internal_error 且不回显原始错误内容。
@@ -38,8 +42,18 @@ export interface BuildAppDeps {
 export function buildApp(deps: BuildAppDeps): FastifyInstance {
   // bodyLimit 来自 LEDGER_BODY_LIMIT_BYTES（tasks 1.4/1.7）：超限的 413 保留
   // 框架响应语义，错误处理器对框架层 4xx 原样透传（见下方注释）。
-  const app = Fastify({ logger: false, bodyLimit: deps.config.bodyLimitBytes });
+  const app = Fastify({
+    logger: buildLoggerOptions(deps.config.logLevel ?? 'info', deps.loggerStream),
+    requestIdHeader: 'x-request-id',
+    bodyLimit: deps.config.bodyLimitBytes,
+  });
   const metrics = deps.metrics ?? createLedgerMetrics();
+
+  // request id 回写响应头（design.md D12）：调用方带的 x-request-id 与响应体
+  // request_id、日志 reqId 三者同值，排障双向可关联。
+  app.addHook('onRequest', async (request, reply) => {
+    reply.header('x-request-id', request.id);
+  });
 
   // 台账查询路由的处理时长观测（label route = 路由模式，如 /ledger/v1/attempts）。
   // 未匹配路由的 url 为 undefined，跳过观测避免把 404 记到空 label。
@@ -76,7 +90,10 @@ export function buildApp(deps: BuildAppDeps): FastifyInstance {
       });
       return;
     }
-    // 非受控错误：不回显细节（可能含连接串等敏感内容），只给局部码
+    // 非受控错误：记录含 request_id 的脱敏 error 日志（tasks 4.1；reqId 由
+    // Fastify 自动注入日志行，err 序列化只留 name/message/code/stack 首行并过
+    // redactText），响应体不回显细节（可能含连接串等敏感内容），只给局部码。
+    request.log.error({ err: error }, 'unhandled error');
     await reply.status(500).send({
       error: {
         message: 'internal server error',
