@@ -8,6 +8,8 @@
  * - buildStreamAssistPayload 键集合精确断言：只含 query.text 与按需
  *   generationSpec.modelId，多余键即测试失败。
  */
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import type { AdapterConfig } from '../../src/config.js';
@@ -629,5 +631,136 @@ describe('parseChatRequest 丢弃模式（dropUnsupportedParams）', () => {
       'model_not_allowed',
     );
     expect(modelErr.message).toContain('model_not_allowed');
+  });
+});
+
+/**
+ * 通道一图像候选字段离线夹具（add-multimodal-image-input tasks 0.2）。
+ *
+ * 0.1 证据（tasks.md 0.1 注记、design.md D8）：
+ * - v1alpha 有 sessions:addContextFile→fileIds 图像路径
+ *   （pocs/01-workbuddy-streamassist/scripts/streamassist_proxy.py:288,394，
+ *   上传体 {fileName, mimeType, fileContents}，assist 体附 fileIds）；
+ * - fork 6ba5085 实证 v1 schema 无 fileIds 且拒绝；现行 adapter 只发 query.text。
+ * - 顶层 input/contents 候选被归档 assistant-adapter spec 明确排除
+ *   （不得依赖 v1alpha 专属跳过字段、不包含 input），不为其构造快照。
+ * 夹具图全部为合成 1x1 PNG（透明底标准测试图），prompt 为 D8 规定的中性文案，
+ * 无员工图片、无签名 URL；全程零网络请求。
+ * 探针结论为 (c) 证据不足：本组同时钉住降级语义——OpenAI 侧图像分片一律
+ * 400 image_input_unsupported（tasks 3.2），payload 绝不携带任何图像候选字段。
+ */
+describe('通道一图像候选字段离线夹具（tasks 0.2）', () => {
+  /** 合成 1x1 PNG：夹具与 OpenAI 侧试验共用同一向量，70 字节、PNG 魔数 89504e47。 */
+  const SYN_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const SYN_PNG_URI = `data:image/png;base64,${SYN_PNG_B64}`;
+
+  /** 夹具读取：与 sse-parse.test.ts 同一 import.meta.url 相对路径风格。 */
+  function readFixture(name: string): string {
+    return readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8');
+  }
+
+  /** 断言 base64 解码后是 PNG 魔数，保证夹具图真实可解码。 */
+  function expectPngMagic(base64: string): void {
+    const decoded = Buffer.from(base64, 'base64');
+    expect(decoded.subarray(0, 4).toString('hex')).toBe('89504e47');
+  }
+
+  it('query.image：候选字段为 query 下单字符串 base64，且为可解码 PNG', () => {
+    const payload = JSON.parse(readFixture('streamassist-image-query-image.json')) as {
+      query: { text: string; image: string };
+    };
+
+    expect(payload.query.text).toBe('describe this image in one word');
+    expect(typeof payload.query.image).toBe('string');
+    expectPngMagic(payload.query.image);
+  });
+
+  it('query.images：候选字段为 query 下 base64 数组（多图）', () => {
+    const payload = JSON.parse(readFixture('streamassist-image-query-images.json')) as {
+      query: { images: string[] };
+    };
+
+    expect(Array.isArray(payload.query.images)).toBe(true);
+    expect(payload.query.images).toHaveLength(2);
+    for (const image of payload.query.images) {
+      expectPngMagic(image);
+    }
+  });
+
+  it('query.inlineData：候选字段为 {mimeType, data} 对象', () => {
+    const payload = JSON.parse(readFixture('streamassist-image-query-inline-data.json')) as {
+      query: { inlineData: { mimeType: string; data: string } };
+    };
+
+    expect(payload.query.inlineData.mimeType).toBe('image/png');
+    expectPngMagic(payload.query.inlineData.data);
+  });
+
+  it('query.parts[].inlineData：候选字段为 parts 数组内 text/inlineData 交错', () => {
+    const payload = JSON.parse(readFixture('streamassist-image-query-parts-inlinedata.json')) as {
+      query: { parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> };
+    };
+
+    expect(payload.query.parts).toHaveLength(2);
+    expect(payload.query.parts[0]?.text).toBe('describe this image in one word');
+    expect(payload.query.parts[1]?.inlineData?.mimeType).toBe('image/png');
+    expectPngMagic(payload.query.parts[1]?.inlineData?.data ?? '');
+  });
+
+  it('v1alpha fileIds：POC 实证形态为顶层 session+fileIds 引用（非内联）', () => {
+    const payload = JSON.parse(readFixture('streamassist-image-v1alpha-fileids.json')) as {
+      session: string;
+      fileIds: string[];
+      query: { text: string };
+    };
+
+    expect(payload.session).toContain('/sessions/');
+    expect(Array.isArray(payload.fileIds)).toBe(true);
+    expect(payload.fileIds[0]).toMatch(/^context-file-/);
+    expect(payload.query.text).toBe('describe this image in one word');
+  });
+
+  it('GCS fileUri：候选为 inlineData.fileUri 引用形态（gs:// URI）', () => {
+    const payload = JSON.parse(readFixture('streamassist-image-gcs-fileuri.json')) as {
+      query: { inlineData: { mimeType: string; fileUri: string } };
+    };
+
+    expect(payload.query.inlineData.mimeType).toBe('image/png');
+    expect(payload.query.inlineData.fileUri).toMatch(/^gs:\/\//);
+  });
+
+  it('降级试验：四种 OpenAI 图像分片形态（对象/字符串 url/input_image/驼峰字段）均 400 image_input_unsupported，且错误体不含 base64', () => {
+    const bodies: unknown[] = [
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: SYN_PNG_URI } }] }] },
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: SYN_PNG_URI }] }] },
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: [{ type: 'input_image', image_url: SYN_PNG_URI }] }] },
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: [{ type: 'image_url', imageUrl: SYN_PNG_URI }] }] },
+    ];
+    for (const [index, body] of bodies.entries()) {
+      const err = parseInvalid(body, testConfig());
+      expect(err.outboundCode, `形态 ${index}`).toBe('image_input_unsupported');
+      expect(err.message, `形态 ${index}`).toContain('image');
+      expect(err.message, `形态 ${index}`).not.toContain(SYN_PNG_B64);
+      expect(err.message, `形态 ${index}`).not.toContain('data:image');
+    }
+  });
+
+  it('降级试验：text-only 请求的 streamAssist payload 精确等于 {query:{text}}，不携带任何图像候选字段', () => {
+    const req = parseOk(
+      {
+        model: 'ge-streamassist',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'describe this image in one word' }] },
+        ],
+      },
+      testConfig(),
+    );
+    const payload = buildStreamAssistPayload(req, testConfig());
+
+    expect(payload).toEqual({ query: { text: 'describe this image in one word' } });
+    // 键集合断言（子串断言会误伤 prompt 正文里的 "image" 一词）：
+    // 顶层只有 query，query 下只有 text，无任何图像候选字段。
+    expect(Object.keys(payload)).toEqual(['query']);
+    expect(Object.keys(payload.query)).toEqual(['text']);
   });
 });

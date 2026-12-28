@@ -1,0 +1,9 @@
+{
+  "query": {
+    "text": "describe this image in one word",
+    "inlineData": {
+      "mimeType": "image/png",
+      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    }
+  }
+}

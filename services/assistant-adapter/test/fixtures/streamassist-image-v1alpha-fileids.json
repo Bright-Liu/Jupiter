@@ -1,0 +1,7 @@
+{
+  "session": "assistants/default_assistant/sessions/s-probe-image-0001",
+  "fileIds": ["context-file-probe-0001"],
+  "query": {
+    "text": "describe this image in one word"
+  }
+}

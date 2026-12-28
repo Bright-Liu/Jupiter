@@ -1,0 +1,9 @@
+{
+  "query": {
+    "text": "describe this image in one word",
+    "inlineData": {
+      "mimeType": "image/png",
+      "fileUri": "gs://jupiter-probe-bucket/probe-synthetic-1x1.png"
+    }
+  }
+}
