@@ -57,6 +57,46 @@ export interface AdapterConfig {
    * 仍由 GE_UPSTREAM_TIMEOUT_MS 负责。取值应不低于上游超时加缓冲。
    */
   httpRequestTimeoutMs: number;
+  /**
+   * 工具调用模拟能力配置（add-adapter-tool-simulation design D10）。
+   * 缺省关闭且名单为空（无人命中）；仅在 enabled=true 且 caller 命中名单时，
+   * tools/tool_choice 走提示词中介模拟语义。可选字段：手工构造的测试配置
+   * 不设置时按「关闭」处理（安全缺省），loadConfig 产物恒携带该字段。
+   */
+  toolSimulation?: ToolSimulationConfig;
+}
+
+/** 工具调用模拟配置（全部来自 ADAPTER_TOOL_SIM_* 环境变量，缺省安全侧）。 */
+export interface ToolSimulationConfig {
+  /** ADAPTER_TOOL_SIMULATION_ENABLED：缺省 false。 */
+  enabled: boolean;
+  /**
+   * ADAPTER_TOOL_SIMULATION_CALLERS 灰度名单：逗号分隔 caller_id，逐项 trim、
+   * 空项丢弃；'*' 表示全部 caller（与具体 id 共存时按 '*' 全量处理）。缺省空。
+   */
+  callers: string[];
+  /** ADAPTER_TOOL_SIM_MAX_TOOLS：单请求工具数量上限，缺省 64。 */
+  maxTools: number;
+  /** ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES：工具清单序列化字节上限，缺省 32768。 */
+  maxSchemaBytes: number;
+  /** ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST：允许明文进日志的工具名，缺省空。 */
+  nameLogAllowlist: string[];
+}
+
+/**
+ * 工具模拟模式解析（design D2 纯函数）：enabled=false 或名单为空时恒 disabled；
+ * 名单含 '*' 或 caller 精确命中时 simulated。config 未携带 toolSimulation
+ * （手工构造的测试配置）按关闭处理。
+ */
+export function resolveToolSimulationMode(
+  config: AdapterConfig,
+  callerId: string | undefined,
+): 'simulated' | 'disabled' {
+  const sim = config.toolSimulation;
+  if (sim === undefined || !sim.enabled || sim.callers.length === 0) return 'disabled';
+  if (callerId === undefined) return 'disabled';
+  if (sim.callers.includes('*') || sim.callers.includes(callerId)) return 'simulated';
+  return 'disabled';
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -89,17 +129,35 @@ const EnvSchema = z.object({
   LEDGER_ENABLED: z.enum(['true', 'false']).optional(),
   ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
   ADAPTER_HTTP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  // 工具调用模拟（add-adapter-tool-simulation design D10）：全部缺省安全侧。
+  ADAPTER_TOOL_SIMULATION_ENABLED: z.enum(['true', 'false']).optional(),
+  ADAPTER_TOOL_SIMULATION_CALLERS: z.string().optional(),
+  ADAPTER_TOOL_SIM_MAX_TOOLS: z.coerce.number().int().positive().optional(),
+  ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES: z.coerce.number().int().positive().optional(),
+  ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST: z.string().optional(),
 });
+
+/** 缺省上限：与 design D10 一致（单请求 64 个工具、清单 32768 字节）。 */
+const DEFAULT_MAX_TOOLS = 64;
+const DEFAULT_MAX_SCHEMA_BYTES = 32768;
+
+/**
+ * 逗号分隔字符串列表：逐项修剪首尾空白，丢弃空项。
+ * CIDR 网段、caller 灰度名单与日志明文工具名白名单共用同一解析口径。
+ */
+function parseStringList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
 
 /**
  * 解析 ADAPTER_TRUSTED_PROXY_CIDRS：逗号分隔，逐项修剪首尾空白，丢弃空项。
  * 只做字符串分割与修剪，条目是否为合法 CIDR 由共享包 @jupiter/admission 在装配时校验。
  */
 function parseTrustedProxyCidrs(raw: string): string[] {
-  return raw
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  return parseStringList(raw);
 }
 
 /**
@@ -208,15 +266,24 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
         : [],
     // 只认字面量 true，其余合法取值只有 false：拼错的取值在 schema 阶段就按非法变量名报错。
     dropUnsupportedParams: values.ADAPTER_DROP_UNSUPPORTED_PARAMS === 'true',
-    // 台账上报（tasks 2.4）：缺省启用（writer 对 endpoint 缺省自降级），
-    // LEDGER_ENABLED=false 是部署回滚开关。
-    ledgerUrl: values.LEDGER_URL ?? null,
-    ledgerWriterToken: values.LEDGER_WRITER_TOKEN ?? null,
-    ledgerEnabled: values.LEDGER_ENABLED !== 'false',
     // 入站超时（tasks 4.3）：连接级缺省 10s、请求接收缺省 120s（≥上游超时+缓冲
     // 的部署校核由 README 部署清单说明，代码不做跨字段强制——requestTimeout 按
     // Node 语义只管收请求，与上游超时无运行时耦合）。
     httpConnectionTimeoutMs: values.ADAPTER_HTTP_CONNECTION_TIMEOUT_MS ?? 10_000,
     httpRequestTimeoutMs: values.ADAPTER_HTTP_REQUEST_TIMEOUT_MS ?? 120_000,
+    // 工具模拟配置：名单与白名单逐项 trim、空项丢弃；'*' 语义在模式解析时处理。
+    toolSimulation: {
+      enabled: values.ADAPTER_TOOL_SIMULATION_ENABLED === 'true',
+      callers:
+        values.ADAPTER_TOOL_SIMULATION_CALLERS !== undefined
+          ? parseStringList(values.ADAPTER_TOOL_SIMULATION_CALLERS)
+          : [],
+      maxTools: values.ADAPTER_TOOL_SIM_MAX_TOOLS ?? DEFAULT_MAX_TOOLS,
+      maxSchemaBytes: values.ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES ?? DEFAULT_MAX_SCHEMA_BYTES,
+      nameLogAllowlist:
+        values.ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST !== undefined
+          ? parseStringList(values.ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST)
+          : [],
+    },
   };
 }

@@ -13,11 +13,39 @@
  * - chatId 由调用方（Task 8）生成传入，形态 chatcmpl-<12hex>。
  */
 
-/** 流式分片 delta：本服务只会产出这三类字段。 */
+/** 流式分片 delta：本服务只会产出这四类字段。 */
 export interface OpenAiChunkDelta {
   role?: string;
   content?: string;
   reasoning_content?: string;
+  /** 工具调用增量（add-adapter-tool-simulation design D4）：块校验成功后整段下发。 */
+  tool_calls?: OpenAiToolCallDelta[];
+}
+
+/**
+ * 流式 tool_calls 增量（OpenAI 兼容形状，design D4）：
+ * - index 连续编号（单块多调用从 0 起）；
+ * - id 为 adapter 生成的 call_jup_<12hex>；
+ * - function.arguments 为完整 JSON 字符串片段（客户端按 index 拼接，单片段合法）。
+ */
+export interface OpenAiToolCallDelta {
+  index: number;
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+/** 非流式 message.tool_calls 条目（OpenAI 兼容形状）。 */
+export interface OpenAiMessageToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
 
 /** OpenAI chat.completion.chunk 信封（流式分片）。 */
@@ -43,10 +71,11 @@ export interface OpenAiChatCompletion {
     index: 0;
     message: {
       role: 'assistant';
-      content: string;
+      content: string | null;
       reasoning_content?: string;
+      tool_calls?: OpenAiMessageToolCall[];
     };
-    finish_reason: 'stop';
+    finish_reason: 'stop' | 'tool_calls';
   }[];
 }
 
@@ -92,6 +121,10 @@ export function sseHeader(chatId: string, created: number, model: string): strin
  * 组装非流式响应：text 为合并后的回答正文，thought 为合并后的思考文本，
  * 非空时进 message.reasoning_content（不进 content）；无 thought 时省略该
  * 字段。finish_reason 恒 'stop'，不携带 usage（GE v1 无 token 数据）。
+ *
+ * 工具调用（design D4）：toolCalls 非空时 message.content 为 null、
+ * message.tool_calls 为标准数组、finish_reason 为 'tool_calls'；不传或为空
+ * 时产物与既有形态逐字节一致（既有调用点快照零 diff）。
  */
 export function assembleNonStreamResponse(
   chatId: string,
@@ -99,19 +132,24 @@ export function assembleNonStreamResponse(
   model: string,
   text: string,
   thought: string,
+  toolCalls?: OpenAiMessageToolCall[],
 ): OpenAiChatCompletion {
+  const hasToolCalls = toolCalls !== undefined && toolCalls.length > 0;
   const message: OpenAiChatCompletion['choices'][number]['message'] = {
     role: 'assistant',
-    content: text,
+    content: hasToolCalls ? null : text,
   };
   if (thought.length > 0) {
     message.reasoning_content = thought;
+  }
+  if (hasToolCalls) {
+    message.tool_calls = toolCalls;
   }
   return {
     id: chatId,
     object: 'chat.completion',
     created,
     model,
-    choices: [{ index: 0, message, finish_reason: 'stop' }],
+    choices: [{ index: 0, message, finish_reason: hasToolCalls ? 'tool_calls' : 'stop' }],
   };
 }

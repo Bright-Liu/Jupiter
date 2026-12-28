@@ -16,13 +16,36 @@
  * - 丢弃模式（config.dropUnsupportedParams）：上述四个参数不再拒绝，记入
  *   droppedParams 后放行。后续解析本就不读取它们，等价于丢弃。供 agent 类客户端
  *   （每次请求都带 tools）使用，本服务仍不具备函数调用能力。
+ *
+ * 工具调用模拟（add-adapter-tool-simulation design D2/D5/D6）：
+ * - 模式解析 resolveToolSimulationMode(config, callerId)：开关开启且 caller 命中
+ *   灰度名单才为 simulated；parseChatRequest 增加可选 options.callerId，
+ *   app.ts 处理器传 request.caller.callerId，executor 传 input.callerId；
+ * - 模拟生效且 tools 出现时，tools/tool_choice 从不支持参数清单中剔除、由模拟器
+ *   消费（tool_choice:"none" 时同样不算丢弃，但不注入协议段）；functions 与
+ *   response_format 维持原拒绝/丢弃行为；模拟关闭时本文件行为与 ea59a52 逐字一致；
+ * - 模拟生效且 tool_choice 非 none 时：请求侧校验工具声明与历史回环
+ *   （role:"tool" 的 tool_call_id 必须命中本轮 assistant tool_calls 派生的待匹配
+ *   集合，孤儿/缺失/非法一律 400 且不调上游）；历史 assistant tool_calls 回编为
+ *   围栏块、工具结果渲染为不可信数据段，协议段以固定首尾标记追加在 queryText
+ *   末尾且不写入 systemPrompt（会话摘要输入不变，会话键不漂移）。
  */
 
 import { KEY_COMPONENT_PATTERN } from '@jupiter/contracts';
 import { z } from 'zod';
 
 import type { AdapterConfig } from '../config.js';
+import { resolveToolSimulationMode } from '../config.js';
 import { AdapterError } from '../errors.js';
+import {
+  buildToolProtocolSegment,
+  resolveToolChoice,
+  validateToolDeclarations,
+  type NormalizedToolDeclaration,
+  type ToolChoiceResolution,
+} from './tool-simulation/encode.js';
+import { TOOL_CALL_ID_PATTERN } from './tool-simulation/grammar.js';
+import { derivePendingToolCalls, renderAssistantToolCallBlock, renderToolResultSegment, validateHistoryToolCalls } from './tool-simulation/tool-result.js';
 
 /** parseChatRequest 产出的规范化请求，供 payload 构造与会话键计算消费。 */
 export interface ChatRequest {
@@ -40,6 +63,28 @@ export interface ChatRequest {
   stream: boolean;
   /** 丢弃模式下被丢弃的不支持参数名，按下方清单顺序；无丢弃或未开丢弃模式时为空数组。 */
   droppedParams: string[];
+  /** 工具模拟模式结论（design D2）：模拟关闭恒 disabled，响应头据此标注。 */
+  toolMode: 'simulated' | 'disabled';
+  /**
+   * 工具模拟生效上下文：仅在模拟生效、tools 出现且 tool_choice 非 none 时非 null
+   * （此时响应解析要走流式状态机）。其余情形恒 null，请求/响应路径零差异。
+   */
+  toolContext: ToolContext | null;
+}
+
+/** 工具模拟生效时的请求侧上下文（校验后的清单、tool_choice 与待匹配映射）。 */
+export interface ToolContext {
+  /** 校验并规范化后的工具清单（仅 name/description/parameters）。 */
+  tools: NormalizedToolDeclaration[];
+  /** tool_choice 解析结果（none 不进入 ToolContext）。 */
+  toolChoice: ToolChoiceResolution;
+  /** 本轮声明的工具名集合（响应侧白名单）。 */
+  declaredNames: ReadonlySet<string>;
+  /**
+   * 本轮 assistant 历史派生的待匹配 id -> 工具名映射（design D5）。
+   * 仅在编码期消费；adapter 不保存任何跨请求状态。
+   */
+  pendingToolCalls: ReadonlyMap<string, string>;
 }
 
 /** streamAssist v1 请求体形态：只含 query 与按需 generationSpec。 */
@@ -129,12 +174,23 @@ function extractMessageText(content: unknown): string {
   return parts.filter((part) => part.length > 0).join('\n');
 }
 
+/** parseChatRequest 的可选调用方上下文：callerId 决定工具模拟灰度结论。 */
+export interface ParseChatRequestOptions {
+  /** 准入链鉴权产出的 caller 标识；缺省视为不在灰度名单内。 */
+  callerId?: string;
+}
+
 /**
  * 解析 OpenAI chat completions 请求体。
  * 结构解析用 Zod；字段级校验按白名单执行，任一失败抛
  * AdapterError(kind='invalid_request')，message 点名具体问题。
+ * options.callerId 供工具模拟灰度判定（design D2）；不传时模拟恒关闭。
  */
-export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequest {
+export function parseChatRequest(
+  body: unknown,
+  config: AdapterConfig,
+  options?: ParseChatRequestOptions,
+): ChatRequest {
   const envelope = EnvelopeSchema.safeParse(body);
   if (!envelope.success) {
     throw invalidRequest('request body must be a JSON object');
@@ -160,9 +216,42 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
   }
   const messages = messagesResult.data;
 
+  // 工具模拟判定（design D2）：模拟生效且 tools 出现时，tools/tool_choice 由模拟器
+  // 消费并从丢弃/拒绝清单剔除；声明非法立即 400（invalid_tool_schema /
+  // schema_too_large / invalid_tool_choice），不调上游。
+  const toolMode = resolveToolSimulationMode(config, options?.callerId);
+  const toolsField = fields['tools'];
+  const sim = config.toolSimulation;
+  let toolContext: ToolContext | null = null;
+  let toolsConsumedBySimulation = false;
+  if (toolMode === 'simulated' && sim !== undefined && toolsField !== undefined) {
+    const tools = validateToolDeclarations(toolsField, {
+      maxTools: sim.maxTools,
+      maxSchemaBytes: sim.maxSchemaBytes,
+    });
+    const declaredNames: ReadonlySet<string> = new Set(tools.map((tool) => tool.name));
+    const toolChoice = resolveToolChoice(fields['tool_choice'], declaredNames);
+    toolsConsumedBySimulation = true;
+    // tool_choice:"none" 等同无工具路径：不注入协议段、不处理回环，
+    // 但 tools/tool_choice 不算被丢弃（design D2）。
+    if (toolChoice.kind !== 'none') {
+      toolContext = {
+        tools,
+        toolChoice,
+        declaredNames,
+        pendingToolCalls: derivePendingToolCalls(messages),
+      };
+    }
+  }
+
   // 不支持参数（undefined 视为未出现，null 也算出现）：缺省点名拒绝；
   // 丢弃模式只记录，后续解析不读取它们，等价于丢弃。
-  const unsupported = UNSUPPORTED_TOP_LEVEL_PARAMS.filter((name) => fields[name] !== undefined);
+  // 模拟生效且 tools 出现时，tools/tool_choice 由模拟器消费，不再列入。
+  const unsupported = UNSUPPORTED_TOP_LEVEL_PARAMS.filter(
+    (name) =>
+      fields[name] !== undefined
+      && !(toolsConsumedBySimulation && (name === 'tools' || name === 'tool_choice')),
+  );
   if (unsupported.length > 0 && !config.dropUnsupportedParams) {
     throw invalidRequest(`unsupported parameter: ${unsupported[0]}`);
   }
@@ -192,11 +281,37 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
   // POC 规则：消息多于一条时所有非空段都加 `[ROLE]: ` 前缀，单条消息直接用文本。
   const useRolePrefix = messages.length > 1;
 
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
     const role = message['role'];
     if (typeof role !== 'string' || role.length === 0) {
       throw invalidRequest('message role is required and must be a non-empty string');
     }
+
+    // 工具回环（design D5/D6）：role:"tool" 渲染为不可信数据段。
+    // tool_call_id 必须非空、字符集合法且命中本轮 assistant tool_calls 派生的
+    // 待匹配集合；孤儿/缺失/非法一律 400，不调用上游。
+    if (toolContext !== null && role === 'tool') {
+      const toolCallId = message['tool_call_id'];
+      if (typeof toolCallId !== 'string' || !TOOL_CALL_ID_PATTERN.test(toolCallId)) {
+        throw new AdapterError({
+          kind: 'invalid_request',
+          detail:
+            'orphan_tool_message: tool_call_id is required and must match ^[A-Za-z0-9_-]{1,64}$',
+          toolReason: 'orphan_tool_message',
+        });
+      }
+      const pendingName = toolContext.pendingToolCalls.get(toolCallId);
+      if (pendingName === undefined) {
+        throw new AdapterError({
+          kind: 'invalid_request',
+          detail: `orphan_tool_message: tool_call_id "${toolCallId}" does not match any assistant tool_calls in this request`,
+          toolReason: 'orphan_tool_message',
+        });
+      }
+      segments.push(renderToolResultSegment(toolCallId, pendingName, extractMessageText(message['content'])));
+      continue;
+    }
+
     const text = extractMessageText(message['content']);
 
     if (role === 'system' && !systemSeen) {
@@ -208,6 +323,22 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
       firstUserMessage = text;
     }
 
+    // 历史 assistant tool_calls 回编（任务 3.3）：按 D1 围栏语法回编，
+    // id 的关联由工具结果段的 tool_call_id 属性承担；content 为 null 的
+    // 历史调用消息不产生空段。
+    if (toolContext !== null && role === 'assistant' && message['tool_calls'] !== undefined) {
+      const rawCalls = message['tool_calls'];
+      const block = renderAssistantToolCallBlock(
+        validateHistoryToolCalls(rawCalls, index).map((entry, callIndex) => {
+          const fnRecord = ((rawCalls as Record<string, unknown>[])[callIndex]?.['function'] ?? {}) as Record<string, unknown>;
+          return { name: entry.name, rawArguments: fnRecord['arguments'] as string };
+        }),
+      );
+      const rendered = text.length > 0 ? `${text}\n\n${block}` : block;
+      segments.push(useRolePrefix ? `[${role.toUpperCase()}]: ${rendered}` : rendered);
+      continue;
+    }
+
     if (text.length > 0) {
       segments.push(useRolePrefix ? `[${role.toUpperCase()}]: ${text}` : text);
     }
@@ -215,7 +346,12 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
 
   // POC：段落空行连接后整体 trim，全空回退固定文本「继续」。
   const joined = segments.join('\n\n').trim();
-  const queryText = joined.length > 0 ? joined : EMPTY_QUERY_FALLBACK;
+  let queryText = joined.length > 0 ? joined : EMPTY_QUERY_FALLBACK;
+  // 协议段（design D2）：固定首尾标记，追加在 queryText 末尾；不写回 systemPrompt，
+  // 会话摘要输入与关闭态一致，工具轮重发全量历史时会话键保持稳定。
+  if (toolContext !== null) {
+    queryText = `${queryText}\n\n${buildToolProtocolSegment(toolContext.tools, toolContext.toolChoice)}`;
+  }
 
   return {
     model,
@@ -225,6 +361,8 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
     explicitSessionId,
     stream: streamField === true,
     droppedParams: unsupported,
+    toolMode,
+    toolContext,
   };
 }
 

@@ -95,6 +95,12 @@ export interface AdapterErrorOptions {
   requestId?: string;
   /** 原始抛出对象，挂到 Error.cause，仅供日志排查。 */
   cause?: unknown;
+  /**
+   * 工具模拟请求侧拒绝原因（add-adapter-tool-simulation design D7/D8）：
+   * 仅工具协议校验类 400 携带，供 tool_simulation 结构化事件的 outcome 字段；
+   * 其他错误不设置。值域由抛出点保证为低基数枚举字面量。
+   */
+  toolReason?: string;
 }
 
 /**
@@ -110,6 +116,8 @@ export class AdapterError extends Error {
   readonly errorClass: string;
   readonly detail: string | undefined;
   readonly requestId: string | undefined;
+  /** 工具模拟请求侧拒绝原因；仅协议校验类 400 携带（见 AdapterErrorOptions）。 */
+  readonly toolReason: string | undefined;
 
   constructor(options: AdapterErrorOptions) {
     const detail = options.detail === undefined ? undefined : redactText(options.detail);
@@ -123,6 +131,7 @@ export class AdapterError extends Error {
     this.errorClass = errorClassFor(options.kind, options.upstreamStatus);
     this.detail = detail;
     this.requestId = options.requestId;
+    this.toolReason = options.toolReason;
   }
 }
 
