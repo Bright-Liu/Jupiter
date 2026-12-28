@@ -13,6 +13,11 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "build": "npm run build --workspaces --if-present"
+    "build": "npm run build --workspaces --if-present",
+    "lint": "node scripts/lint-baseline.mjs",
+    "lint:raw": "biome lint"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12"
   }
 }

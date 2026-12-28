@@ -34,7 +34,7 @@ describe('resolveSourceIp（无转发头）', () => {
   });
 
   it('normalizes the remote address to a plain IP string', () => {
-    // 大写/长形式 IPv6 归一化为 ipaddr.js 的标准字符串；IPv4-mapped 形态还原为 IPv4。
+    // 大写/长形式 IPv6 归一化为标准 IPv6 字符串；IPv4-mapped 形态还原为 IPv4。
     expect(resolveSourceIp('2001:DB8::0001', undefined, [])).toBe('2001:db8::1');
     expect(resolveSourceIp('::ffff:203.0.113.5', undefined, [])).toBe('203.0.113.5');
   });
