@@ -1,6 +1,6 @@
 # seat-router
 
-Jupiter 坐席池化平台的接入网关服务：为多个 New API 实例（每个实例是一个「接入方 / caller」）提供 APIKey 鉴权、模型授权、来源网段限制、RPM 与并发限流，并输出结构化日志与指标。模型分发（真正调用上游模型）尚未实现：请求通过完整准入链后返回 501 `model_dispatch_not_implemented`，这是当前阶段的预期行为，不是故障。
+Jupiter 坐席池化平台的接入网关服务：为多个 New API 实例（每个实例是一个「接入方 / caller」）提供 APIKey 鉴权、模型授权、来源网段限制、RPM 与并发限流，并输出结构化日志与指标。`/v1/chat/completions` 与 `/v1/messages` 在派发栈装配后接真实模型分发（add-seat-dispatch、add-anthropic-messages-api）；派发栈未装配或 `/v1/responses`（未接线）时，请求通过完整准入链后返回 501 `model_dispatch_not_implemented`，这是预期装配态行为，不是故障。
 
 术语（首次出现，后文直接使用）：
 
@@ -137,6 +137,45 @@ curl -s -X POST http://localhost:3000/v1/chat/completions \
 ```
 
 预期 HTTP 501，响应体 `error.code` 为 `model_dispatch_not_implemented`。这证明完整准入链（鉴权、模型授权、RPM、并发租约）已通过，模型分发尚未上线（见「E6 限制」）。若响应是 401/403/429，按「错误码表」定位，请求没有进入模型分发阶段。
+
+## Claude Code 接入（/v1/messages）
+
+`POST /v1/messages` 是 Anthropic Messages API 兼容面，目标是让 Claude Code 等 Anthropic 协议客户端经本网关完成真实对话。准入链、限流、并发租约、取消传播与 `/v1/chat/completions` 完全同一套，没有第二套鉴权或限流实现。
+
+前提：派发栈已装配（`SEAT_AGENT_URL`、`SEAT_AGENT_SERVICE_TOKEN`、`POD_ID` 三要素齐备）。任一缺失时请求通过准入后返回 501 `api_error`（Anthropic 信封），这是装配态不是故障。
+
+凭据双头兼容（两种环境变量都可用）：
+
+- `ANTHROPIC_AUTH_TOKEN=sk-seat-…`：走 `Authorization: Bearer` 头。
+- `ANTHROPIC_API_KEY=sk-seat-…`：走 `x-api-key` 头，服务端归一合成 Bearer 后进同一鉴权钩子。
+- 两头并存时以 `Authorization: Bearer` 为准。
+
+最小配置（shell）：
+
+```sh
+export ANTHROPIC_BASE_URL=http://<seat-router 地址>:3000
+export ANTHROPIC_AUTH_TOKEN=sk-seat-<明文key>
+claude "用一句话回答：连通性测试"
+```
+
+请求子集（一期）：`model`（必填，须在该 caller 授权 pattern 内）、`messages`（user/assistant 多轮，content 为字符串或块数组）、`system`（字符串或 text 块数组）、`max_tokens`（必填正整数，缺失返回 400）、`stream`、`temperature`、`top_p`、`stop_sequences`。历史里的 `tool_use`/`tool_result` 块降级为确定性文本占位转发（一期不发 `tool_use` 响应块，`finish_reason:tool_calls` 归一为 `end_turn`）；`image`/`document`/未知块返回 400 `unsupported_content`。`anthropic-version` 仅支持 `2023-06-01`：缺失回退该版本，其他值返回 400 并在消息里列出支持版本。`anthropic-beta` 头不触发拒绝，也不承诺任何 beta 行为。
+
+流式响应按 Anthropic 事件序列输出 SSE：`message_start` → `ping` → `content_block_start` → `content_block_delta`×N → `content_block_stop` → `message_delta` → `message_stop`。用量按上游回传诚实映射（`input_tokens`/`output_tokens`，缺失给 0 不伪造），`thinking_tokens`/`total_tokens` 是本面扩展键。
+
+错误排查（响应体为 Anthropic 信封 `{type:"error",error:{type,message}}`）：
+
+| 现象 | error.type | 定位 |
+| --- | --- | --- |
+| 401 | `authentication_error` | key 缺失/格式错/未知/吊销/过期；核对两种凭据环境变量是否指向 `sk-seat-` key |
+| 403 | `permission_error` | 模型不在 caller 授权 pattern、caller 被停用、来源 IP 不在白名单 |
+| 400 | `invalid_request_error` | 缺 `max_tokens`、`messages` 空或 role 非法、`anthropic-version` 不在白名单、`image`/未知块 |
+| 429 | `rate_limit_error` | RPM 或并发超限，带秒级 `Retry-After`，稍后重试 |
+| 503 | `overloaded_error` | 身份池无可用身份（带 `Retry-After`）或准入存储故障 |
+| 501/502/504 | `api_error` | 501=派发栈未装配；502=上游失败；504=回合超时 |
+
+关联排查：每个响应（含错误）都带 `request-id`、`x-request-id`、`x-oneapi-request-id` 三头，同值且等于服务端日志的 `correlation_id`，凭它串联 seat-router、seat-agent 与 New API 侧日志。
+
+真机冒烟消耗上游坐席额度，执行前须获用户明确确认。
 
 ## key 轮换（不停服）
 
@@ -380,7 +419,7 @@ docker ps --format '{{.Names}} {{.Status}}' | grep seat-router
 
 ## E6 限制（外部验收未执行）
 
-- 模型分发未实现：三条推理路由 `POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/messages` 通过完整准入链后一律返回 501 `model_dispatch_not_implemented`。接入方应把 501 理解为「平台模型面未上线」，不是可重试错误（无 Retry-After）。
+- 推理路由装配态：`POST /v1/chat/completions` 与 `POST /v1/messages` 在派发栈三要素（`SEAT_AGENT_URL`、`SEAT_AGENT_SERVICE_TOKEN`、`POD_ID`）齐备时接真实分发；任一缺失或访问 `POST /v1/responses`（add-openai-responses-api 未接线）时，通过完整准入链后返回 501 `model_dispatch_not_implemented`（messages 路径为 Anthropic 信封 `api_error`）。接入方应把 501 理解为「该协议面在当前部署态未上线」，不是可重试错误（无 Retry-After）。
 - 真实 New API 联调（渠道配置、`upstream_request_id` 核对、双实例接入）属于实施计划 Task 11 / change tasks 第 8 组，尚未执行；任何已完成的本地验证都不能替代该验收。
 
 ## 测试
