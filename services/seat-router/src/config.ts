@@ -20,6 +20,20 @@ export interface AppConfig {
   seatAgentUrl?: string;
   /** seat-agent 服务间 Bearer 令牌（SEAT_AGENT_SERVICE_TOKEN，Secret 注入）。 */
   seatAgentToken?: string;
+  /**
+   * 属主映射（SEAT_AGENT_OWNER_MAP，add-pool-multinode 2.2/design D4）：`identityId:podName`
+   * 逗号分隔，严格解析（非法条目 ConfigError、不回显值）。空 map=单节点兼容回退
+   * （不区分属主旧行为）；非空 map=多节点模式，dispatch 按身份查属主 Pod，缺条目
+   * fail closed 503 不发起 agent 调用。多副本部署（>1 router 副本）下空 map 必须
+   * 拒绝进入多节点派发，由启动/部署校验拦截（design D4）。
+   */
+  seatAgentOwnerMap: Record<string, string>;
+  /**
+   * 每 Pod 基址模板（SEAT_AGENT_POD_URL_TEMPLATE，可选）：占位符仅允许 `{pod}`，
+   * 如 `http://{pod}.seat-agent-headless.<ns>.svc.cluster.local:8790`；属主映射
+   * 非空时 MUST 配置，否则定向派发无基址可用（装配校验）。
+   */
+  seatAgentPodUrlTemplate?: string;
   /** 本地回合超时（DISPATCH_ROUND_TIMEOUT_MS）；缺省 90 秒。关闭租约续期时须小于租约 TTL。 */
   dispatchRoundTimeoutMs: number;
   /**
@@ -154,6 +168,43 @@ function parseSlotCapacityPods(value: string | undefined): Record<string, number
   return pods;
 }
 
+/** 属主映射条目的 podName 约束：与 SLOT_CAPACITY_PODS pod 名段同口径（StatefulSet 稳定名）。 */
+const SEAT_AGENT_OWNER_POD_PATTERN = /^[a-z0-9][a-z0-9.-]{0,62}[a-z0-9]$/;
+/** 属主映射条目的 identityId 约束：与台账/身份域 identityId 同口径（小写字母数字与连字符）。 */
+const SEAT_AGENT_OWNER_IDENTITY_PATTERN = /^[a-z0-9][a-z0-9-]{0,127}$/;
+
+/**
+ * 解析 SEAT_AGENT_OWNER_MAP（add-pool-multinode 2.2/design D4）：格式
+ * `identityId:podName,identityId:podName`。严格解析——非法条目、重复 identityId
+ * 或重复 podName（一个 Pod 持多身份是允许的，但同 Pod 重复列同名条目属配置笔误）
+ * 一律 ConfigError，错误信息不回显值。未配置/空串 → 空 map（单节点兼容回退）。
+ */
+function parseSeatAgentOwnerMap(value: string | undefined): Record<string, string> {
+  const entries = (value ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const map: Record<string, string> = {};
+  for (const [index, entry] of entries.entries()) {
+    const separator = entry.indexOf(':');
+    const identityId = separator === -1 ? '' : entry.slice(0, separator).trim();
+    const podName = separator === -1 ? '' : entry.slice(separator + 1).trim();
+    const valid =
+      SEAT_AGENT_OWNER_IDENTITY_PATTERN.test(identityId) &&
+      SEAT_AGENT_OWNER_POD_PATTERN.test(podName) &&
+      !Object.hasOwn(map, identityId);
+    if (!valid) {
+      throw new ConfigError(
+        'invalid environment variable: SEAT_AGENT_OWNER_MAP ' +
+          `(entry ${index + 1}; expected format 'identity-id:pod-name' with a lowercase identity id ` +
+          'and a pod name of 1-64 chars in [a-z0-9.-], each identity listed at most once)'
+      );
+    }
+    map[identityId] = podName;
+  }
+  return map;
+}
+
 /**
  * 布尔环境变量：只接受字面量 'true'/'false'（其余取值按非法报告变量名）。
  * 不用 z.coerce.boolean()：它把任意非空字符串（含 'false'）都变成 true，会静默吞掉配置错误。
@@ -174,6 +225,9 @@ const EnvSchema = z.object({
   NODE_ENV: z.string().optional(),
   SEAT_AGENT_URL: z.string().trim().min(1).optional(),
   SEAT_AGENT_SERVICE_TOKEN: z.string().trim().min(1).optional(),
+  // 属主映射（add-pool-multinode 2.2/design D4）：逗号分隔 identityId:podName 严格解析。
+  SEAT_AGENT_OWNER_MAP: z.string().optional(),
+  SEAT_AGENT_POD_URL_TEMPLATE: z.string().trim().min(1).optional(),
   DISPATCH_ROUND_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
   POD_ID: z.string().trim().min(1).optional(),
   // harden-dispatch-state-machine D8：调度可靠性配置（reconcile / pod-heartbeat / lease / renew / sticky / event-retention）。
@@ -318,6 +372,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     nodeEnv: values.NODE_ENV,
     seatAgentUrl: values.SEAT_AGENT_URL,
     seatAgentToken: values.SEAT_AGENT_SERVICE_TOKEN,
+    seatAgentOwnerMap: parseSeatAgentOwnerMap(values.SEAT_AGENT_OWNER_MAP),
+    ...(values.SEAT_AGENT_POD_URL_TEMPLATE !== undefined
+      ? { seatAgentPodUrlTemplate: values.SEAT_AGENT_POD_URL_TEMPLATE }
+      : {}),
     dispatchRoundTimeoutMs: values.DISPATCH_ROUND_TIMEOUT_MS ?? DEFAULT_DISPATCH_ROUND_TIMEOUT_MS,
     podId: values.POD_ID ?? normalizeHostnamePodId(env.HOSTNAME),
     schedulingReconcileEnabled: values.SCHEDULING_RECONCILE_ENABLED ?? true,

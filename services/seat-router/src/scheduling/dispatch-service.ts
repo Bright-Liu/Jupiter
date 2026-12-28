@@ -219,6 +219,7 @@ export class DispatchService {
   private readonly agent: SeatAgentClient;
   /** 本副本标识：CAS busy 时写入 entry.pod，供健康判定与排查归属。 */
   private readonly podId: string;
+  private readonly resolveOwnerPod?: (identityId: string) => string | null;
   private readonly leaseTtlMs: number;
   /** 租约续期开关（DISPATCH_LEASE_RENEW_ENABLED，默认 true；关闭时回合零续期定时器）。 */
   private readonly leaseRenewEnabled: boolean;
@@ -240,6 +241,15 @@ export class DispatchService {
     events: SchedulingEventRepository;
     agent: SeatAgentClient;
     podId: string;
+    /**
+     * 执行属主解析（add-pool-multinode tasks 2.1/design D4，可选）：多节点模式下
+     * 由装配层注入 SeatAgentDirectory 的查表函数——busy 状态条目的 pod 字段写属主
+     * Pod 名而非本 router 副本；resolver 返回 null（映射缺条目，装配层 fail-closed
+     * 之前的防御路径）或未注入（单节点回退）时保持既有 router podId 语义。
+     * podId 本体保留：harden-dispatch-state-machine 的副本心跳/死节点对账仍以
+     * router Pod 标识为准（两平面字段语义拆分，见 design D3 裁决 2/D11）。
+     */
+    resolveOwnerPod?: (identityId: string) => string | null;
     /** 并发租约 TTL（毫秒），默认 DEFAULT_LEASE_TTL_MS；同一身份宜保持统一 TTL。 */
     leaseTtlMs?: number;
     /** 租约续期开关，默认 true（harden-dispatch-state-machine D3）。 */
@@ -262,6 +272,7 @@ export class DispatchService {
     this.events = deps.events;
     this.agent = deps.agent;
     this.podId = deps.podId;
+    this.resolveOwnerPod = deps.resolveOwnerPod;
     this.leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
     this.leaseRenewEnabled = deps.leaseRenewEnabled ?? true;
     this.leaseRenewIntervalMs = deps.leaseRenewIntervalMs ?? Math.floor(this.leaseTtlMs / 3);
@@ -349,8 +360,10 @@ export class DispatchService {
       ? binding.upstreamSessionId
       : null;
 
-    // 占用成功 → CAS busy（pod=本实例）。迁移失败不阻断派发：租约已持有，照常进行。
-    await this.casTransition(identityId, () => this.busyEntry());
+    // 占用成功 → CAS busy（pod=执行属主；多节点经 resolveOwnerPod 查表，单节点=本实例）。
+    // 迁移失败不阻断派发：租约已持有，照常进行。
+    const ownerPod = this.resolveOwnerPod?.(identityId) ?? null;
+    await this.casTransition(identityId, () => this.busyEntry(ownerPod));
 
     // 长回合租约续期（harden-dispatch-state-machine D3 / tasks.md 6.2）：CAS busy 后启动，
     // 间隔 DISPATCH_LEASE_RENEW_INTERVAL_MS（默认 floor(TTL/3)）。try/finally 保证
@@ -703,9 +716,13 @@ export class DispatchService {
     return current !== null && RELEASE_BLOCKING_STATES.has(current.state);
   }
 
-  /** busy 条目：pod 一律写本实例（本副本接管该身份的回合）。 */
-  private busyEntry(): Omit<IdentityStateEntry, 'generation' | 'updatedAtMs'> {
-    return { state: 'busy', pod: this.podId };
+  /**
+   * busy 条目：pod 写执行属主 Pod（tasks 2.1/design D4——多节点下 state.pod 必须能被
+   * scope=pod 排空与亲和路由命中，写 router 副本名永远匹配不到）。ownerPod 为 null
+   * （单节点回退或 resolver 未注入/返回 null）保持既有 router podId 语义。
+   */
+  private busyEntry(ownerPod: string | null): Omit<IdentityStateEntry, 'generation' | 'updatedAtMs'> {
+    return { state: 'busy', pod: ownerPod ?? this.podId };
   }
 
   /** warm_idle 条目：pod 沿用现值（busy 由本实例写入时即本实例），无现值留空。 */
