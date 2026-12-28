@@ -24,6 +24,16 @@ data:
       root /usr/share/nginx/html;
       index index.html;
 
+      # CSP 响应头（complete-console-operations task 3.5，策略串与 design 5.2 一致）：
+      # - connect-src 'self' 覆盖 /admin/v1、/ledger/v1、/adapter 三条同源反代；
+      # - style-src 'unsafe-inline' 是 React 内联 style 属性所需；script-src 不含
+      #   'unsafe-inline'（MUST NOT 放开脚本），构建产物如有内联脚本需按 design
+      #   补 sha256 hash 或 nonce；
+      # - frame-ancestors 'none' 替代 X-Frame-Options 点击劫持防护。
+      # 头只在本 conf 生效：Vite dev server 无 CSP，避免 HMR 的 eval/ws 被阻断。
+      # 本文件是部署准绳；deploy/docker/web-console.nginx.conf 与此处保持一致。
+      add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" always;
+
       # SPA 回落：九页管理台是前端路由，非根路径刷新必须回落 index.html。
       location / {
         try_files $uri $uri/ /index.html;

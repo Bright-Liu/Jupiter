@@ -48,6 +48,10 @@ RUN npm run build --workspace @jupiter/contracts \
 # 镜像默认 USER 101（nginx-unprivileged），无需再显式声明。
 FROM nginxinc/nginx-unprivileged:stable-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
 COPY --from=build /build/web/console/dist /usr/share/nginx/html
+# CSP 与反代 conf（complete-console-operations task 3.5）：与 k8s ConfigMap
+# 的 default.conf 同一 server 段；k8s 挂载 ConfigMap 会覆盖镜像内文件，
+# 两处内容必须同步修改，测试以 ConfigMap 为部署准绳。
+COPY deploy/docker/web-console.nginx.conf /etc/nginx/conf.d/default.conf
 EXPOSE 8080
 # 托管纯静态文件，无内部状态；k8s 模板用 tcpSocket 8080 探针
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \

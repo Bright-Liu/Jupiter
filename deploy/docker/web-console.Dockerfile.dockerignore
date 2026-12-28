@@ -12,3 +12,5 @@
 !web/console/vite.config.ts
 !web/console/index.html
 !web/console/src/**
+# task 3.5：CSP 与反代 conf 进镜像（不追加白名单则阶段 3 的 COPY 会失败）
+!deploy/docker/web-console.nginx.conf
