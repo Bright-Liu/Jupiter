@@ -354,12 +354,15 @@ describe('mock 模式：同一组断言走 fixtures 数据集（同构验证）'
   });
 
   it('切到「本周」后查询带 from；翻页查询带 page=2（22 行 fixtures 扩充）', async () => {
-    // 22 行扩充数据集：每页 20 → 有第 2 页；received_at 秒序递增，排序确定
+    // 22 行扩充数据集：每页 20 → 有第 2 页；received_at 秒序递增，排序确定。
+    // 时刻锚定本周一 +1h：与组件 rangeStart('week') 同源换算，真实日期推进后
+    // 行集始终落在「本周」窗口内（写死日期在跨周后会使过滤总数归零，12-28 首次暴露）。
+    const weekBaseMs = new Date(weekStartIso()).getTime();
     const rows: AttemptRow[] = Array.from({ length: 22 }, (_, i) => ({
       ...eventToAttemptRow(LEDGER.events[0]!),
       attemptId: `att_page_${String(i).padStart(2, '0')}`,
       correlationId: `corr_page_${String(i).padStart(2, '0')}`,
-      receivedAt: `2026-12-23T00:00:${String(30 + i).padStart(2, '0')}.000Z`,
+      receivedAt: new Date(weekBaseMs + 3_600_000 + i * 1_000).toISOString(),
       startedAt: null,
       finishedAt: null,
     }));
