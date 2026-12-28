@@ -36,6 +36,7 @@ function makeConfig(overrides: Partial<LedgerConfig> = {}): LedgerConfig {
     queryMaxRangeDays: 31,
     retentionDays: 180,
     aggregateRetentionDays: 400,
+    retentionDryRun: false,
     ...overrides,
   };
 }

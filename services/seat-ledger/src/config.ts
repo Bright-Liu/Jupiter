@@ -33,6 +33,8 @@ export interface LedgerConfig {
   retentionDays: number;
   /** 聚合表/快照/对账报告保留天数，默认 400；0 关闭该类清理（#44，组 3 消费）。 */
   aggregateRetentionDays: number;
+  /** 保留期作业 dry-run：只统计将删行数不执行 DELETE（首次现场启用前先用 true）。 */
+  retentionDryRun: boolean;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -164,5 +166,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): LedgerConfig {
     queryMaxRangeDays,
     retentionDays,
     aggregateRetentionDays,
+    // 只认字面量 true：拼错的取值在显式比较下不会误开 dry-run（与 adapter 的
+    // dropUnsupportedParams 同一姿态）。缺省 false=真正执行删除。
+    retentionDryRun: env.LEDGER_RETENTION_DRY_RUN === 'true',
   };
 }

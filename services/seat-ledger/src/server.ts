@@ -23,11 +23,13 @@ import type { LedgerConfig } from './config.js';
 import { closeDb, createDb } from './db/client.js';
 import { runMigrations } from './db/migrate.js';
 import { createLedgerMetrics } from './metrics.js';
+import { RetentionScanner } from './retention.js';
 
 export interface RunningLedgerServer {
   app: FastifyInstance;
   client: LedgerClient;
   scanner: HungScanner;
+  retention: RetentionScanner;
   pool: Pool;
   /** 优雅关停：与 SIGTERM 相同的顺序，测试与信号处理共用。 */
   stop: () => Promise<void>;
@@ -65,6 +67,31 @@ export async function startLedgerServer(config: LedgerConfig): Promise<RunningLe
   // LedgerClient 构造即启动定时 flush，无需显式 start；扫描器要显式启动。
   scanner.start();
 
+  // 保留期清理（tasks 3.6）：启动顺序在迁移与 HungScanner 之后；dry-run 只统计
+  // 不删除。摘要逐表进指标与脱敏日志（只有表名/批数/行数，无行内容）。
+  const retention = new RetentionScanner(pool, {
+    retentionDays: config.retentionDays,
+    aggregateRetentionDays: config.aggregateRetentionDays,
+    dryRun: config.retentionDryRun,
+    onScan: (summaries) => {
+      for (const summary of summaries) {
+        if (!summary.dryRun) metrics.incRetentionDeleted(summary.table, summary.deleted);
+        console.log(
+          JSON.stringify({
+            msg: summary.dryRun ? 'retention dry-run counted' : 'retention sweep',
+            table: summary.table,
+            deleted: summary.deleted,
+            batches: summary.batches,
+          })
+        );
+      }
+    },
+    onError: (error) => {
+      console.error('[seat-ledger] retention sweep failed:', error);
+    },
+  });
+  retention.start();
+
   await app.listen({ port: config.port, host: '0.0.0.0' });
 
   // stop 幂等：信号与外部调用（或重复信号）并发时只走一次，
@@ -74,6 +101,7 @@ export async function startLedgerServer(config: LedgerConfig): Promise<RunningLe
     if (stopped) return;
     stopped = true;
     scanner.stop();
+    retention.stop();
     await client.close();
     await app.close();
     await closeDb(pool);
@@ -88,5 +116,5 @@ export async function startLedgerServer(config: LedgerConfig): Promise<RunningLe
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
 
-  return { app, client, scanner, pool, stop };
+  return { app, client, scanner, retention, pool, stop };
 }
