@@ -60,6 +60,11 @@ export interface AppConfig {
    * 整体丢弃（记 x-jupiter-dropped-fields 头），false（默认）对越界字段严格 400。
    */
   responsesCompatDropUnsupported: boolean;
+  /**
+   * 排空候选过滤开关（CAPACITY_DRAIN_GATE_ENABLED，默认 true，complete-capacity-runtime
+   * D4.5）：false 时装配裸 CandidateSelector，不构造 draining 名单 provider、不增加额外读。
+   */
+  capacityDrainGateEnabled: boolean;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -160,6 +165,9 @@ const EnvSchema = z.object({
   SCHEDULING_EVENT_PRUNE_BATCH_SIZE: z.coerce.number().int().min(1).max(10_000).optional(),
   // Responses 兼容丢弃开关（add-openai-responses-api）：envBool 只认字面 true/false。
   RESPONSES_COMPAT_DROP_UNSUPPORTED: envBool.optional(),
+  // complete-capacity-runtime D4.5：排空候选过滤开关（envBool 只接受字面量 true/false，
+  // '1'/'yes'/空串等都按非法报告变量名，与调度可靠性开关同款）。
+  CAPACITY_DRAIN_GATE_ENABLED: envBool.optional(),
 });
 
 /** 本地回合超时缺省值（毫秒）：默认续期开启时 90s < 120s TTL，升级即兼容。 */
@@ -285,6 +293,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     schedulingEventPruneBatchSize:
       values.SCHEDULING_EVENT_PRUNE_BATCH_SIZE ?? DEFAULT_SCHEDULING_EVENT_PRUNE_BATCH_SIZE,
     responsesCompatDropUnsupported: values.RESPONSES_COMPAT_DROP_UNSUPPORTED ?? false,
+    capacityDrainGateEnabled: values.CAPACITY_DRAIN_GATE_ENABLED ?? true,
   };
 }
 

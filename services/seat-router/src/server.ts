@@ -13,6 +13,9 @@ import { registerSchedulingAdminRoutes } from './admin/scheduling-routes.js';
 import { AuditRepository } from './audit/audit-repository.js';
 import { registerInferenceRoutes, buildApp, type InferenceRouteDeps } from './app.js';
 import { createCallerAuthHook } from './auth/caller-auth.js';
+import { CapacityDrainRepository } from './capacity/capacity-drain-repository.js';
+import { DrainExclusionSelector } from './capacity/drain-gate.js';
+import { createDrainingIdentityProvider } from './capacity/draining-targets.js';
 import { registerCapacityAdminRoutes } from './capacity/capacity-routes.js';
 import { CallerRepository } from './callers/caller-repository.js';
 import { ApiKeyRepository } from './callers/key-repository.js';
@@ -30,7 +33,7 @@ import { createAnthropicMessagesHandler } from './routes/anthropic-messages.js';
 import { createResponsesDispatchHandler } from './routes/responses-dispatch.js';
 import { registerModelsRoutes } from './routes/models.js';
 import { CandidateSelector } from './scheduling/candidate-selector.js';
-import { DispatchService } from './scheduling/dispatch-service.js';
+import { type DispatchSelector, DispatchService } from './scheduling/dispatch-service.js';
 import { SchedulingEventPruner } from './scheduling/event-pruner.js';
 import { IdentityFaultRepository, SchedulingBreakerStore } from './scheduling/breaker-store.js';
 import { FaultHandler } from './scheduling/fault-handler.js';
@@ -275,6 +278,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
         batchSize: config.schedulingEventPruneBatchSize,
       },
       responsesCompatDropUnsupported: config.responsesCompatDropUnsupported,
+      capacityDrainGateEnabled: config.capacityDrainGateEnabled,
     });
     dispatchHandler = stack;
     schedulingBackground = stack.background;
@@ -339,6 +343,14 @@ function assembleDispatchStack(deps: {
   eventRetention: { enabled: boolean; days: number; intervalMs: number; batchSize: number };
   /** Responses 兼容丢弃开关（add-openai-responses-api，默认 false 严格）。 */
   responsesCompatDropUnsupported: boolean;
+  /** 排空候选过滤开关（CAPACITY_DRAIN_GATE_ENABLED）：false 时装配裸 CandidateSelector（D4.5）。 */
+  capacityDrainGateEnabled: boolean;
+  /**
+   * 排空排除计数 sink 的最小结构面（CapacityMetrics 满足）；缺省不注入、选择器不计数。
+   * 用结构类型而非具体类：装配层只依赖 recordExcluded 一个方法。
+   */
+  capacityMetrics?: { recordExcluded(count: number): void };
+>>>>>>> bfca8a5 (feat(seat-router): 排空选择器接入派发链与 CAPACITY_DRAIN_GATE_ENABLED 开关（#32 组2b）)
 }): {
   chat: InferenceRouteDeps['dispatch'];
   messages: InferenceRouteDeps['anthropicDispatch'];
@@ -394,13 +406,29 @@ function assembleDispatchStack(deps: {
     heartbeatWriter !== undefined ? new PodHeartbeatProbe({ redis: deps.reconcileRedis, logger: deps.logger }) : undefined;
   const healthyPodsProbe = bindHealthyPodsProbe(heartbeatProbe, deriveHealthyPodsFromStates);
 
-  const selector = new CandidateSelector({
+  const selector: DispatchSelector = new CandidateSelector({
     identities: identityRepository,
     store: dispatchStore,
     breakers: breakerStore,
     modelBlocks: modelBlockStore,
     healthyPods: healthyPodsProbe,
   });
+  // 排空候选过滤（complete-capacity-runtime D4，tasks 2.7）：开关开启时在外层包
+  // DrainExclusionSelector，名单 = 活跃身份排空目标 ∪ 活跃 Pod 排空目标上的身份
+  // （provider 每次 select 读库派生，fail-closed 不静默跳过）；关闭时装配与旧行为
+  // 完全一致，不构造 provider、不增加额外读。'draining' 不在重绑定白名单：绑定到
+  // 被排除身份的粘滞会话保留绑定、不迁移、不调用 seat-agent（D4.4）。
+  const dispatchSelector: DispatchSelector = deps.capacityDrainGateEnabled
+    ? new DrainExclusionSelector({
+        inner: selector,
+        drainingIdentityIds: createDrainingIdentityProvider({
+          drains: new CapacityDrainRepository(deps.pool),
+          identities: identityRepository,
+          store: dispatchStore,
+        }),
+        ...(deps.capacityMetrics !== undefined ? { metrics: deps.capacityMetrics } : {}),
+      })
+    : selector;
   const sticky = new StickyManager({ store: dispatchStore, events: schedulingEvents });
   const agent = new HttpSeatAgent({
     baseUrl: deps.seatAgentUrl,
@@ -408,7 +436,7 @@ function assembleDispatchStack(deps: {
   });
   const dispatchService = new DispatchService({
     sticky,
-    selector,
+    selector: dispatchSelector,
     store: dispatchStore,
     identities: identityRepository,
     events: schedulingEvents,

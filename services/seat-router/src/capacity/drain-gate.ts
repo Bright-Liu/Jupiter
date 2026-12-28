@@ -24,11 +24,21 @@ export interface InnerCandidateSelector {
   select(input: CandidateSelectInput): Promise<CandidateSelectOutput>;
 }
 
+/**
+ * 排除计数 sink 的最小面（complete-capacity-runtime D4.5）：每次 select 实际移除 N>0 个
+ * 候选时调用一次，CapacityMetrics.recordExcluded 满足；未注入时行为与无 sink 完全一致。
+ */
+export interface DrainExclusionMetricsSink {
+  recordExcluded(count: number): void;
+}
+
 export interface DrainExclusionSelectorDeps {
   /** 被包装的内层选择器（先执行常规过滤，再叠加排空排除）。 */
   inner: InnerCandidateSelector;
   /** 排空中身份集合的读取口（每次 select 调一次）；集合内的身份一律不进候选。 */
   drainingIdentityIds(): Promise<ReadonlySet<string>>;
+  /** 可选排除计数 sink（jupiter_drain_excluded_total 的数据源）；缺省不计数。 */
+  metrics?: DrainExclusionMetricsSink;
 }
 
 /**
@@ -38,10 +48,12 @@ export interface DrainExclusionSelectorDeps {
 export class DrainExclusionSelector {
   private readonly inner: InnerCandidateSelector;
   private readonly drainingIdentityIds: () => Promise<ReadonlySet<string>>;
+  private readonly metrics?: DrainExclusionMetricsSink;
 
   constructor(deps: DrainExclusionSelectorDeps) {
     this.inner = deps.inner;
     this.drainingIdentityIds = deps.drainingIdentityIds;
+    this.metrics = deps.metrics;
   }
 
   /** 内层过滤后叠加排空排除：draining 身份移出 candidates 并追加进 excluded。 */
@@ -50,6 +62,7 @@ export class DrainExclusionSelector {
     const draining = await this.drainingIdentityIds();
     const candidates = result.candidates.filter((record) => !draining.has(record.identityId));
     if (candidates.length === result.candidates.length) return result;
+    this.metrics?.recordExcluded(result.candidates.length - candidates.length);
     // 追加顺序跟随 candidates 的既有次序（内层字典序），被移除者彼此仍有序。
     const excluded = [...result.excluded];
     for (const record of result.candidates) {

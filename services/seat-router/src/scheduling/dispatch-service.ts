@@ -174,6 +174,15 @@ function isRebindEligibleReason(reason: string): boolean {
 }
 
 /**
+ * DispatchService 的选择器最小端口（complete-capacity-runtime D4.3）：CandidateSelector 含
+ * 私有字段，TS 结构化类型下 DrainExclusionSelector 不是其子类型，直接注入会 tsc 报错。
+ * 放宽为只依赖 select 的结构端口后，排空过滤包装器（capacity/drain-gate.ts）可直接注入；
+ * 运行时行为零变化（本类只调用 select）。'draining' 不在 REBIND_ELIGIBLE_REASONS，
+ * 绑定到被排除身份的粘滞会话保留原绑定、不重绑定、不调用上游（design D4.4）。
+ */
+export type DispatchSelector = Pick<CandidateSelector, 'select'>;
+
+/**
  * 释放路径放弃回迁 warm_idle 的故障处置态：frozen（非槽位终态）、cooldown（pod 已清）、
  * rate_limited（限速处置）。CAS 重读重试会「追」上并发写入——fault-handler 刚写的处置态
  * 会被释放回合的 warm_idle 盲写覆盖，故读现值后命中处置态即放弃迁移（镜像 fault-handler
@@ -203,7 +212,7 @@ export interface LeaseRenewalTimer {
 
 export class DispatchService {
   private readonly sticky: StickyManager;
-  private readonly selector: CandidateSelector;
+  private readonly selector: DispatchSelector;
   private readonly store: IdentityStateStore;
   private readonly identities: Pick<IdentityRepository, 'findById'>;
   private readonly events: SchedulingEventRepository;
@@ -223,7 +232,8 @@ export class DispatchService {
 
   constructor(deps: {
     sticky: StickyManager;
-    selector: CandidateSelector;
+    /** 选择器最小端口（DispatchSelector）：裸 CandidateSelector 或外层排空包装器皆可注入。 */
+    selector: DispatchSelector;
     store: IdentityStateStore;
     /** PG 身份库存的最小读取面（最早冷却截止的权威来源），本类只调 findById。 */
     identities: Pick<IdentityRepository, 'findById'>;

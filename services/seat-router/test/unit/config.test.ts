@@ -255,3 +255,31 @@ describe('loadConfig', () => {
     expect(config.dispatchRoundTimeoutMs).toBe(300_000);
   });
 });
+
+// complete-capacity-runtime tasks 2.8：排空候选过滤开关。
+describe('loadConfig: CAPACITY_DRAIN_GATE_ENABLED', () => {
+  it('defaults to true (drain gate on)', () => {
+    const config = loadConfig(VALID_MINIMAL_ENV);
+    expect(config.capacityDrainGateEnabled).toBe(true);
+  });
+
+  it("accepts 'false' to disable the gate", () => {
+    const config = loadConfig({ ...VALID_MINIMAL_ENV, CAPACITY_DRAIN_GATE_ENABLED: 'false' });
+    expect(config.capacityDrainGateEnabled).toBe(false);
+  });
+
+  it("accepts explicit 'true'", () => {
+    const config = loadConfig({ ...VALID_MINIMAL_ENV, CAPACITY_DRAIN_GATE_ENABLED: 'true' });
+    expect(config.capacityDrainGateEnabled).toBe(true);
+  });
+
+  it("rejects non-literal values ('1'/'yes'/empty) by name without echoing them", () => {
+    for (const badValue of ['1', 'yes', '', 'TRUE']) {
+      const error = expectConfigError({ ...VALID_MINIMAL_ENV, CAPACITY_DRAIN_GATE_ENABLED: badValue });
+      expect(error.message, badValue).toContain('CAPACITY_DRAIN_GATE_ENABLED');
+      if (badValue !== '') {
+        expect(error.message, badValue).not.toContain(badValue);
+      }
+    }
+  });
+});
