@@ -60,7 +60,7 @@
 
 ## 8. New API 联调验收（E6 第一部分）
 
-- [ ] 8.1 在测试 New API 中用独立 caller 配置通道与模型列表，预期渠道连通，模型清单只包含该 caller 被授权的模型。
+- [x] 8.1 在测试 New API 中用独立 caller 配置通道与模型列表，预期渠道连通，模型清单只包含该 caller 被授权的模型。
 - [ ] 8.2 验证错误码、`Retry-After` 与 key 轮换，预期 New API 能区分鉴权失败、模型未授权和限流，切换新 key 时不需要重启坐席服务。
 - [ ] 8.3 验证 New API 日志中的 `upstream_request_id`，预期其值等于本项目的 `correlation_id`；若现场版本不捕获该响应头，记录结果并验证 `X-Request-Id` 透传备选方案。
 - [ ] 8.4 接入第二个 New API 实例并使用不同 caller，预期两实例的 key、限额、审计和指标独立，停用其中一个不影响另一个。

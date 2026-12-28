@@ -1,6 +1,6 @@
 # E6 真实 New API 外部验收记录（实施计划 Task 11）
 
-- 状态：**进行中：8.1 渠道测试通过（2026-12-27），8.1 半项已取得等价证据（2026-12-28，待确认口径后勾选）；8.2/8.4 判据已在真实部署 router 上复现（Agent 直连，2026-12-28）；待 8.3 的 New API 侧核对**。
+- 状态：**进行中：8.1 全部通过（渠道连通 2026-12-27 + 模型清单 2026-12-28，已勾选）；8.2/8.4 判据已在真实部署 router 上复现（Agent 直连，2026-12-28）；待 8.3 的 New API 侧核对**。
 - 场地已就绪：九江集群 jupiter 命名空间（原「缺少测试 New API」阻塞因 New API 测试实例在集群内而实质解除）。
 
 ## 8.2/8.4 准入行为与第二 caller 隔离（2026-12-28，Agent 直连已部署 router）
@@ -42,8 +42,14 @@
   提交 `f3063d3`，镜像滚动到 `06cb578`（buildx-push 脚本同轮修复 JUPITER_PUSH=1
   被忽略的问题，提交 `06cb578`）。真机验证：health/ready 200，带 caller key 调
   `/v1/models` 返回双形状且按授权过滤（临时 key 验完即吊销）。
-  用户侧待办：在渠道配置里给 `/v1/models` 配置路由（advanced custom channel 的
-  路由映射），再点「获取模型列表」，期望解析出 `agy-gemini-4-carbon`。
+- **8.1 半项通过（2026-12-28 晚）**：用户删除原高级自定义渠道，重建同名标准
+  OpenAI 类型渠道（该类型的「获取模型列表」直接 `GET {base}/v1/models`，无需
+  路由映射）。key 同步轮换：新 key `e44a054e-6ff9-4e71-9425-e3393cf06d16` 签发
+  给 caller `newapi-test-01` 并实测 200；明文已丢失的旧 key（`23d6966a`，前缀
+  `sk-seat-qaXuDHJZ`）即时吊销。router 日志实证：New API Pod（`192.168.172.72`）
+  发起 `GET /v1/models` 返回 200，返回体即 `data[].id=agy-gemini-4-carbon`；
+  同刻「测试」按钮的 chat 请求 501 `model_dispatch_not_implemented` 属设计预期
+  （`req_4f1fb809`），不影响本判据。**tasks 8.1 全判据满足，已勾选。**
 
 New API 侧待办（需管理台操作或日志权限）：
 
