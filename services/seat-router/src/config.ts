@@ -20,7 +20,7 @@ export interface AppConfig {
   seatAgentUrl?: string;
   /** seat-agent 服务间 Bearer 令牌（SEAT_AGENT_SERVICE_TOKEN，Secret 注入）。 */
   seatAgentToken?: string;
-  /** 本地回合超时（DISPATCH_ROUND_TIMEOUT_MS）；缺省 90 秒，须小于并发租约 TTL。 */
+  /** 本地回合超时（DISPATCH_ROUND_TIMEOUT_MS）；缺省 90 秒。关闭租约续期时须小于租约 TTL。 */
   dispatchRoundTimeoutMs: number;
   /**
    * 本副本标识（POD_ID，缺省 HOSTNAME）：DispatchService 写身份状态 busy 时的 pod 值，
@@ -28,6 +28,32 @@ export interface AppConfig {
    * `/v1/chat/completions` 维持 501 占位。
    */
   podId?: string;
+  /** 对账循环总开关（SCHEDULING_RECONCILE_ENABLED，默认 true）：关闭则不启动周期对账。 */
+  schedulingReconcileEnabled: boolean;
+  /** 对账循环间隔（毫秒）（SCHEDULING_RECONCILE_INTERVAL_MS，默认 60000，最小 10000）。 */
+  schedulingReconcileIntervalMs: number;
+  /** 副本心跳开关（SCHEDULING_POD_HEARTBEAT_ENABLED，默认 true）：关闭则健康集合回退状态扫描。 */
+  schedulingPodHeartbeatEnabled: boolean;
+  /** 副本心跳写入间隔（毫秒）（SCHEDULING_POD_HEARTBEAT_INTERVAL_MS，默认 15000，最小 1000）。 */
+  schedulingPodHeartbeatIntervalMs: number;
+  /** 副本心跳键 TTL（毫秒）（SCHEDULING_POD_HEARTBEAT_TTL_MS，默认 45000，不小于心跳间隔）。 */
+  schedulingPodHeartbeatTtlMs: number;
+  /** 并发租约 TTL（毫秒）（DISPATCH_LEASE_TTL_MS，默认 120000，最小 10000）。 */
+  dispatchLeaseTtlMs: number;
+  /** 回合租约续期开关（DISPATCH_LEASE_RENEW_ENABLED，默认 true）。 */
+  dispatchLeaseRenewEnabled: boolean;
+  /** 租约续期间隔（毫秒）（DISPATCH_LEASE_RENEW_INTERVAL_MS，默认 floor(TTL/3)，须 0<x<TTL）。 */
+  dispatchLeaseRenewIntervalMs: number;
+  /** 粘滞命中续期开关（SCHEDULING_STICKY_RENEW_ENABLED，默认 true）：关闭则粘滞不续期。 */
+  schedulingStickyRenewEnabled: boolean;
+  /** 调度事件保留清理开关（SCHEDULING_EVENT_RETENTION_ENABLED，默认 false）：不确认不删事件。 */
+  schedulingEventRetentionEnabled: boolean;
+  /** 调度事件保留天数（SCHEDULING_EVENT_RETENTION_DAYS，1-3650，默认 90）。 */
+  schedulingEventRetentionDays: number;
+  /** 事件清理周期（毫秒）（SCHEDULING_EVENT_PRUNE_INTERVAL_MS，默认 86400000，最小 3600000）。 */
+  schedulingEventPruneIntervalMs: number;
+  /** 事件清理单批删除上限（SCHEDULING_EVENT_PRUNE_BATCH_SIZE，1-10000，默认 1000）。 */
+  schedulingEventPruneBatchSize: number;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -90,6 +116,15 @@ function parseSlotCapacityPods(value: string | undefined): Record<string, number
   return pods;
 }
 
+/**
+ * 布尔环境变量：只接受字面量 'true'/'false'（其余取值按非法报告变量名）。
+ * 不用 z.coerce.boolean()：它把任意非空字符串（含 'false'）都变成 true，会静默吞掉配置错误。
+ */
+const envBool = z
+  .string()
+  .regex(/^(true|false)$/)
+  .transform((value) => value === 'true');
+
 const EnvSchema = z.object({
   DATABASE_URL: z.string().trim().min(1),
   REDIS_URL: z.string().trim().min(1),
@@ -103,10 +138,45 @@ const EnvSchema = z.object({
   SEAT_AGENT_SERVICE_TOKEN: z.string().trim().min(1).optional(),
   DISPATCH_ROUND_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
   POD_ID: z.string().trim().min(1).optional(),
+  // harden-dispatch-state-machine D8：调度可靠性配置（reconcile / pod-heartbeat / lease / renew / sticky / event-retention）。
+  SCHEDULING_RECONCILE_ENABLED: envBool.optional(),
+  SCHEDULING_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(10_000).optional(),
+  SCHEDULING_POD_HEARTBEAT_ENABLED: envBool.optional(),
+  SCHEDULING_POD_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1_000).optional(),
+  SCHEDULING_POD_HEARTBEAT_TTL_MS: z.coerce.number().int().min(1).optional(),
+  DISPATCH_LEASE_TTL_MS: z.coerce.number().int().min(10_000).optional(),
+  DISPATCH_LEASE_RENEW_ENABLED: envBool.optional(),
+  DISPATCH_LEASE_RENEW_INTERVAL_MS: z.coerce.number().int().min(1).optional(),
+  SCHEDULING_STICKY_RENEW_ENABLED: envBool.optional(),
+  SCHEDULING_EVENT_RETENTION_ENABLED: envBool.optional(),
+  SCHEDULING_EVENT_RETENTION_DAYS: z.coerce.number().int().min(1).max(3_650).optional(),
+  SCHEDULING_EVENT_PRUNE_INTERVAL_MS: z.coerce.number().int().min(3_600_000).optional(),
+  SCHEDULING_EVENT_PRUNE_BATCH_SIZE: z.coerce.number().int().min(1).max(10_000).optional(),
 });
 
-/** 本地回合超时缺省值（毫秒）：须小于 DEFAULT_LEASE_TTL_MS（并发租约 TTL 120 秒）。 */
+/** 本地回合超时缺省值（毫秒）：默认续期开启时 90s < 120s TTL，升级即兼容。 */
 export const DEFAULT_DISPATCH_ROUND_TIMEOUT_MS = 90_000;
+
+/** 并发租约 TTL 缺省值（毫秒）：dispatch-service DEFAULT_LEASE_TTL_MS 同值（配置显式化）。 */
+export const DEFAULT_DISPATCH_LEASE_TTL_MS = 120_000;
+
+/** 对账循环间隔缺省值（毫秒）：design D2。 */
+export const DEFAULT_SCHEDULING_RECONCILE_INTERVAL_MS = 60_000;
+
+/** 副本心跳写入间隔缺省值（毫秒）：design D2。 */
+export const DEFAULT_SCHEDULING_POD_HEARTBEAT_INTERVAL_MS = 15_000;
+
+/** 副本心跳键 TTL 缺省值（毫秒）：3 个心跳周期，容忍一次 Redis 抖动（design D2）。 */
+export const DEFAULT_SCHEDULING_POD_HEARTBEAT_TTL_MS = 45_000;
+
+/** 调度事件保留天数缺省值：design D6（默认保守，Q1 待用户/九江确认）。 */
+export const DEFAULT_SCHEDULING_EVENT_RETENTION_DAYS = 90;
+
+/** 事件清理周期缺省值（毫秒）：24 小时（design D6）。 */
+export const DEFAULT_SCHEDULING_EVENT_PRUNE_INTERVAL_MS = 86_400_000;
+
+/** 事件清理单批删除上限缺省值（design D6）。 */
+export const DEFAULT_SCHEDULING_EVENT_PRUNE_BATCH_SIZE = 1_000;
 
 /**
  * 从进程环境加载并校验配置。
@@ -137,6 +207,45 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
   }
 
   const values = parsed.data;
+
+  // 跨字段规则（harden-dispatch-state-machine D3/D8）：放在 schema 外统一裁决，
+  // 冲突只报变量名，绝不回显变量值。
+  const leaseTtlMs = values.DISPATCH_LEASE_TTL_MS ?? DEFAULT_DISPATCH_LEASE_TTL_MS;
+  const leaseRenewIntervalMs =
+    values.DISPATCH_LEASE_RENEW_INTERVAL_MS ?? Math.floor(leaseTtlMs / 3);
+  const heartbeatIntervalMs =
+    values.SCHEDULING_POD_HEARTBEAT_INTERVAL_MS ?? DEFAULT_SCHEDULING_POD_HEARTBEAT_INTERVAL_MS;
+  const heartbeatTtlMs =
+    values.SCHEDULING_POD_HEARTBEAT_TTL_MS ?? DEFAULT_SCHEDULING_POD_HEARTBEAT_TTL_MS;
+  const conflicts = new Set<string>();
+  // 心跳 TTL 不小于心跳间隔：TTL 小于间隔时心跳键会在两次写入之间过期，健康集合永不可信。
+  if (heartbeatTtlMs < heartbeatIntervalMs) {
+    conflicts.add('SCHEDULING_POD_HEARTBEAT_TTL_MS');
+    conflicts.add('SCHEDULING_POD_HEARTBEAT_INTERVAL_MS');
+  }
+  // 续期间隔必须落在 (0, leaseTtl) 开区间内：0/负值成热循环，≥TTL 等于没续期。
+  const leaseRenewEnabled = values.DISPATCH_LEASE_RENEW_ENABLED ?? true;
+  if (leaseRenewIntervalMs <= 0 || leaseRenewIntervalMs >= leaseTtlMs) {
+    conflicts.add('DISPATCH_LEASE_RENEW_INTERVAL_MS');
+    conflicts.add('DISPATCH_LEASE_TTL_MS');
+  }
+  // 启动闸门（design D3）：关闭续期时回合超时上限 MUST 严格小于租约 TTL，
+  // 否则长回合的租约必然中途过期、并发计数失守。续期开启时不加该约束
+  // （续期本身保证租约不先于回合过期，回合仍被本地超时竞速兜底）。
+  if (!leaseRenewEnabled) {
+    const roundTimeoutMs = values.DISPATCH_ROUND_TIMEOUT_MS ?? DEFAULT_DISPATCH_ROUND_TIMEOUT_MS;
+    if (roundTimeoutMs >= leaseTtlMs) {
+      conflicts.add('DISPATCH_ROUND_TIMEOUT_MS');
+      conflicts.add('DISPATCH_LEASE_TTL_MS');
+      conflicts.add('DISPATCH_LEASE_RENEW_ENABLED');
+    }
+  }
+  if (conflicts.size > 0) {
+    throw new ConfigError(
+      `missing or invalid environment variables: ${[...conflicts].sort().join(', ')}`
+    );
+  }
+
   return {
     databaseUrl: values.DATABASE_URL,
     redisUrl: values.REDIS_URL,
@@ -150,6 +259,23 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     seatAgentToken: values.SEAT_AGENT_SERVICE_TOKEN,
     dispatchRoundTimeoutMs: values.DISPATCH_ROUND_TIMEOUT_MS ?? DEFAULT_DISPATCH_ROUND_TIMEOUT_MS,
     podId: values.POD_ID ?? normalizeHostnamePodId(env.HOSTNAME),
+    schedulingReconcileEnabled: values.SCHEDULING_RECONCILE_ENABLED ?? true,
+    schedulingReconcileIntervalMs:
+      values.SCHEDULING_RECONCILE_INTERVAL_MS ?? DEFAULT_SCHEDULING_RECONCILE_INTERVAL_MS,
+    schedulingPodHeartbeatEnabled: values.SCHEDULING_POD_HEARTBEAT_ENABLED ?? true,
+    schedulingPodHeartbeatIntervalMs: heartbeatIntervalMs,
+    schedulingPodHeartbeatTtlMs: heartbeatTtlMs,
+    dispatchLeaseTtlMs: leaseTtlMs,
+    dispatchLeaseRenewEnabled: leaseRenewEnabled,
+    dispatchLeaseRenewIntervalMs: leaseRenewIntervalMs,
+    schedulingStickyRenewEnabled: values.SCHEDULING_STICKY_RENEW_ENABLED ?? true,
+    schedulingEventRetentionEnabled: values.SCHEDULING_EVENT_RETENTION_ENABLED ?? false,
+    schedulingEventRetentionDays:
+      values.SCHEDULING_EVENT_RETENTION_DAYS ?? DEFAULT_SCHEDULING_EVENT_RETENTION_DAYS,
+    schedulingEventPruneIntervalMs:
+      values.SCHEDULING_EVENT_PRUNE_INTERVAL_MS ?? DEFAULT_SCHEDULING_EVENT_PRUNE_INTERVAL_MS,
+    schedulingEventPruneBatchSize:
+      values.SCHEDULING_EVENT_PRUNE_BATCH_SIZE ?? DEFAULT_SCHEDULING_EVENT_PRUNE_BATCH_SIZE,
   };
 }
 

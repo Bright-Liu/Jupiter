@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'pg';
 
 import { createShutdownRunner, registerShutdownSignals } from '../../src/server.js';
-import type { ShutdownComponents } from '../../src/server.js';
+import type { SchedulingBackgroundComponents, ShutdownComponents } from '../../src/server.js';
 
 /**
  * 优雅停机单测：不拉真实端口与真实存储，全部用注入桩。
@@ -19,8 +19,35 @@ interface Harness {
   warn: ReturnType<typeof vi.fn>;
 }
 
+/** 派发栈后台运行时桩：stop 记录调用，可配 redis（quit 可编程失败）。 */
+function makeSchedulingBackground(
+  calls: string[],
+  options: { failBackgroundRedisQuit?: boolean } = {}
+): SchedulingBackgroundComponents {
+  return {
+    stop: () => {
+      calls.push('scheduling-background.stop');
+    },
+    redis: {
+      quit: async () => {
+        if (options.failBackgroundRedisQuit) throw new Error('connection broken');
+        calls.push('scheduling-background.redis.quit');
+        return 'OK';
+      },
+      disconnect: () => {
+        calls.push('scheduling-background.redis.disconnect');
+      },
+    },
+  };
+}
+
 /** 组装注入桩：默认全部成功；failAdmissionRedisQuit 让准入 Redis 的 quit 抛错（连接已坏形态）。 */
-function makeHarness(options: { failAdmissionRedisQuit?: boolean } = {}): Harness {
+function makeHarness(options: {
+  failAdmissionRedisQuit?: boolean;
+  failBackgroundRedisQuit?: boolean;
+  withBackground?: boolean;
+  withSchedulingRedis?: boolean;
+} = {}): Harness {
   const calls: string[] = [];
   const warn = vi.fn();
   const components: ShutdownComponents = {
@@ -48,6 +75,20 @@ function makeHarness(options: { failAdmissionRedisQuit?: boolean } = {}): Harnes
         calls.push('capacity-redis.disconnect');
       },
     },
+    ...(options.withSchedulingRedis
+      ? {
+          schedulingRedis: {
+            quit: async () => {
+              calls.push('scheduling-redis.quit');
+              return 'OK';
+            },
+            disconnect: () => {
+              calls.push('scheduling-redis.disconnect');
+            },
+          },
+        }
+      : {}),
+    ...(options.withBackground ? { schedulingBackground: makeSchedulingBackground(calls, options) } : {}),
     pool: {
       end: async () => {
         calls.push('pool.end');
@@ -90,6 +131,44 @@ describe('createShutdownRunner', () => {
     await runShutdown();
 
     expect(calls).toEqual(['app.close', 'admission-redis.quit', 'capacity-redis.quit', 'pool.end']);
+  });
+
+  it('stops scheduling background timers then closes the dispatch redis and background redis (tasks.md 5.2)', async () => {
+    const { components, calls } = makeHarness({ withBackground: true, withSchedulingRedis: true });
+
+    await createShutdownRunner(components)();
+
+    // 后台定时器 clearInterval 在两条既有 Redis quit 之后、后台 Redis quit 之前；
+    // app.close 先排空在途（续期定时器挂在回合终态，不受后台 stop 影响）。
+    expect(calls).toEqual([
+      'app.close',
+      'scheduling-background.stop',
+      'admission-redis.quit',
+      'capacity-redis.quit',
+      'scheduling-redis.quit',
+      'scheduling-background.redis.quit',
+      'pool.end',
+    ]);
+  });
+
+  it('continues shutdown when the background redis quit rejects: warns, disconnects, closes pool', async () => {
+    const { components, calls, warn } = makeHarness({
+      withBackground: true,
+      failBackgroundRedisQuit: true,
+    });
+
+    await expect(createShutdownRunner(components)()).resolves.toBeUndefined();
+
+    expect(calls).toEqual([
+      'app.close',
+      'scheduling-background.stop',
+      'admission-redis.quit',
+      'capacity-redis.quit',
+      'scheduling-background.redis.disconnect',
+      'pool.end',
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({ err: expect.any(Error) });
   });
 });
 

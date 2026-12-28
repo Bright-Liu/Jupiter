@@ -227,15 +227,17 @@ describe('CandidateSelector（真实 PG + Redis，breaker/模型封锁注入桩�
       expect(result.excluded).toEqual([{ identityId: 'agy-redis-cooldown', reason: 'state_cooldown' }]);
     });
 
-    it('state=rate_limited → reason=rate_limited，健康身份保留', async () => {
+    it('state=rate_limited 且无冷却字段 → 不再排除（harden-dispatch-state-machine：冷却截止是唯一活跃判据）', async () => {
+      // 旧口径（状态位 OR 冷却）已被 D1 取代：状态位不再单独锁死身份，到期后
+      // 第一次 select 即放行；状态位迁回归对账 rate_limit_recovered。
       await identities.create(healthyInput('agy-rate-state'));
       await store.setState('agy-rate-state', makeStateEntry({ state: 'rate_limited' }));
       await identities.create(healthyInput('agy-ok'));
 
       const result = await selector.select({ model: MODEL, nowMs: T0 });
 
-      expect(result.candidates.map((row) => row.identityId)).toEqual(['agy-ok']);
-      expect(result.excluded).toEqual([{ identityId: 'agy-rate-state', reason: 'rate_limited' }]);
+      expect(result.excluded).toEqual([]);
+      expect(result.candidates.map((row) => row.identityId)).toEqual(['agy-ok', 'agy-rate-state']);
     });
 
     it('rate429 冷却未到期（cooldownUntilMs > now）→ reason=rate_limited', async () => {

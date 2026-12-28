@@ -113,4 +113,145 @@ describe('loadConfig', () => {
       expect(error.message, badValue).not.toContain(badValue);
     }
   });
+
+  // ---- harden-dispatch-state-machine D8：调度可靠性配置 ----
+
+  it('applies documented defaults for all scheduling reliability variables', () => {
+    const config = loadConfig(VALID_MINIMAL_ENV);
+
+    expect(config.schedulingReconcileEnabled).toBe(true);
+    expect(config.schedulingReconcileIntervalMs).toBe(60_000);
+    expect(config.schedulingPodHeartbeatEnabled).toBe(true);
+    expect(config.schedulingPodHeartbeatIntervalMs).toBe(15_000);
+    expect(config.schedulingPodHeartbeatTtlMs).toBe(45_000);
+    expect(config.dispatchLeaseTtlMs).toBe(120_000);
+    expect(config.dispatchLeaseRenewEnabled).toBe(true);
+    expect(config.dispatchLeaseRenewIntervalMs).toBe(40_000);
+    expect(config.schedulingStickyRenewEnabled).toBe(true);
+    expect(config.schedulingEventRetentionEnabled).toBe(false);
+    expect(config.schedulingEventRetentionDays).toBe(90);
+    expect(config.schedulingEventPruneIntervalMs).toBe(86_400_000);
+    expect(config.schedulingEventPruneBatchSize).toBe(1_000);
+  });
+
+  it('derives the renew-interval default from a custom lease TTL', () => {
+    const config = loadConfig({ ...VALID_MINIMAL_ENV, DISPATCH_LEASE_TTL_MS: '90000' });
+    expect(config.dispatchLeaseTtlMs).toBe(90_000);
+    expect(config.dispatchLeaseRenewIntervalMs).toBe(30_000);
+  });
+
+  it('accepts explicit boolean overrides in strict true/false form', () => {
+    const config = loadConfig({
+      ...VALID_MINIMAL_ENV,
+      SCHEDULING_RECONCILE_ENABLED: 'false',
+      SCHEDULING_POD_HEARTBEAT_ENABLED: 'false',
+      SCHEDULING_STICKY_RENEW_ENABLED: 'false',
+      SCHEDULING_EVENT_RETENTION_ENABLED: 'true',
+    });
+    expect(config.schedulingReconcileEnabled).toBe(false);
+    expect(config.schedulingPodHeartbeatEnabled).toBe(false);
+    expect(config.schedulingStickyRenewEnabled).toBe(false);
+    expect(config.schedulingEventRetentionEnabled).toBe(true);
+  });
+
+  it('rejects non-literal boolean values by name without echoing them', () => {
+    for (const badValue of ['TRUE', '1', 'yes', 'on', '']) {
+      const error = expectConfigError({
+        ...VALID_MINIMAL_ENV,
+        SCHEDULING_RECONCILE_ENABLED: badValue,
+      });
+      expect(error.message, badValue).toContain('SCHEDULING_RECONCILE_ENABLED');
+      expect(error.message, badValue).not.toContain('TRUE');
+    }
+  });
+
+  it('reports out-of-range reliability values by name without echoing them', () => {
+    const badValues: Record<string, string> = {
+      SCHEDULING_RECONCILE_INTERVAL_MS: '9999',
+      SCHEDULING_POD_HEARTBEAT_INTERVAL_MS: '999',
+      SCHEDULING_POD_HEARTBEAT_TTL_MS: '0',
+      DISPATCH_LEASE_TTL_MS: '9999',
+      DISPATCH_LEASE_RENEW_INTERVAL_MS: '0',
+      SCHEDULING_EVENT_RETENTION_DAYS: '0',
+      SCHEDULING_EVENT_RETENTION_DAYS_MAX: '3651',
+      SCHEDULING_EVENT_PRUNE_INTERVAL_MS: '3599999',
+      SCHEDULING_EVENT_PRUNE_BATCH_SIZE: '10001',
+    };
+    for (const [name, value] of Object.entries(badValues)) {
+      const envName = name === 'SCHEDULING_EVENT_RETENTION_DAYS_MAX' ? 'SCHEDULING_EVENT_RETENTION_DAYS' : name;
+      const error = expectConfigError({ ...VALID_MINIMAL_ENV, [envName]: value });
+      expect(error.message, envName).toContain(envName);
+      expect(error.message, envName).not.toContain(value);
+    }
+  });
+
+  it('rejects heartbeat TTL below interval (cross-field)', () => {
+    const error = expectConfigError({
+      ...VALID_MINIMAL_ENV,
+      SCHEDULING_POD_HEARTBEAT_INTERVAL_MS: '15000',
+      SCHEDULING_POD_HEARTBEAT_TTL_MS: '10000',
+    });
+    expect(error.message).toContain('SCHEDULING_POD_HEARTBEAT_TTL_MS');
+    expect(error.message).toContain('SCHEDULING_POD_HEARTBEAT_INTERVAL_MS');
+  });
+
+  it('accepts heartbeat TTL equal to interval (boundary)', () => {
+    const config = loadConfig({
+      ...VALID_MINIMAL_ENV,
+      SCHEDULING_POD_HEARTBEAT_INTERVAL_MS: '15000',
+      SCHEDULING_POD_HEARTBEAT_TTL_MS: '15000',
+    });
+    expect(config.schedulingPodHeartbeatTtlMs).toBe(15_000);
+  });
+
+  it('rejects renew interval at or above lease TTL (cross-field)', () => {
+    const error = expectConfigError({
+      ...VALID_MINIMAL_ENV,
+      DISPATCH_LEASE_TTL_MS: '120000',
+      DISPATCH_LEASE_RENEW_INTERVAL_MS: '120000',
+    });
+    expect(error.message).toContain('DISPATCH_LEASE_RENEW_INTERVAL_MS');
+    expect(error.message).toContain('DISPATCH_LEASE_TTL_MS');
+  });
+
+  it('rejects renewal-disabled config whose round timeout is not below lease TTL (startup gate)', () => {
+    const error = expectConfigError({
+      ...VALID_MINIMAL_ENV,
+      DISPATCH_LEASE_RENEW_ENABLED: 'false',
+      DISPATCH_ROUND_TIMEOUT_MS: '120000',
+      DISPATCH_LEASE_TTL_MS: '120000',
+    });
+    expect(error.message).toContain('DISPATCH_ROUND_TIMEOUT_MS');
+    expect(error.message).toContain('DISPATCH_LEASE_TTL_MS');
+    expect(error.message).toContain('DISPATCH_LEASE_RENEW_ENABLED');
+  });
+
+  it('rejects renewal-disabled config with default timeout when lease TTL is lowered below it', () => {
+    const error = expectConfigError({
+      ...VALID_MINIMAL_ENV,
+      DISPATCH_LEASE_RENEW_ENABLED: 'false',
+      DISPATCH_LEASE_TTL_MS: '60000',
+    });
+    expect(error.message).toContain('DISPATCH_ROUND_TIMEOUT_MS');
+    expect(error.message).toContain('DISPATCH_LEASE_TTL_MS');
+  });
+
+  it('allows round timeout equal to lease TTL while renewal is enabled (no gate)', () => {
+    const config = loadConfig({
+      ...VALID_MINIMAL_ENV,
+      DISPATCH_ROUND_TIMEOUT_MS: '120000',
+      DISPATCH_LEASE_TTL_MS: '120000',
+    });
+    expect(config.dispatchRoundTimeoutMs).toBe(120_000);
+    expect(config.dispatchLeaseTtlMs).toBe(120_000);
+  });
+
+  it('allows round timeout above lease TTL while renewal is enabled (long rounds)', () => {
+    const config = loadConfig({
+      ...VALID_MINIMAL_ENV,
+      DISPATCH_ROUND_TIMEOUT_MS: '300000',
+      DISPATCH_LEASE_TTL_MS: '120000',
+    });
+    expect(config.dispatchRoundTimeoutMs).toBe(300_000);
+  });
 });

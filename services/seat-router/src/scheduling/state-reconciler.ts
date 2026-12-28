@@ -4,6 +4,7 @@ import type { Redis } from 'ioredis';
 import type { IdentityRepository, PoolIdentityRecord } from './identity-repository.js';
 import type { PolicyRepository } from './policy-repository.js';
 import { type IdentityStateEntry, IdentityStateStore, SCHEDULING_KEY_PREFIX } from './identity-state-store.js';
+import type { DispatchReliabilityMetrics } from './reliability-metrics.js';
 
 /**
  * 调度状态恢复与对账（tasks.md 1.3）：PG 持久标记是权威，Redis 短期状态是可重建的运行态。
@@ -62,15 +63,36 @@ export interface ReconcileReport {
   seededReserve: number;
   /** 本次清理掉的孤儿身份数（Redis 有键、PG 查无）。 */
   removedOrphans: number;
+  /** 本次把到期 rate_limited 迁回可派发状态的身份数（harden-dispatch-state-machine D1）。 */
+  rateLimitRecovered: number;
+  /** 本次把死节点残留归属重置为无主的身份数（harden-dispatch-state-machine D2）。 */
+  deadPodResets: number;
   /** global 策略行可读（get() 非 null）；false = 策略从未初始化。 */
   checkedPolicy: boolean;
 }
+
+/**
+ * reconcile 的对账上下文：健康 Pod 集合（design D2）。null 或缺省表示不可判定，
+ * 死节点重置整步跳过（fail-open）；空集合同样跳过（心跳未建立/探针降级时不能
+ * 批量重置全池带归属身份）。
+ */
+export interface ReconcileContext {
+  healthyPods?: ReadonlySet<string> | null;
+}
+
+/** 死节点重置适用的带归属运行态（design D2）：frozen/cooldown 走既有 PG 权威分支，不归本动作。 */
+const DEAD_POD_RESETTABLE_STATES: ReadonlySet<IdentityState> = new Set<IdentityState>([
+  'busy',
+  'warm_idle',
+  'rate_limited',
+]);
 
 export class StateReconciler {
   private readonly identities: IdentityRepository;
   private readonly policy: PolicyRepository;
   private readonly store: IdentityStateStore;
   private readonly redis: Pick<Redis, 'scan' | 'del'>;
+  private readonly metrics?: DispatchReliabilityMetrics;
 
   constructor(deps: {
     /** pool_identities 数据访问（PG 持久标记来源）。 */
@@ -81,23 +103,30 @@ export class StateReconciler {
     store: IdentityStateStore;
     /** 孤儿清理用的原始 Redis 句柄（只 SCAN/DEL；与 store 的连接相互独立）。 */
     redis: Pick<Redis, 'scan' | 'del'>;
+    /** 可靠性指标（对账动作计数）；缺省不计数（report 计数仍可用）。 */
+    metrics?: DispatchReliabilityMetrics;
   }) {
     this.identities = deps.identities;
     this.policy = deps.policy;
     this.store = deps.store;
     this.redis = deps.redis;
+    this.metrics = deps.metrics;
   }
 
-  /** 重启恢复：PG 持久标记 → Redis；不做孤儿清理。 */
+  /** 重启恢复：PG 持久标记 → Redis；不做孤儿清理与死节点重置。 */
   async restoreFromPg(nowMs: number = Date.now()): Promise<ReconcileReport> {
     const records = await this.identities.list();
     return this.restoreRecords(records, nowMs);
   }
 
-  /** restoreFromPg + 孤儿清理（Redis 有键、PG 无身份的幽灵键全删）。 */
-  async reconcile(nowMs: number = Date.now()): Promise<ReconcileReport> {
+  /**
+   * restoreFromPg + 死节点归属重置 + 孤儿清理（Redis 有键、PG 无身份的幽灵键全删）。
+   * 上下文 healthyPods 来自装配的健康集合探针（design D2）：非空集合才允许死节点重置。
+   */
+  async reconcile(nowMs: number = Date.now(), context: ReconcileContext = {}): Promise<ReconcileReport> {
     const records = await this.identities.list();
     const report = await this.restoreRecords(records, nowMs);
+    await this.resetDeadPodAssignments(records, nowMs, context.healthyPods ?? null, report);
     const knownIds = new Set(records.map((record) => record.identityId));
     report.removedOrphans = await this.removeOrphanIdentities(knownIds);
     return report;
@@ -110,6 +139,8 @@ export class StateReconciler {
       restoredCooldown: 0,
       seededReserve: 0,
       removedOrphans: 0,
+      rateLimitRecovered: 0,
+      deadPodResets: 0,
       checkedPolicy: false,
     };
     for (const record of records) {
@@ -127,9 +158,14 @@ export class StateReconciler {
         report.restoredCooldown += 1;
         continue;
       }
-      // 规则 3：正常身份——Redis 已有状态保留不动；无状态播种 reserve。
+      // 规则 3：正常身份——Redis 已有状态保留（rate_limited 到期迁回除外）；无状态播种 reserve。
       const existing = await this.store.getState(record.identityId);
-      if (existing !== null) continue;
+      if (existing !== null) {
+        if (existing.state === 'rate_limited') {
+          await this.maybeRecoverRateLimited(record.identityId, existing, nowMs, report);
+        }
+        continue;
+      }
       const seeded: IdentityStateEntry = {
         state: 'reserve',
         pod: null,
@@ -143,6 +179,72 @@ export class StateReconciler {
     }
     report.checkedPolicy = (await this.policy.get()) !== null;
     return report;
+  }
+
+  /**
+   * rate_limited 到期迁回（harden-dispatch-state-machine D1 / tasks.md 3.2）：
+   * 重读 rate429 快照，截止仍在未来（故障处置刚写了新冷却）则跳过；无截止或截止已过
+   * 才迁回——pod 非空写 warm_idle 并保留原 pod（限速处置明确「限速仍占槽位」，
+   * fault-handler clearPod: false），pod 为空写 reserve 且 pod=null；generation 在现值
+   * 上 +1；只写 state 键，不触碰 inflight HASH 的任何 field。
+   * 计 jupiter_dispatch_reconcile_actions_total{action='rate_limit_recovered'}。
+   */
+  private async maybeRecoverRateLimited(
+    identityId: string,
+    existing: IdentityStateEntry,
+    nowMs: number,
+    report: ReconcileReport
+  ): Promise<void> {
+    const rate429 = await this.store.getRate429(identityId, nowMs);
+    if (rate429.cooldownUntilMs !== null && rate429.cooldownUntilMs > nowMs) {
+      return; // 新冷却仍活跃：不动状态位，避免覆盖刚写入的处置。
+    }
+    const recovered: IdentityStateEntry = {
+      state: existing.pod !== null ? 'warm_idle' : 'reserve',
+      pod: existing.pod,
+      generation: existing.generation + 1,
+      updatedAtMs: nowMs,
+    };
+    await this.store.setState(identityId, recovered);
+    report.rateLimitRecovered += 1;
+    this.metrics?.incReconcileAction('rate_limit_recovered');
+  }
+
+  /**
+   * 死节点归属重置（harden-dispatch-state-machine D2 / tasks.md 5.1）：全部条件满足才写——
+   * 健康集合为非空集合、entry.pod 非空且不在集合内、countInflight=0（读侧存活租约为零）、
+   * 当前状态属于带归属运行态（busy/warm_idle/rate_limited）。满足后强制写
+   * { state: 'reserve', pod: null }（generation+1）并计
+   * jupiter_dispatch_reconcile_actions_total{action='dead_pod_reset'}。
+   * 两条硬防护：健康集合 null/空时整步跳过（空集合可能是心跳未建立或探针降级，
+   * 不能批量重置全池空闲身份）；有任一存活租约（含本副本在途回合）时跳过——被 SIGKILL
+   * 的旧副本租约最长在 TTL 后被读侧过滤，届时才允许重置。重置不删 inflight field，
+   * 过期 field 的物理回收归 identity-state-store 的惰性清理（D5）。
+   */
+  private async resetDeadPodAssignments(
+    records: PoolIdentityRecord[],
+    nowMs: number,
+    healthyPods: ReadonlySet<string> | null,
+    report: ReconcileReport
+  ): Promise<void> {
+    if (healthyPods === null || healthyPods.size === 0) return;
+    for (const record of records) {
+      const entry = await this.store.getState(record.identityId);
+      if (entry === null || entry.pod === null) continue;
+      if (!DEAD_POD_RESETTABLE_STATES.has(entry.state)) continue;
+      if (healthyPods.has(entry.pod)) continue;
+      const inflight = await this.store.countInflight(record.identityId, nowMs);
+      if (inflight > 0) continue;
+      const reset: IdentityStateEntry = {
+        state: 'reserve',
+        pod: null,
+        generation: entry.generation + 1,
+        updatedAtMs: nowMs,
+      };
+      await this.store.setState(record.identityId, reset);
+      report.deadPodResets += 1;
+      this.metrics?.incReconcileAction('dead_pod_reset');
+    }
   }
 
   /**
@@ -188,6 +290,7 @@ export class StateReconciler {
       if (knownIds.has(identityId)) continue;
       await this.redis.del(...keys);
       removedOrphans += 1;
+      this.metrics?.incReconcileAction('orphan_removed');
     }
     return removedOrphans;
   }

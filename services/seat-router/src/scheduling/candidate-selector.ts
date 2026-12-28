@@ -18,10 +18,15 @@ import type { IdentityStateEntry, Rate429Snapshot } from './identity-state-store
  * 3. PG 字段类：enabled=false → disabled；tosFrozen → tos_frozen。
  * 4. Redis 七态：state=frozen → state_frozen；state=cooldown → state_cooldown。
  * 5. PG 冷却与配额：cooldownUntil > now → cooldown；quotaExhausted → quota_exhausted。
- * 6. 限速：rate429 冷却未到期（cooldownUntilMs > now）或 state=rate_limited → rate_limited。
+ * 6. 限速：rate429 冷却未到期（cooldownUntilMs > now）→ rate_limited。状态位
+ *    state=rate_limited 不再单独构成排除理由（harden-dispatch-state-machine D1：
+ *    冷却截止时刻是唯一活跃判据，到期后状态位即使尚未被对账迁回也不再锁死身份，
+ *    占用成功的 CAS busy 会自然覆盖陈旧状态）。
  * 7. 模型不匹配：请求模型不在 allowedModels → model_mismatch。
  * 8. 并发满：countInflight >= maxConcurrency → concurrency_full（等号即满，不允许超额）。
  * 9. Pod 不健康：state.pod 非 null 且不在 healthyPods() → pod_unhealthy。
+ *    healthyPods 返回 null（探针失败）或空集合（心跳未建立/探针降级）时跳过本条
+ *    （fail-open，harden-dispatch-state-machine D2：健康集合不可判定不得批量误排）。
  * 10. 模型封锁：scheduling_model_blocks 该模型未到期 → model_blocked。
  *
  * 排序：本期无策略打分（组 5 范围），candidates 与 excluded 都按 identityId 字典序，
@@ -36,6 +41,7 @@ import type { IdentityStateEntry, Rate429Snapshot } from './identity-state-store
  *
  * 时间语义：nowMs 缺省 Date.now()，显式传参以便测试固定时间；PG cooldownUntil 与
  * rate429 cooldownUntilMs 都用严格大于比较，等于 now 视为已到期（冷却边界即放行）。
+ * 规则 6 的限速恢复沿用同一边界：截止等于 now 即放行，状态位不单独造成死锁。
  *
  * 每个身份至多 4 次上游读（getState/getRate429/countInflight/hasActiveBlock），规则
  * 短路：命中前面的规则就不再读后面的数据源。熔断与健康 Pod 集合每次 select 只读一次。
@@ -61,7 +67,7 @@ export const CANDIDATE_EXCLUSION_REASONS = {
   cooldown: 'cooldown',
   /** PG quotaExhausted=true。 */
   quotaExhausted: 'quota_exhausted',
-  /** rate429 冷却未到期或 Redis state=rate_limited。 */
+  /** rate429 冷却未到期（cooldownUntilMs > now；冷却截止是限速态唯一活跃判据，见规则 6）。 */
   rateLimited: 'rate_limited',
   /** 请求模型不在 allowedModels。 */
   modelMismatch: 'model_mismatch',
@@ -120,7 +126,8 @@ export interface CandidateSelectOutput {
 interface SelectEnvironment {
   poolBreaked: boolean;
   channel2Breaked: boolean;
-  healthyPods: ReadonlySet<string>;
+  /** 健康 Pod 集合；null = 探针失败不可判定（规则 9 跳过，fail-open）。 */
+  healthyPods: ReadonlySet<string> | null;
 }
 
 /** 身份记录按 identityId 字典序（码元序，不用 localeCompare，排序稳定且无本地化差异）。 */
@@ -139,15 +146,18 @@ export class CandidateSelector {
   private readonly store: CandidateStateSource;
   private readonly breakers: SchedulingBreakerProbe;
   private readonly modelBlocks: SchedulingModelBlockProbe;
-  private readonly healthyPods: () => Promise<ReadonlySet<string>>;
+  private readonly healthyPods: () => Promise<ReadonlySet<string> | null>;
 
   constructor(deps: {
     identities: CandidateIdentitySource;
     store: CandidateStateSource;
     breakers: SchedulingBreakerProbe;
     modelBlocks: SchedulingModelBlockProbe;
-    /** 健康 Pod 集合的读取口（每次 select 调一次）；返回集合之外的 Pod 视为不健康。 */
-    healthyPods: () => Promise<ReadonlySet<string>>;
+    /**
+     * 健康 Pod 集合的读取口（每次 select 调一次）。返回 null 表示集合不可判定
+     * （探针失败/心跳未建立），规则 9 跳过不排除；非 null 时集合之外的 Pod 视为不健康。
+     */
+    healthyPods: () => Promise<ReadonlySet<string> | null>;
   }) {
     this.identities = deps.identities;
     this.store = deps.store;
@@ -221,12 +231,13 @@ export class CandidateSelector {
     }
     if (record.quotaExhausted) return CANDIDATE_EXCLUSION_REASONS.quotaExhausted;
 
-    // 限速：限速冷却未到期，或状态机仍停在 rate_limited，都不派单。
+    // 限速（harden-dispatch-state-machine D1）：冷却截止是唯一活跃判据。
+    // 状态位 state=rate_limited 不再单独排除——到期后第一次 select 即放行，
+    // 后续占用成功的 CAS busy 覆盖陈旧状态；状态位迁回归对账 rate_limit_recovered。
     const rate429 = await this.store.getRate429(record.identityId, nowMs);
-    const rateLimited =
-      state?.state === 'rate_limited' ||
-      (rate429.cooldownUntilMs !== null && rate429.cooldownUntilMs > nowMs);
-    if (rateLimited) return CANDIDATE_EXCLUSION_REASONS.rateLimited;
+    if (rate429.cooldownUntilMs !== null && rate429.cooldownUntilMs > nowMs) {
+      return CANDIDATE_EXCLUSION_REASONS.rateLimited;
+    }
 
     // 模型不匹配：不支持的模型即使其他维度全健康也不能接单。
     if (!record.allowedModels.includes(model)) return CANDIDATE_EXCLUSION_REASONS.modelMismatch;
@@ -236,7 +247,15 @@ export class CandidateSelector {
     if (inflight >= record.maxConcurrency) return CANDIDATE_EXCLUSION_REASONS.concurrencyFull;
 
     // Pod 不健康：有 Pod 归属但不在健康集合（无状态或无 Pod 归属的身份跳过本条）。
-    if (state !== null && state.pod !== null && !environment.healthyPods.has(state.pod)) {
+    // fail-open（design D2）：健康集合为 null（探针失败）或空集合（心跳未建立/降级）
+    // 时跳过本条，绝不按空集合处理——那会把全部带 Pod 归属的身份批量误排。
+    if (
+      environment.healthyPods !== null &&
+      environment.healthyPods.size > 0 &&
+      state !== null &&
+      state.pod !== null &&
+      !environment.healthyPods.has(state.pod)
+    ) {
       return CANDIDATE_EXCLUSION_REASONS.podUnhealthy;
     }
 
