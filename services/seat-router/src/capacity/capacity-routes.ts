@@ -427,12 +427,13 @@ export class CapacityControlService {
       }
     }
 
-    // 事务内读 before → 硬上限校验 → put → 审计 → 事件：读-校验-写在同一事务里，
-    // 避免并发 PATCH 用过期 current 越过硬上限；校验失败走 ROLLBACK，零写入。
+    // 事务内取行锁读 before → 硬上限校验 → put → 审计 → 事件：首读 FOR UPDATE（#30 行锁，
+    // complete-capacity-runtime 组1），把「读-校验-写」临界区按 global 行串行，并发 PATCH
+    // 不可能同时基于同一旧版本通过越限校验；校验失败走 ROLLBACK，零写入。
     // active_target 硬上限（Task 3 checkActiveTarget）：patch 触及 activeTarget 或
     // maxActiveIdentities 才运行；四上限配置取 merged 终态（现有值被 patch 覆盖）。
     return this.inTransaction(async (tx) => {
-      const before = await tx.config.get();
+      const before = await tx.config.getForUpdate();
       if (patch.activeTarget !== undefined || patch.maxActiveIdentities !== undefined) {
         const current = before?.activeTarget ?? 0;
         const next = patch.activeTarget ?? current;

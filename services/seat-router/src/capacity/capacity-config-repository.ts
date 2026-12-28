@@ -147,6 +147,24 @@ export class CapacityConfigRepository {
   }
 
   /**
+   * 读取 global 配置并对该行加写锁（FOR UPDATE）：配置 PATCH 事务的首读专用，使
+   * 「读 before → 上限校验 → upsert → 审计 → 事件」整段临界区按行锁串行，两个并发
+   * PATCH 不可能同时基于同一旧版本通过越限校验（complete-capacity-runtime #30）。
+   * 只接受事务客户端（PoolClient）；锁到事务 COMMIT/ROLLBACK 为止。表为空时锁不到行
+   * （空集无锁对象），并发首写由 put 的 ON CONFLICT 唯一冲突串行（design D2）。
+   */
+  async getForUpdate(): Promise<CapacityConfigRecord | null> {
+    const result = await this.runner.query<ConfigRow>(
+      `SELECT ${CONFIG_COLUMNS}
+       FROM capacity_config
+       WHERE config_key = 'global'
+       FOR UPDATE`
+    );
+    const row = result.rows[0];
+    return row ? toConfig(row) : null;
+  }
+
+  /**
    * 原子 upsert global 配置行：patch 字段白名单映射成 SET 列，未提供的列在冲突时保持
    * 原值（首次插入走库层默认）；每次写入 version 自增 1、updated_by / updated_at 刷新。
    */

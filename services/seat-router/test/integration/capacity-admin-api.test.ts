@@ -541,4 +541,91 @@ describe('容量管理 API', () => {
       expect(events.rows[0].n).toBe(1);
     });
   });
+
+  // complete-capacity-runtime tasks 1.4（design D2）：行锁并发 PATCH 的真 PG 用例。
+  // 本文件整体 DEFERRED 九江真机执行，本组用例随宿主文件统一运行。
+  describe('并发 PATCH 行锁（complete-capacity-runtime #30）', () => {
+    it('两个并行 PATCH：后到者按先提交者现状重新校验，越 merged 上限者 400，version 不丢失更新', async () => {
+      // 播种现状：active_target=0、max_active_identities=5。
+      const seed = await injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, {
+        reason: REASON,
+        maxActiveIdentities: 5,
+      });
+      expect(seed.statusCode).toBe(200);
+
+      // A：{ maxActiveIdentities: 2, activeTarget: 2 } —— 对现状合法；提交后现状变为 (2,2)。
+      // B：{ activeTarget: 3 } —— 对旧现状合法（3 ≤ 5），对 A 提交后的现状越限（3 > 2）。
+      const [resA, resB] = await Promise.all([
+        injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, {
+          reason: 'tighten limit first',
+          maxActiveIdentities: 2,
+          activeTarget: 2,
+        }),
+        injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, {
+          reason: 'raise target concurrently',
+          activeTarget: 3,
+        }),
+      ]);
+
+      // 行锁串行化的顺序无关结论：B（上调者）不可能在 A 之后提交——A 提交后 B 必然
+      // 越新现状被拒；B 先提交时 A 以「下调放行」覆盖。因此 B 要么被拒、要么先于 A。
+      const successes = [resA, resB].filter((response) => response.statusCode === 200);
+      const rejections = [resA, resB].filter((response) => response.statusCode === 400);
+      expect(successes.length).toBeGreaterThanOrEqual(1);
+      expect(rejections.length).toBeLessThanOrEqual(1);
+      for (const rejected of rejections) {
+        expect(rejected.json().error.code).toBe('invalid_capacity_params');
+        expect(rejected.json().error.message).toContain('max_active_identities');
+      }
+
+      // 终态：收紧后的 (active_target=2, max_active_identities=2) 恒成立——上调者不可能
+      // 成为最后写入者，丢失更新不发生。
+      const row = await pool.query(
+        'SELECT active_target, max_active_identities, version FROM seat_control.capacity_config WHERE config_key = $1',
+        ['global']
+      );
+      expect(row.rows[0].active_target).toBe(2);
+      expect(row.rows[0].max_active_identities).toBe(2);
+      expect(Number(row.rows[0].version)).toBe(1 + successes.length);
+
+      // 审计与事件只记录成功提交（播种 1 行 + 每个成功 PATCH 各 1 行）。
+      const audits = await pool.query(
+        `SELECT count(*)::int AS n FROM seat_control.admin_audit WHERE action = 'capacity.config_update'`
+      );
+      expect(audits.rows[0].n).toBe(1 + successes.length);
+      const events = await pool.query(
+        `SELECT count(*)::int AS n FROM seat_control.scheduling_events WHERE kind = 'capacity_config_updated'`
+      );
+      expect(events.rows[0].n).toBe(1 + successes.length);
+    });
+
+    it('空表首次并发 PATCH：ON CONFLICT 串行无丢失更新；如遇误拒窗口重试即成功', async () => {
+      // beforeEach 已清表：capacity_config 无行，FOR UPDATE 锁不到行，并发首写由
+      // put 的 ON CONFLICT 唯一冲突串行（design D2 接受的误拒窗口在此覆盖）。
+      const payloads = { reason: 'first write race', activeTarget: 2 };
+      const [resA, resB] = await Promise.all([
+        injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, payloads),
+        injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, payloads),
+      ]);
+
+      // 两者都成功（串行 upsert）或其一撞上误拒窗口；终态必须是且仅是目标值。
+      expect([200, 400]).toContain(resA.statusCode);
+      expect([200, 400]).toContain(resB.statusCode);
+      if (resA.statusCode === 400 || resB.statusCode === 400) {
+        const failed = resA.statusCode === 400 ? resA : resB;
+        expect(failed.json().error.code).toBe('invalid_capacity_params');
+        // 重试即成功：误拒窗口的裁定出路。
+        const retry = await injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, payloads);
+        expect(retry.statusCode).toBe(200);
+      }
+
+      const row = await pool.query(
+        'SELECT active_target, version FROM seat_control.capacity_config WHERE config_key = $1',
+        ['global']
+      );
+      expect(row.rows).toHaveLength(1);
+      expect(row.rows[0].active_target).toBe(2);
+      expect(Number(row.rows[0].version)).toBeGreaterThanOrEqual(1);
+    });
+  });
 });
