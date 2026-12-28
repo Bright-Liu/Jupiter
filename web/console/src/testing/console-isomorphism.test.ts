@@ -16,7 +16,7 @@ import {
   loadPoolState,
 } from '../api/console-data.js';
 import { submitDrain } from '../api/live-capacity.js';
-import type { SchedulingEventRow, SchedulingStateRow } from '../api/types.js';
+import type { CapacityEventsQuery, SchedulingEventRow, SchedulingStateRow } from '../api/types.js';
 
 /**
  * mock/live 分页同构测试（complete-console-operations task 4.2）。
@@ -187,12 +187,15 @@ describe('capacity:events 分页同构（kind 过滤 + limit/offset，event_id �
   it('同一筛选-翻页-改页长序列在 mock 与 live 语义一致', async () => {
     vi.stubEnv('VITE_API_MODE', 'mock');
     const mockFull = await loadCapacityEventPage({ limit: 200, offset: 0 });
-    const mockKind = mockFull.events[0]?.kind;
+    // toCapacityEvent 已把行 kind 收窄到封闭五类，此处断言收窄安全
+    const mockKind = mockFull.events[0]?.kind as CapacityEventsQuery['kind'] | undefined;
     const mockPage1 = await loadCapacityEventPage({ limit: 5, offset: 0 });
     const mockPage2 = await loadCapacityEventPage({ limit: 5, offset: 5 });
     const mockResized = await loadCapacityEventPage({ limit: 10, offset: 0 });
     const mockFiltered = await loadCapacityEventPage({ kind: mockKind, limit: 200, offset: 0 });
-    const mockEmpty = await loadCapacityEventPage({ kind: 'no_such_kind', limit: 50, offset: 0 });
+    // 封闭五类里初始种子都不含 drain_timeout（排空只有 requested/finished 流转）：
+    // 用它当空态筛选，保持 kind 类型闭合（真实服务端对未知 kind 会 400，不用杜撰值）
+    const mockEmpty = await loadCapacityEventPage({ kind: 'drain_timeout', limit: 50, offset: 0 });
     // 倒序钉：全量 eventId 单调不增
     const mockIds = idsOfEvents(mockFull).map(Number);
     expect([...mockIds].sort((a, b) => b - a)).toEqual(mockIds);
@@ -201,12 +204,12 @@ describe('capacity:events 分页同构（kind 过滤 + limit/offset，event_id �
     setAdminToken(ADMIN_TOKEN);
     fake = installFakeAdminApi();
     const liveFull = await loadCapacityEventPage({ limit: 200, offset: 0 });
-    const liveKind = liveFull.events[0]?.kind;
+    const liveKind = liveFull.events[0]?.kind as CapacityEventsQuery['kind'] | undefined;
     const livePage1 = await loadCapacityEventPage({ limit: 5, offset: 0 });
     const livePage2 = await loadCapacityEventPage({ limit: 5, offset: 5 });
     const liveResized = await loadCapacityEventPage({ limit: 10, offset: 0 });
     const liveFiltered = await loadCapacityEventPage({ kind: liveKind, limit: 200, offset: 0 });
-    const liveEmpty = await loadCapacityEventPage({ kind: 'no_such_kind', limit: 50, offset: 0 });
+    const liveEmpty = await loadCapacityEventPage({ kind: 'drain_timeout', limit: 50, offset: 0 });
     const liveIds = idsOfEvents(liveFull).map(Number);
     expect([...liveIds].sort((a, b) => b - a)).toEqual(liveIds);
 

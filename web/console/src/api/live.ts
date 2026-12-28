@@ -45,7 +45,7 @@ export const LIVE_READY_PAGES: readonly PageKey[] = [
 /** 未就绪错误：mock 模式下页面/数据集未注册模拟器时抛出（接线缺口）。 */
 export class BackendNotReadyError extends Error {
   constructor(readonly page: PageKey) {
-    super(NOT_READY_REASONS[page] ?? `页面 ${page} 的数据源尚未接线`);
+    super(NOT_READY_REASONS[page] ?? `页面 ${page} 的 mock fixtures 未注册（live 九页已全接线）`);
     this.name = 'BackendNotReadyError';
   }
 }
