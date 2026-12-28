@@ -40,13 +40,13 @@ function parseOk(body: unknown, config: AdapterConfig): ChatRequest {
 }
 
 /** 断言抛出 invalid_request 并回传错误对象。 */
-function parseInvalid(body: unknown, config: AdapterConfig): AdapterError {
+function parseInvalid(body: unknown, config: AdapterConfig, kind: AdapterError['kind'] = 'invalid_request'): AdapterError {
   try {
     parseChatRequest(body, config);
   } catch (err) {
     expect(err).toBeInstanceOf(AdapterError);
     const adapterErr = err as AdapterError;
-    expect(adapterErr.kind).toBe('invalid_request');
+    expect(adapterErr.kind).toBe(kind);
     return adapterErr;
   }
   throw new Error('预期 parseChatRequest 抛出 AdapterError，但未抛出');
@@ -315,15 +315,21 @@ describe('parseChatRequest 拒绝清单', () => {
     expect(empty.message).toContain('messages');
   });
 
-  it('model 不在 modelMap 时抛 invalid_request，message 含 model_not_allowed', () => {
-    const err = parseInvalid(
-      { model: 'gpt-4o', messages: [{ role: 'user', content: 'q' }] },
-      testConfig(),
-    );
+  it('model 不在 modelMap 时抛受控 model_not_allowed（403 不可重试，tasks 4.2）', () => {
+    let err: AdapterError | undefined;
+    try {
+      parseChatRequest({ model: 'gpt-4o', messages: [{ role: 'user', content: 'q' }] }, testConfig());
+    } catch (caught) {
+      err = caught as AdapterError;
+    }
 
-    expect(err.message).toContain('model_not_allowed');
-    // 对外码仍走统一映射：构造正常，errorClass 即 kind 本身。
-    expect(err.errorClass).toBe('invalid_request');
+    expect(err).toBeInstanceOf(AdapterError);
+    expect(err?.kind).toBe('model_not_allowed');
+    expect(err?.message).toContain('model_not_allowed');
+    // 受控错误面：403、不可重试，errorClass 即契约码（台账/指标消费同值）。
+    expect(err?.httpStatus).toBe(403);
+    expect(err?.retryable).toBe(false);
+    expect(err?.errorClass).toBe('model_not_allowed');
   });
 
   it('tools / tool_choice / functions / response_format 任一出现即抛并点名参数', () => {
@@ -533,6 +539,7 @@ describe('model_not_allowed 回显截断（阶段一加固 e 项）', () => {
     const err = parseInvalid(
       { model: 'm'.repeat(100), messages: [{ role: 'user', content: 'q' }] },
       testConfig(),
+      'model_not_allowed',
     );
 
     expect(err.message).toContain('model_not_allowed: ');
@@ -544,6 +551,7 @@ describe('model_not_allowed 回显截断（阶段一加固 e 项）', () => {
     const err = parseInvalid(
       { model: 'n'.repeat(64), messages: [{ role: 'user', content: 'q' }] },
       testConfig(),
+      'model_not_allowed',
     );
 
     expect(err.message).toBe(`model_not_allowed: ${'n'.repeat(64)}`);
@@ -610,6 +618,7 @@ describe('parseChatRequest 丢弃模式（dropUnsupportedParams）', () => {
     const modelErr = parseInvalid(
       { model: 'gpt-4o', messages: [{ role: 'user', content: 'q' }], tools: [] },
       lenientConfig(),
+      'model_not_allowed',
     );
     expect(modelErr.message).toContain('model_not_allowed');
   });

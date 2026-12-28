@@ -147,8 +147,10 @@ export function parseChatRequest(body: unknown, config: AdapterConfig): ChatRequ
     throw invalidRequest('model field is required and must be a non-empty string');
   }
   // 用 hasOwn 而非 in：避免原型链键（如 toString）被误判为合法模型。
+  // 白名单未命中走受控错误（tasks 4.2）：403 + 对外码 model_not_allowed，
+  // 与 seat-router 准入拒绝同码同状态；其余结构非法仍是 invalid_request 400。
   if (!Object.hasOwn(config.modelMap, model)) {
-    throw invalidRequest(`model_not_allowed: ${modelEcho(model)}`);
+    throw new AdapterError({ kind: 'model_not_allowed', detail: `model_not_allowed: ${modelEcho(model)}` });
   }
 
   // messages：必填非空数组，元素必须是对象；缺字段与空数组共用一条语义。

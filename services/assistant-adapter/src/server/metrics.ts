@@ -33,11 +33,13 @@ const MS_BUCKETS = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 6
 
 /**
  * 从尝试草稿推导 status 标签，规则见模块头注释。
- * errorClass 的 upstream_status_N 形态由 src/errors.ts errorClassFor 产出。
+ * errorClass 的 upstream_status_N 形态由 src/errors.ts errorClassFor 产出；
+ * model_not_allowed（tasks 4.2）对外是 403 受控拒绝，不落 502 兜底。
  */
 function statusLabelFor(draft: AttemptLedgerDraft): string {
   if (draft.status === 'success') return '200';
   if (draft.status === 'cancelled') return '499';
+  if (draft.errorClass === 'model_not_allowed') return '403';
   const match = /^upstream_status_(\d{3})$/.exec(draft.errorClass ?? '');
   return match?.[1] ?? '502';
 }

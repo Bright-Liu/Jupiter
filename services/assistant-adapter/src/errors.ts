@@ -1,11 +1,13 @@
 /**
- * 内部错误分类与对外错误体（assistant-adapter Task 2）。
+ * 内部错误分类与对外错误体（assistant-adapter Task 2；tasks 4.2 增受控例外）。
  *
  * 来源（task-2-brief.md 与裁决口径）：
- * - AdapterError 按六个内部 kind 分类，httpStatus 字段记录上游原始状态
+ * - AdapterError 按内部 kind 分类，httpStatus 字段记录上游原始状态
  *   （供指标与台账），对外响应不透传该状态；
- * - 本阶段对外 code 恒为 contracts 可用集合中的 internal_error，draft 码
+ * - 对外 code 缺省恒为 contracts 可用集合中的 internal_error，draft 码
  *   （identity_unavailable 等）不出现在对外响应，准入类错误码由 3.x 准入链产生；
+ * - 受控例外（tasks 4.2）：model_not_allowed 的对外码即为契约码（与 seat-router
+ *   准入拒绝同码同状态同 type——403 + invalid_request_error），不可重试；
  * - detail 构造时先过 redactText，敏感凭证不进 message 与日志。
  */
 
@@ -20,14 +22,16 @@ export type AdapterErrorKind =
   | 'upstream_unavailable'
   | 'identity_unavailable'
   | 'invalid_request'
+  | 'model_not_allowed'
   | 'internal';
 
-/** 无上游状态可记录的 kind 的默认 HTTP 状态（brief 映射表）。 */
+/** 无上游状态可记录的 kind 的默认 HTTP 状态（brief 映射表 + tasks 4.2）。 */
 const DEFAULT_STATUS_BY_KIND: Record<Exclude<AdapterErrorKind, 'upstream_status'>, number> = {
   upstream_body: 502,
   upstream_unavailable: 503,
   identity_unavailable: 503,
   invalid_request: 400,
+  model_not_allowed: 403,
   internal: 500,
 };
 
@@ -38,6 +42,7 @@ const DEFAULT_MESSAGE_BY_KIND: Record<AdapterErrorKind, string> = {
   upstream_unavailable: 'upstream is temporarily unavailable',
   identity_unavailable: 'no assistant identity is currently available',
   invalid_request: 'invalid request',
+  model_not_allowed: 'model is not allowed for this caller',
   internal: 'internal error',
 };
 
@@ -132,11 +137,21 @@ export interface AdapterErrorBody {
 }
 
 /**
- * 本阶段唯一对外错误码。非准入错误统一用它；429 等映射到准入码
- * （caller_rpm_limit_exceeded 等）由 3.x 准入链产生，不在本任务实现。
+ * 缺省对外错误码与 type。model_not_allowed 之外的所有 kind 统一用它；
+ * 429 等映射到准入码（caller_rpm_limit_exceeded 等）由 3.x 准入链产生，
+ * 不在本模块实现。
  */
 const OUTBOUND_ERROR_CODE = 'internal_error';
 const OUTBOUND_ERROR_TYPE = 'internal_error';
+
+/**
+ * 受控例外（tasks 4.2）：model_not_allowed 的对外码即为契约码，与 seat-router
+ * 准入拒绝同码（403）、同 type（invalid_request_error，AppError 按状态推导的
+ * 4xx 粗分类）。码已在 contracts 目录（非 draft），模块加载即校验，漂移启动
+ * 即失败；目录本身不改。
+ */
+const MODEL_NOT_ALLOWED_CODE = 'model_not_allowed';
+const MODEL_NOT_ALLOWED_TYPE = 'invalid_request_error';
 
 // 模块加载即校验对外码合法性：必须是 contracts 目录中的非 draft 可用码。
 // contracts 漂移（internal_error 被移除或转 draft）时进程启动即失败，而不是运行期才暴露。
@@ -148,16 +163,27 @@ if (!AVAILABLE_ERROR_CODES.includes(OUTBOUND_ERROR_CODE)) {
   throw new Error(`对外错误码 ${OUTBOUND_ERROR_CODE} 未登记在 AVAILABLE_ERROR_CODES`);
 }
 
+// 受控例外码同纪律：目录漂移（model_not_allowed 被移除或转 draft）启动即失败。
+const modelNotAllowedEntry = findErrorCodeEntry(MODEL_NOT_ALLOWED_CODE);
+if (modelNotAllowedEntry === undefined || modelNotAllowedEntry.draft) {
+  throw new Error(`对外错误码 ${MODEL_NOT_ALLOWED_CODE} 不在 @jupiter/contracts 可用集合内`);
+}
+if (!AVAILABLE_ERROR_CODES.includes(MODEL_NOT_ALLOWED_CODE)) {
+  throw new Error(`对外错误码 ${MODEL_NOT_ALLOWED_CODE} 未登记在 AVAILABLE_ERROR_CODES`);
+}
+
 /**
- * 生成对外错误体。本阶段所有 kind 统一输出 code=internal_error；
+ * 生成对外错误体。model_not_allowed 输出契约码（受控例外，tasks 4.2），
+ * 其余 kind 统一输出 code=internal_error；
  * message 已在 AdapterError 构造时脱敏，不含内部错误类名。
  */
 export function toErrorBody(err: AdapterError): AdapterErrorBody {
+  const controlled = err.kind === 'model_not_allowed';
   const body: AdapterErrorBody = {
     error: {
       message: err.message,
-      type: OUTBOUND_ERROR_TYPE,
-      code: OUTBOUND_ERROR_CODE,
+      type: controlled ? MODEL_NOT_ALLOWED_TYPE : OUTBOUND_ERROR_TYPE,
+      code: controlled ? MODEL_NOT_ALLOWED_CODE : OUTBOUND_ERROR_CODE,
     },
   };
   if (err.requestId !== undefined) {
@@ -170,7 +196,7 @@ export function toErrorBody(err: AdapterError): AdapterErrorBody {
  * 对外响应 HTTP 状态：upstream_status 统一映射 502（上游原始状态仅进指标
  * 与台账，不透传给调用方），其余 kind 直接使用 httpStatus 字段
  * （upstream_body=502、upstream_unavailable=503、identity_unavailable=503、
- * invalid_request=400、internal=500）。
+ * invalid_request=400、model_not_allowed=403、internal=500）。
  */
 export function responseStatusFor(err: AdapterError): number {
   return err.kind === 'upstream_status' ? 502 : err.httpStatus;

@@ -33,8 +33,9 @@
  *   request_id 追溯（字段与取舍见 observability.ts 的 registerRequestLog）。
  *
  * 对外错误码纪律：准入链的 401/403/429/503 错误码由共享包产生（均在 contracts
- * AVAILABLE_ERROR_CODES 内）；上游处理错误（AdapterError）的对外码恒 internal_error，
- * 本文件不引入任何新对外码。
+ * AVAILABLE_ERROR_CODES 内）；上游处理错误（AdapterError）的对外码缺省恒
+ * internal_error，唯一受控例外是 model_not_allowed（tasks 4.2：对外码即为
+ * 契约码，见 src/errors.ts）；本文件不引入其他任何新对外码。
  *
  * 依赖注入（AdapterAppDeps）：pool/redis/config/identitySelector 由调用方提供；
  * executor 字段透传 executeAssist 依赖中不属于装配职责的部分
@@ -136,7 +137,10 @@ const SSE_HEADERS: OutgoingHttpHeaders = {
 const SSE_DATA_PREFIX = 'data: ';
 const SSE_DONE_PAYLOAD = '[DONE]';
 
-/** 构造 AdapterError 的对外错误体：对外码恒 internal_error，补 request_id 关联。 */
+/**
+ * 构造 AdapterError 的对外错误体：缺省对外码 internal_error（受控例外
+ * model_not_allowed 输出契约码，见 src/errors.ts），补 request_id 关联。
+ */
 function adapterErrorBody(error: AdapterError, correlationId: string): AdapterErrorBody {
   const body = toErrorBody(error);
   body.error.request_id = correlationId;
@@ -237,7 +241,8 @@ async function respondStream(
     }
     if (event.type !== 'error') continue; // end：生成器自然终止，循环随即结束
     if (!headersSent) {
-      // 未输出任何帧就失败：走 HTTP 错误响应（对外码恒 internal_error，状态按 kind 映射）。
+      // 未输出任何帧就失败：走 HTTP 错误响应（缺省对外码 internal_error、受控例外
+      // model_not_allowed 输出契约码，状态按 kind 映射）。
       respondAdapterError(reply, correlationId, event.error);
       continue;
     }
@@ -276,9 +281,11 @@ async function handleChatCompletions(
     return;
   }
 
-  // 上游段第 1 步：请求解析（非法请求 → 既有 invalid_request 路径：AdapterError →
-  // 对外码恒 internal_error 的 OpenAI 兼容错误体，HTTP 状态 400）。解析结果只用于
-  // 本处理器的路由决策（stream/model）；executeAssist 仍接收原始 body 并自行解析。
+  // 上游段第 1 步：请求解析（结构非法 → 既有 invalid_request 路径：AdapterError →
+  // 对外码 internal_error 的 OpenAI 兼容错误体，HTTP 状态 400；模型白名单未命中
+  // → 受控 model_not_allowed 403，见 src/errors.ts 与 openai-request.ts）。
+  // 解析结果只用于本处理器的路由决策（stream/model）；executeAssist 仍接收原始
+  // body 并自行解析。
   let req: ChatRequest;
   try {
     req = parseChatRequest(request.body, deps.config);

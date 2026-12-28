@@ -159,6 +159,17 @@ describe('toErrorBody', () => {
     }
   });
 
+  it('受控例外 model_not_allowed：对外码即为契约码，type 与 seat-router 准入拒绝同形（tasks 4.2）', () => {
+    const err = new AdapterError({ kind: 'model_not_allowed', detail: 'model_not_allowed: gpt-4o' });
+    const body = toErrorBody(err);
+
+    expect(body.error.code).toBe('model_not_allowed');
+    // 同码同状态同 type：403 + invalid_request_error（AppError 按状态推导的 4xx 粗分类）。
+    expect(body.error.type).toBe('invalid_request_error');
+    expect(body.error.message).toBe('model_not_allowed: gpt-4o');
+    expect(responseStatusFor(err)).toBe(403);
+  });
+
   it('对外 message 不含内部错误类名，携带脱敏后的 detail', () => {
     const err = new AdapterError({
       kind: 'internal',
@@ -199,6 +210,7 @@ describe('responseStatusFor', () => {
     expect(responseStatusFor(new AdapterError({ kind: 'upstream_unavailable' }))).toBe(503);
     expect(responseStatusFor(new AdapterError({ kind: 'identity_unavailable' }))).toBe(503);
     expect(responseStatusFor(new AdapterError({ kind: 'invalid_request' }))).toBe(400);
+    expect(responseStatusFor(new AdapterError({ kind: 'model_not_allowed' }))).toBe(403);
     expect(responseStatusFor(new AdapterError({ kind: 'internal' }))).toBe(500);
   });
 });
