@@ -69,6 +69,9 @@ describe('loadConfig', () => {
     expect(config.trustedProxyCidrs).toEqual([]);
     // 缺省严格模式：不支持的请求参数出现即拒绝。
     expect(config.dropUnsupportedParams).toBe(false);
+    // 入站超时缺省（tasks 4.3）：连接级 10s、请求接收 120s。
+    expect(config.httpConnectionTimeoutMs).toBe(10_000);
+    expect(config.httpRequestTimeoutMs).toBe(120_000);
   });
 
   it('applies every optional override individually', () => {
@@ -219,6 +222,39 @@ describe('loadConfig LEDGER_*（tasks 2.4 台账生产端）', () => {
     });
     expect(error.message).toContain('LEDGER_WRITER_TOKEN');
     expect(error.message).not.toContain('ledger-writer-token');
+  });
+});
+
+describe('loadConfig ADAPTER_HTTP_*_TIMEOUT_MS（tasks 4.3 入站超时）', () => {
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+    ADAPTER_REDIS_URL: 'redis://cache:6379',
+  };
+
+  it('显式配置：两个毫秒值经 z.coerce 数字化透传', () => {
+    const config = loadConfig({
+      ...env,
+      ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: '5000',
+      ADAPTER_HTTP_REQUEST_TIMEOUT_MS: '300000',
+    });
+
+    expect(config.httpConnectionTimeoutMs).toBe(5000);
+    expect(config.httpRequestTimeoutMs).toBe(300000);
+  });
+
+  it('非法取值（负数/非整数/非数字）按变量名报错，不回显值', () => {
+    for (const [name, value] of [
+      ['ADAPTER_HTTP_CONNECTION_TIMEOUT_MS', '-1'],
+      ['ADAPTER_HTTP_CONNECTION_TIMEOUT_MS', '10.5'],
+      ['ADAPTER_HTTP_CONNECTION_TIMEOUT_MS', 'soon'],
+      ['ADAPTER_HTTP_REQUEST_TIMEOUT_MS', '0'],
+      ['ADAPTER_HTTP_REQUEST_TIMEOUT_MS', 'abc'],
+    ] as const) {
+      const error = expectConfigError({ ...env, [name]: value });
+      expect(error.message).toContain(name);
+      expect(error.message).not.toContain(String(value));
+    }
   });
 });
 

@@ -43,6 +43,20 @@ export interface AdapterConfig {
    * 只有字面量 'false' 硬关——部署回滚时把它置 false 即降级为纯日志。
    */
   ledgerEnabled: boolean;
+  /**
+   * 入站连接级超时毫秒（ADAPTER_HTTP_CONNECTION_TIMEOUT_MS，缺省 10000；
+   * tasks 4.3）。驱动 Fastify connectionTimeout（socket 不活动回收）、
+   * headersTimeout（收完整请求头时限）与 keepAliveTimeout（空闲 keep-alive
+   * 回收），三者共用一个连接级预算。
+   */
+  httpConnectionTimeoutMs: number;
+  /**
+   * 入站请求接收时限毫秒（ADAPTER_HTTP_REQUEST_TIMEOUT_MS，缺省 120000；
+   * tasks 4.3）。驱动 Fastify requestTimeout——Node 语义只覆盖「收完整个请求」，
+   * 不覆盖响应发送与上游调用：SSE 流式响应不会被它误杀，上游 fetch 超时
+   * 仍由 GE_UPSTREAM_TIMEOUT_MS 负责。取值应不低于上游超时加缓冲。
+   */
+  httpRequestTimeoutMs: number;
 }
 
 /** 配置校验失败。message 只包含缺失或非法的环境变量名，绝不包含变量值。 */
@@ -73,6 +87,8 @@ const EnvSchema = z.object({
   LEDGER_URL: z.string().trim().min(1).optional(),
   LEDGER_WRITER_TOKEN: z.string().trim().min(1).optional(),
   LEDGER_ENABLED: z.enum(['true', 'false']).optional(),
+  ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  ADAPTER_HTTP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
 });
 
 /**
@@ -197,5 +213,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
     ledgerUrl: values.LEDGER_URL ?? null,
     ledgerWriterToken: values.LEDGER_WRITER_TOKEN ?? null,
     ledgerEnabled: values.LEDGER_ENABLED !== 'false',
+    // 入站超时（tasks 4.3）：连接级缺省 10s、请求接收缺省 120s（≥上游超时+缓冲
+    // 的部署校核由 README 部署清单说明，代码不做跨字段强制——requestTimeout 按
+    // Node 语义只管收请求，与上游超时无运行时耦合）。
+    httpConnectionTimeoutMs: values.ADAPTER_HTTP_CONNECTION_TIMEOUT_MS ?? 10_000,
+    httpRequestTimeoutMs: values.ADAPTER_HTTP_REQUEST_TIMEOUT_MS ?? 120_000,
   };
 }

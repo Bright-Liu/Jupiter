@@ -37,6 +37,8 @@ function makeConfig(overrides: Partial<AdapterConfig> = {}): AdapterConfig {
     ledgerUrl: null,
     ledgerWriterToken: null,
     ledgerEnabled: true,
+    httpConnectionTimeoutMs: 10_000,
+    httpRequestTimeoutMs: 120_000,
     ...overrides,
   };
 }

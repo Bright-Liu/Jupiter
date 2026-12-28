@@ -387,7 +387,22 @@ function handleListModels(
  * 装配顺序见模块头注释；本函数只装配，不启动监听（进程入口属 Task 8）。
  */
 export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
-  const app = Fastify();
+  // 入站超时（tasks 4.3）：慢/僵死连接回收，值来自 config（ADAPTER_HTTP_*_TIMEOUT_MS）。
+  // Node 语义注记（验证测试按 server 属性断言锁定）：
+  // - connectionTimeout = server.timeout：socket 级不活动回收（首字节前的慢连接、
+  //   僵死 socket；任一方向有字节流动即刷新）；
+  // - requestTimeout = server.requestTimeout：只覆盖「收完整个请求」，不覆盖响应
+  //   发送与上游调用——SSE 流式响应不会被它误杀，上游 fetch 超时仍由
+  //   GE_UPSTREAM_TIMEOUT_MS 负责（client.ts 独立 AbortSignal）；
+  // - keepAliveTimeout：请求间空闲 keep-alive 回收，与连接级预算同值。
+  // headersTimeout 在 Fastify v5 不再是首选项：listen 前直接设到底层 Node server，
+  // 与连接级预算同值（收完整请求头的时限）。
+  const app = Fastify({
+    connectionTimeout: deps.config.httpConnectionTimeoutMs,
+    requestTimeout: deps.config.httpRequestTimeoutMs,
+    keepAliveTimeout: deps.config.httpConnectionTimeoutMs,
+  });
+  app.server.headersTimeout = deps.config.httpConnectionTimeoutMs;
 
   // ── 第 1 段：关联 ID（onRequest 全局钩子，含错误路径的双响应头兜底）──
   app.addHook('onRequest', correlationHook);

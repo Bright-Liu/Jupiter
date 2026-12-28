@@ -64,7 +64,7 @@ const PATTERN_ROW = {
   created_at: new Date('2026-01-01T00:00:00Z'),
 };
 
-/** 测试配置：与执行编排单测同款，补齐准入三字段。 */
+/** 测试配置：与执行编排单测同款，补齐准入三字段与非缺省入站超时（tasks 4.3）。 */
 function testConfig(): AdapterConfig {
   return {
     port: 0,
@@ -79,6 +79,9 @@ function testConfig(): AdapterConfig {
     databaseUrl: 'postgres://fixture.invalid/seat',
     redisUrl: 'redis://fixture.invalid/0',
     trustedProxyCidrs: [],
+    // 非缺省值：超时装配测试断言它们逐字落到底层 server 属性上。
+    httpConnectionTimeoutMs: 15_000,
+    httpRequestTimeoutMs: 45_000,
   };
 }
 
@@ -323,6 +326,19 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+describe('入站超时装配（tasks 4.3：config 两个毫秒值 → server 属性）', () => {
+  it('connectionTimeout/requestTimeout/keepAliveTimeout 经 Fastify 选项、headersTimeout 直设，逐字落到 server 属性', () => {
+    const { app } = createHarness();
+    const server = app.server;
+
+    // 非缺省夹具值（15s/45s）证明值来自 config 而非 Fastify 缺省。
+    expect(server.timeout).toBe(15_000); // connectionTimeout：socket 不活动回收
+    expect(server.requestTimeout).toBe(45_000); // 请求接收时限（不覆盖 SSE 响应与上游调用）
+    expect(server.headersTimeout).toBe(15_000); // Fastify v5 非选项，listen 前直设
+    expect(server.keepAliveTimeout).toBe(15_000); // 空闲 keep-alive 回收
+  });
+});
 
 describe('准入链拒绝路径（装配顺序：关联 ID → 鉴权 → 模型授权 → RPM → 并发 → 上游）', () => {
   it('无 Authorization → 401 caller_api_key_required，OpenAI 兼容错误体含 request_id，上游零调用', async () => {
