@@ -1,0 +1,1 @@
+{"id":"chatcmpl-000000000000","object":"chat.completion","created":1700000000,"model":"ge-streamassist","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_jup_000000000000","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}]},"finish_reason":"tool_calls"}]}

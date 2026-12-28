@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-000000000000","object":"chat.completion.chunk","created":1700000000,"model":"ge-streamassist","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-000000000000","object":"chat.completion.chunk","created":1700000000,"model":"ge-streamassist","choices":[{"index":0,"delta":{"content":"我先看看。\n"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-000000000000","object":"chat.completion.chunk","created":1700000000,"model":"ge-streamassist","choices":[{"index":0,"delta":{"content":"\n"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-000000000000","object":"chat.completion.chunk","created":1700000000,"model":"ge-streamassist","choices":[{"index":0,"delta":{"content":"```jupiter-tool-call\n{\"calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\n```\n"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-000000000000","object":"chat.completion.chunk","created":1700000000,"model":"ge-streamassist","choices":[{"index":0,"delta":{"content":"好了。"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-000000000000","object":"chat.completion.chunk","created":1700000000,"model":"ge-streamassist","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

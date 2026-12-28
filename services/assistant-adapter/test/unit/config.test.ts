@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { ConfigError, loadConfig } from '../../src/config.js';
+import { ConfigError, loadConfig, resolveToolSimulationMode } from '../../src/config.js';
+import type { AdapterConfig, ToolSimulationConfig } from '../../src/config.js';
 
 function expectConfigError(env: NodeJS.ProcessEnv): ConfigError {
   try {
@@ -318,5 +319,156 @@ describe('loadConfig upstream URL component whitelist', () => {
     const config = loadConfig(envWith({ GE_ASSISTANT_ID: 'a'.repeat(64) }));
 
     expect(config.assistantId).toBe('a'.repeat(64));
+  });
+});
+
+/** 工具模拟模式解析用的基础配置：不带 toolSimulation 字段（安全缺省态）。 */
+function baseAdapterConfig(): AdapterConfig {
+  return {
+    port: 0,
+    projectId: 'proj',
+    location: 'global',
+    appId: 'app',
+    assistantId: 'default_assistant',
+    upstreamTimeoutMs: 300000,
+    maxRetries: 1,
+    modelMap: {},
+    bearerToken: null,
+    databaseUrl: 'postgres://db/control-plane',
+    redisUrl: 'redis://cache:6379',
+    trustedProxyCidrs: [],
+    dropUnsupportedParams: false,
+  };
+}
+
+/** 带工具模拟配置的配置：缺省开启但名单为空（disabled 态），按用例覆盖字段。 */
+function simConfig(overrides: Partial<ToolSimulationConfig> = {}): AdapterConfig {
+  return {
+    ...baseAdapterConfig(),
+    toolSimulation: {
+      enabled: true,
+      callers: [],
+      maxTools: 64,
+      maxSchemaBytes: 32768,
+      nameLogAllowlist: [],
+      ...overrides,
+    },
+  };
+}
+
+describe('resolveToolSimulationMode（工具模拟灰度模式解析）', () => {
+  it('config 未携带 toolSimulation 字段时恒 disabled（手工构造配置的安全缺省）', () => {
+    expect(resolveToolSimulationMode(baseAdapterConfig(), 'dsh-agent')).toBe('disabled');
+  });
+
+  it('enabled=false 时恒 disabled（即使名单为 *）', () => {
+    const config = simConfig({ enabled: false, callers: ['*'] });
+
+    expect(resolveToolSimulationMode(config, 'dsh-agent')).toBe('disabled');
+  });
+
+  it('callers 名单为空时恒 disabled（无人命中）', () => {
+    expect(resolveToolSimulationMode(simConfig(), 'dsh-agent')).toBe('disabled');
+  });
+
+  it("callers 含 '*' 时任意 caller 均为 simulated", () => {
+    const config = simConfig({ callers: ['*'] });
+
+    expect(resolveToolSimulationMode(config, 'any-caller')).toBe('simulated');
+  });
+
+  it('callers 精确命中 caller_id 时 simulated', () => {
+    const config = simConfig({ callers: ['other-agent', 'dsh-agent'] });
+
+    expect(resolveToolSimulationMode(config, 'dsh-agent')).toBe('simulated');
+  });
+
+  it('callers 不含该 caller_id 时 disabled', () => {
+    const config = simConfig({ callers: ['other-agent'] });
+
+    expect(resolveToolSimulationMode(config, 'dsh-agent')).toBe('disabled');
+  });
+
+  it('callerId 为 undefined 时恒 disabled（即使名单为 *）', () => {
+    const config = simConfig({ callers: ['*'] });
+
+    expect(resolveToolSimulationMode(config, undefined)).toBe('disabled');
+  });
+});
+
+describe('loadConfig 工具模拟环境变量（ADAPTER_TOOL_SIM_*）', () => {
+  /** 准入连接串齐全的基础环境，各用例按需追加 ADAPTER_TOOL_SIM_* 变量。 */
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+    ADAPTER_REDIS_URL: 'redis://cache:6379',
+  };
+
+  it('五个变量全部缺省时产物恒携带 toolSimulation 字段且为安全缺省值', () => {
+    const config = loadConfig(env);
+
+    expect(config.toolSimulation).toEqual({
+      enabled: false,
+      callers: [],
+      maxTools: 64,
+      maxSchemaBytes: 32768,
+      nameLogAllowlist: [],
+    });
+  });
+
+  it('ADAPTER_TOOL_SIMULATION_ENABLED 只认字面量 true：true 开启，false 与缺省均为关闭', () => {
+    expect(loadConfig({ ...env, ADAPTER_TOOL_SIMULATION_ENABLED: 'true' }).toolSimulation?.enabled).toBe(true);
+    expect(loadConfig({ ...env, ADAPTER_TOOL_SIMULATION_ENABLED: 'false' }).toolSimulation?.enabled).toBe(false);
+  });
+
+  it('ADAPTER_TOOL_SIMULATION_ENABLED 出现其他取值时按非法变量名报错', () => {
+    const error = expectConfigError({ ...env, ADAPTER_TOOL_SIMULATION_ENABLED: 'yes' });
+
+    expect(error.message).toContain('ADAPTER_TOOL_SIMULATION_ENABLED');
+  });
+
+  it("ADAPTER_TOOL_SIMULATION_CALLERS 逗号解析：逐项 trim、空项丢弃（'a, b,,c' → ['a','b','c']）", () => {
+    const config = loadConfig({ ...env, ADAPTER_TOOL_SIMULATION_CALLERS: 'a, b,,c' });
+
+    expect(config.toolSimulation?.callers).toEqual(['a', 'b', 'c']);
+  });
+
+  it("ADAPTER_TOOL_SIMULATION_CALLERS 的 '*' 原样保留，'*' 语义留给模式解析处理", () => {
+    const config = loadConfig({ ...env, ADAPTER_TOOL_SIMULATION_CALLERS: ' * ' });
+
+    expect(config.toolSimulation?.callers).toEqual(['*']);
+  });
+
+  it('ADAPTER_TOOL_SIM_MAX_TOOLS / MAX_SCHEMA_BYTES 按十进制字符串数值化产出（z.coerce）', () => {
+    const config = loadConfig({
+      ...env,
+      ADAPTER_TOOL_SIM_MAX_TOOLS: '16',
+      ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES: '1024',
+    });
+
+    expect(config.toolSimulation?.maxTools).toBe(16);
+    expect(config.toolSimulation?.maxSchemaBytes).toBe(1024);
+  });
+
+  it('ADAPTER_TOOL_SIM_MAX_TOOLS 取 0、负数、小数或非数字时 ConfigError 点名该变量', () => {
+    for (const bad of ['0', '-1', '1.5', 'abc']) {
+      const error = expectConfigError({ ...env, ADAPTER_TOOL_SIM_MAX_TOOLS: bad });
+
+      expect(error.message).toContain('ADAPTER_TOOL_SIM_MAX_TOOLS');
+    }
+  });
+
+  it('ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES 取 0、负数、小数或非数字时 ConfigError 点名该变量', () => {
+    for (const bad of ['0', '-1', '1.5', 'abc']) {
+      const error = expectConfigError({ ...env, ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES: bad });
+
+      expect(error.message).toContain('ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES');
+    }
+  });
+
+  it('ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST 与 CALLERS 同一口径：trim、丢空项', () => {
+    const config = loadConfig({ ...env, ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST: ' get_weather , read_file,, ' });
+
+    expect(config.toolSimulation?.nameLogAllowlist).toEqual(['get_weather', 'read_file']);
   });
 });

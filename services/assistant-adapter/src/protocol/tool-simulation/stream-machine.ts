@@ -66,6 +66,9 @@ function classifyOpenerLine(line: string, hasLineEnd: boolean): 'opener' | 'part
     }
     return 'diverged';
   }
+  // 行未完结时不能提前判定：即使当前前缀恰好是 opener，后续输入仍可能把该行
+  // 变成 ````jupiter-tool-call-x` 一类分歧行（整段与分块喂入必须同结果）。
+  if (!hasLineEnd) return 'partial';
   return 'opener';
 }
 
@@ -103,6 +106,8 @@ function classifyClosingLine(line: string, hasLineEnd: boolean): 'closer' | 'par
     }
     return 'diverged';
   }
+  // 行未完结时不提前判定闭合（与 opener 同理）：等行尾或 flush 终判。
+  if (!hasLineEnd) return 'partial';
   return 'closer';
 }
 
@@ -155,7 +160,9 @@ export class ToolCallStreamMachine {
           const nl = pending.indexOf('\n');
           const hasLineEnd = nl >= 0;
           let line = hasLineEnd ? pending.slice(0, nl) : pending;
-          if (hasLineEnd && line.endsWith('\r')) line = line.slice(0, -1);
+          // \r\n 的 \r 属于行内容，判定前剥除；行未完结时末尾 \r 可能是 \r\n
+          // 的前半，同样剥除后再判（字节仍留在 pending/hold，原文不受影响）。
+          if (line.endsWith('\r')) line = line.slice(0, -1);
           const verdict = classifyOpenerLine(line, hasLineEnd);
           if (verdict === 'opener') {
             // 消费起始行（含行尾）：进入块内累积。行尾没有 \n 的 opener 只能
@@ -206,7 +213,8 @@ export class ToolCallStreamMachine {
         const nl = pending.indexOf('\n');
         const hasLineEnd = nl >= 0;
         let line = hasLineEnd ? pending.slice(0, nl) : pending;
-        if (hasLineEnd && line.endsWith('\r')) line = line.slice(0, -1);
+        // 同上：判定前剥除行尾 \r，分块喂入下 \r 先于 \n 到达也能正确收敛。
+        if (line.endsWith('\r')) line = line.slice(0, -1);
         const verdict = classifyClosingLine(line, hasLineEnd);
         if (verdict === 'closer') {
           // 闭合围栏行（含行尾）归入 raw 但不归入 payload；块完成出事件。
@@ -265,10 +273,19 @@ export class ToolCallStreamMachine {
   flush(): StreamMachineEvent[] {
     const events: StreamMachineEvent[] = [];
     if (this.state === 'in_block') {
-      events.push({ type: 'unclosed_block', raw: this.blockRaw + this.hold });
+      const held = this.hold;
+      this.hold = '';
+      // 流结束视作行尾：保留缓冲恰好是闭合围栏（含流末无换行的最后一行）时
+      // 正常收块，其余一律按 unclosed_fence 恢复为原文。
+      let heldLine = held;
+      if (heldLine.endsWith('\r')) heldLine = heldLine.slice(0, -1);
+      if (held.length > 0 && classifyClosingLine(heldLine, true) === 'closer') {
+        events.push({ type: 'block', payload: this.blockPayload, raw: this.blockRaw + held });
+      } else {
+        events.push({ type: 'unclosed_block', raw: this.blockRaw + held });
+      }
       this.blockRaw = '';
       this.blockPayload = '';
-      this.hold = '';
       this.state = 'normal';
       this.holdAtLineStart = false;
       return events;
