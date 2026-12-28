@@ -72,6 +72,24 @@ describe('assertModelAllowed（纯逻辑契约）', () => {
   });
 });
 
+/** 断言 /v1/models 响应：OpenAI 兼容形状（data[].id）+ 兼容期保留的 models 数组。 */
+function expectModelList(response: { statusCode: number; json: () => unknown }, models: string[]): void {
+  expect(response.statusCode).toBe(200);
+  const body = response.json() as {
+    object: string;
+    data: Array<{ id: string; object: string; created: number; owned_by: string }>;
+    models: string[];
+  };
+  expect(body.object).toBe('list');
+  expect(body.data.map((entry) => entry.id)).toEqual(models);
+  for (const entry of body.data) {
+    expect(entry.object).toBe('model');
+    expect(entry.owned_by).toBe('jupiter');
+    expect(Number.isInteger(entry.created)).toBe(true);
+  }
+  expect(body.models).toEqual(models);
+}
+
 describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
   let admin: Client;
   let pool: Pool;
@@ -135,32 +153,27 @@ describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
   it('精确授权：只返回目录中被精确命中的模型', async () => {
     const secret = await seedWithPatterns('exact-caller', ['agy-gemini-4-carbon']);
     const response = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${secret}` } });
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ models: ['agy-gemini-4-carbon'] });
+    expectModelList(response, ['agy-gemini-4-carbon']);
   });
 
   it('模型族授权：返回目录中所有 agy-gemini- 前缀条目', async () => {
     const secret = await seedWithPatterns('family-caller', ['agy-gemini-*']);
     const response = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${secret}` } });
-    expect(response.statusCode).toBe(200);
     const expected = MODEL_CATALOG.filter((model) => model.startsWith('agy-gemini-'));
     expect(expected.length).toBeGreaterThan(0);
-    expect(response.json()).toEqual({ models: expected });
+    expectModelList(response, expected);
   });
 
   it('空授权列表：models 为空（空列表全拒在列表接口的体现）', async () => {
     const secret = await seedWithPatterns('empty-caller', []);
     const response = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${secret}` } });
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ models: [] });
+    expectModelList(response, []);
   });
 
   it('未授权目录模型的接入方得到空列表，且响应不含其他接入方的授权信息', async () => {
     const secret = await seedWithPatterns('assistant-caller', ['ge-assistant-*']);
     const response = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${secret}` } });
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ models: [] });
-    expect(Object.keys(response.json())).toEqual(['models']);
+    expectModelList(response, []);
     expect(JSON.stringify(response.json())).not.toContain('exact-caller');
   });
 
@@ -172,7 +185,7 @@ describe('GET /v1/models（只返回本接入方被授权的模型）', () => {
 
     const first = await app.inject({ method: 'GET', url: '/v1/models', headers });
     expect(first.statusCode).toBe(200);
-    expect(first.json()).toEqual({ models: ['agy-gemini-4-carbon'] });
+    expectModelList(first, ['agy-gemini-4-carbon']);
 
     const second = await app.inject({ method: 'GET', url: '/v1/models', headers });
     expect(second.statusCode).toBe(429);

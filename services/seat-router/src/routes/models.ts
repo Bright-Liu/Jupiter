@@ -28,6 +28,12 @@ export function authorizedModels(patterns: readonly string[]): string[] {
   return MODEL_CATALOG.filter((model) => matchModelPattern(model, patterns));
 }
 
+/** /v1/models 响应里 model 对象的 owned_by 常量（与 assistant-adapter 同署名）。 */
+const MODELS_OWNED_BY = 'jupiter';
+
+/** created 取进程加载时刻（进程内恒定；本服务无每模型元数据源，不虚构更精确的值）。 */
+const MODELS_CREATED_UNIX_SECONDS = Math.floor(Date.now() / 1000);
+
 export interface ModelsRouteDeps {
   /** 接入方鉴权 preHandler（Task 5）。 */
   callerAuth: CallerAuthHook;
@@ -39,6 +45,19 @@ export function registerModelsRoutes(app: FastifyInstance, deps: ModelsRouteDeps
   const rpmGuard = createRpmGuardHook({ consumer: deps.rpmLimiter });
   app.get('/v1/models', { preHandler: [deps.callerAuth, rpmGuard] }, async (request) => {
     const patterns = request.callerModelPatterns ?? [];
-    return { models: authorizedModels(patterns) };
+    const models = authorizedModels(patterns);
+    // OpenAI 兼容形状（与 assistant-adapter 的 /v1/models 同款）：New API 等接入方
+    // 的「获取模型列表」按 data[].id 解析。models 数组是旧字段，兼容期保留，
+    // 移除时同步清理本注释、E6 记录与 model-access 集成测试。
+    return {
+      object: 'list',
+      data: models.map((model) => ({
+        id: model,
+        object: 'model',
+        created: MODELS_CREATED_UNIX_SECONDS,
+        owned_by: MODELS_OWNED_BY,
+      })),
+      models,
+    };
   });
 }
