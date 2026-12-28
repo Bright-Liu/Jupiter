@@ -433,7 +433,15 @@ function handleListModels(
       object: 'model',
       created: MODELS_CREATED_UNIX_SECONDS,
       owned_by: MODELS_OWNED_BY,
-      capabilities: { tool_calling: toolCalling },
+      capabilities: {
+        tool_calling: toolCalling,
+        // modalities 声明（add-multimodal-image-input tasks 3.3）：视觉白名单内
+        // ['text','image']，其余 ['text']；output 恒 ['text']（本 change 只做输入理解）。
+        input_modalities: (deps.config.visionModels ?? []).includes(model)
+          ? ['text', 'image']
+          : ['text'],
+        output_modalities: ['text'],
+      },
     }));
   void reply.send({ object: 'list', data });
 }
@@ -457,6 +465,9 @@ export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
     connectionTimeout: deps.config.httpConnectionTimeoutMs,
     requestTimeout: deps.config.httpRequestTimeoutMs,
     keepAliveTimeout: deps.config.httpConnectionTimeoutMs,
+    // 请求体硬上限（add-multimodal-image-input tasks 3.3）：缺省 8 MiB，
+    // 多图请求在 JSON 解析前不被框架 413；超限 413 request_too_large。
+    bodyLimit: deps.config.bodyLimitBytes ?? 8_388_608,
   });
   app.server.headersTimeout = deps.config.httpConnectionTimeoutMs;
 

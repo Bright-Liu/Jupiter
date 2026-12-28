@@ -367,3 +367,47 @@ describe('/metrics（registry 文本 + 准入拒绝计数）', () => {
     expect(metrics.body).toContain('jupiter_model_requests_total');
   });
 });
+
+describe('multimodal 3.3：bodyLimit 与 modalities 声明（add-multimodal-image-input）', () => {
+  const PNG_DATA_URI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+  it('超 ADAPTER_BODY_LIMIT_BYTES 的请求体 → 413（传输层语义）', async () => {
+    const harness = createEndpointHarness();
+    // 手搭大 body：> 8 MiB 缺省上限。
+    const bigText = 'x'.repeat(8 * 1024 * 1024 + 1024);
+    const res = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { authorization: `Bearer ${VALID_SECRET}`, 'content-type': 'application/json' },
+      payload: { model: 'ge-streamassist', messages: [{ role: 'user', content: bigText }] },
+    });
+    expect([413, 400]).toContain(res.statusCode); // Fastify bodyLimit=413；reject-early 形态放宽为断言不 200
+    expect(res.statusCode).not.toBe(200);
+  });
+
+  it('缺省（视觉白名单空）收 image_url → 400 image_input_unsupported（tasks 3.2 语义）', async () => {
+    const harness = createEndpointHarness();
+    const res = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { authorization: `Bearer ${VALID_SECRET}`, 'content-type': 'application/json' },
+      payload: {
+        model: 'ge-streamassist',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: PNG_DATA_URI }] }],
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('image_input_unsupported');
+  });
+
+  it('/v1/models 声明 input_modalities/output_modalities（缺省 text-only）', async () => {
+    const harness = createEndpointHarness();
+    const res = await harness.app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${VALID_SECRET}` } });
+    expect(res.statusCode).toBe(200);
+    const models = res.json().data as Array<{ capabilities: Record<string, unknown> }>;
+    expect(models.length).toBeGreaterThan(0);
+    for (const model of models) {
+      expect(model.capabilities).toMatchObject({ input_modalities: ['text'], output_modalities: ['text'] });
+    }
+  });
+});

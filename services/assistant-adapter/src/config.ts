@@ -64,6 +64,17 @@ export interface AdapterConfig {
    * 不设置时按「关闭」处理（安全缺省），loadConfig 产物恒携带该字段。
    */
   toolSimulation?: ToolSimulationConfig;
+  /**
+   * 请求体硬上限字节（ADAPTER_BODY_LIMIT_BYTES，缺省 8388608=8 MiB；
+   * add-multimodal-image-input tasks 3.3/design D5：6 MiB base64 + JSON 框架余量）。
+   * 驱动 Fastify bodyLimit——超限 413 request_too_large（传输层语义，非图像码）。
+   */
+  bodyLimitBytes?: number;
+  /**
+   * 视觉白名单模型（ADAPTER_VISION_MODELS，逗号分隔；缺省空=全部 text-only，
+   * 通道一探针批准前不声明 image 能力）。/v1/models input_modalities 消费。
+   */
+  visionModels?: string[];
 }
 
 /** 工具调用模拟配置（全部来自 ADAPTER_TOOL_SIM_* 环境变量，缺省安全侧）。 */
@@ -135,6 +146,11 @@ const EnvSchema = z.object({
   ADAPTER_TOOL_SIM_MAX_TOOLS: z.coerce.number().int().positive().optional(),
   ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES: z.coerce.number().int().positive().optional(),
   ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST: z.string().optional(),
+  // 多模态输入（add-multimodal-image-input tasks 3.3）：bodyLimit 缺省 8 MiB
+  // （design D5 算术核对：6 MiB base64 + JSON 框架余量）；视觉白名单缺省空
+  // （通道一探针批准前恒 text-only）。
+  ADAPTER_BODY_LIMIT_BYTES: z.coerce.number().int().positive().optional(),
+  ADAPTER_VISION_MODELS: z.string().optional(),
 });
 
 /** 缺省上限：与 design D10 一致（单请求 64 个工具、清单 32768 字节）。 */
@@ -290,5 +306,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
           ? parseStringList(values.ADAPTER_TOOL_SIM_NAME_LOG_ALLOWLIST)
           : [],
     },
+    // 多模态输入（add-multimodal-image-input tasks 3.3）：bodyLimit 缺省 8 MiB
+    // （design D5）；视觉白名单缺省空=全部模型 text-only。
+    bodyLimitBytes: values.ADAPTER_BODY_LIMIT_BYTES ?? 8_388_608,
+    visionModels:
+      values.ADAPTER_VISION_MODELS !== undefined
+        ? parseStringList(values.ADAPTER_VISION_MODELS)
+        : [],
   };
 }

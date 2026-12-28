@@ -508,7 +508,8 @@ describe('/v1/models：capabilities.tool_calling 随灰度结论（design D9）'
     const models = res.json().data as Array<Record<string, unknown>>;
     expect(models.length).toBeGreaterThan(0);
     for (const model of models) {
-      expect(model.capabilities).toEqual({ tool_calling: 'simulated' });
+      expect(model.capabilities).toMatchObject({ tool_calling: 'simulated' });
+      expect(model.capabilities).toMatchObject({ input_modalities: ['text'], output_modalities: ['text'] });
     }
   });
 
@@ -525,7 +526,7 @@ describe('/v1/models：capabilities.tool_calling 随灰度结论（design D9）'
     const models = res.json().data as Array<Record<string, unknown>>;
     expect(models.length).toBeGreaterThan(0);
     for (const model of models) {
-      expect(model.capabilities).toEqual({ tool_calling: 'disabled' });
+      expect(model.capabilities).toMatchObject({ tool_calling: 'disabled' });
     }
   });
 });
