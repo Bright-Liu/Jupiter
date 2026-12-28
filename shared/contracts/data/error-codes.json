@@ -106,6 +106,14 @@
       "retry": "none"
     },
     {
+      "channel": "platform",
+      "code": "unsupported_content",
+      "description": "消息含无法安全降级的 content 块（如图像/未知块类型）",
+      "draft": false,
+      "httpStatus": 400,
+      "retry": "none"
+    },
+    {
       "channel": "channel1",
       "code": "daily_quota_exhausted",
       "description": "通道一日池当日额度耗尽，停派新会话，次日窗口重置自动恢复（§6.3）；Retry-After 拟按重置时刻估算",

@@ -1,0 +1,21 @@
+{
+  "id": "msg_<uuid>",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-x",
+  "content": [
+    {
+      "type": "text",
+      "text": "你好，这是上游真实内容的替身文本。"
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 90,
+    "output_tokens": 20,
+    "cache_read_input_tokens": 10,
+    "thinking_tokens": 5,
+    "total_tokens": 120
+  }
+}

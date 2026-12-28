@@ -181,18 +181,31 @@ describe('POST /v1/chat/completions（真实分发）', () => {
     expect(requests).toHaveLength(0);
   });
 
-  it('keeps /v1/responses and /v1/messages on the 501 placeholder even with dispatch wired', async () => {
+  it('keeps /v1/responses on the 501 placeholder and /v1/messages on the Anthropic-envelope placeholder (add-anthropic-messages-api)', async () => {
     const { app } = buildTestApp({
       async dispatchRound() {
         return { status: 'completed', identityId: 'agy-aaa' };
       },
     });
 
-    for (const url of ['/v1/responses', '/v1/messages']) {
-      const result = await app.inject({ method: 'POST', url, payload: { model: 'm', messages: MESSAGES } });
-      expect(result.statusCode).toBe(501);
-      expect(JSON.parse(result.payload).error.code).toBe('model_dispatch_not_implemented');
-    }
+    // /v1/responses：OpenAI 信封 501 占位（add-openai-responses-api 接线）。
+    const responses = await app.inject({ method: 'POST', url: '/v1/responses', payload: { model: 'm', messages: MESSAGES } });
+    expect(responses.statusCode).toBe(501);
+    expect(JSON.parse(responses.payload).error.code).toBe('model_dispatch_not_implemented');
+
+    // /v1/messages：未注入 anthropicDispatch 时仍 501 占位，但错误体已是 Anthropic 信封
+    // （封装作用域错误处理器，design D1）；messages 校验守卫在占位处理器之前，
+    // 该 payload 的 messages 数组形态合法，直接到占位抛错。
+    const messages = await app.inject({
+      method: 'POST',
+      url: '/v1/messages',
+      payload: { model: 'm', messages: MESSAGES, max_tokens: 16 },
+    });
+    expect(messages.statusCode).toBe(501);
+    expect(messages.json()).toEqual({
+      type: 'error',
+      error: { type: 'api_error', message: 'model dispatch is not implemented yet' },
+    });
   });
 
   it('keeps /v1/chat/completions on the 501 placeholder when dispatch is not wired', async () => {

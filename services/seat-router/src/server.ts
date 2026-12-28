@@ -26,6 +26,7 @@ import {
   createChatCompletionsHandler,
   createUpstreamFaultDisposition,
 } from './routes/chat-dispatch.js';
+import { createAnthropicMessagesHandler } from './routes/anthropic-messages.js';
 import { registerModelsRoutes } from './routes/models.js';
 import { CandidateSelector } from './scheduling/candidate-selector.js';
 import { DispatchService } from './scheduling/dispatch-service.js';
@@ -201,7 +202,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
   registerModelsRoutes(app, { callerAuth, rpmLimiter });
   // 通道二派发栈（add-seat-dispatch）：SEAT_AGENT_URL / SEAT_AGENT_SERVICE_TOKEN / POD_ID
   // 三者齐备才装配；任一缺省 `/v1/chat/completions` 维持 501 占位（部署顺序与回滚开关落在装配层）。
-  let dispatchHandler: InferenceRouteDeps['dispatch'] | undefined;
+  let dispatchHandler: ReturnType<typeof assembleDispatchStack> | undefined;
   let schedulingRedis: ShutdownRedis | undefined;
   if (config.seatAgentUrl !== undefined && config.seatAgentToken !== undefined && config.podId !== undefined) {
     const dispatchRedis = createAdmissionRedis(config.redisUrl, logger);
@@ -218,7 +219,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
   // 推理路由：完整准入链（caller auth → model auth → RPM → 并发租约），准入后按装配走真实分发或 501 占位。
   registerInferenceRoutes(app, {
     admission: createAdmissionHook({ callerAuth, rpmLimiter, concurrency, metrics }),
-    dispatch: dispatchHandler,
+    dispatch: dispatchHandler?.chat,
+    anthropicDispatch: dispatchHandler?.messages,
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
 
@@ -250,7 +252,7 @@ function assembleDispatchStack(deps: {
   seatAgentToken: string;
   podId: string;
   roundTimeoutMs: number;
-}): InferenceRouteDeps['dispatch'] {
+}): { chat: InferenceRouteDeps['dispatch']; messages: InferenceRouteDeps['anthropicDispatch'] } {
   const identityRepository = new IdentityRepository(deps.pool);
   const dispatchStore = new IdentityStateStore({ redis: deps.redis });
   const schedulingEvents = new SchedulingEventRepository(deps.pool);
@@ -306,10 +308,18 @@ function assembleDispatchStack(deps: {
     podId: deps.podId,
     onUpstreamError: createUpstreamFaultDisposition({ handler: faultHandler, policy: policyRepository }),
   });
-  return createChatCompletionsHandler({
-    dispatch: dispatchService,
-    roundTimeoutMs: deps.roundTimeoutMs,
-  });
+  // 同一 DispatchService 两个协议面（add-anthropic-messages-api D1）：chat 字节直通、
+  // messages 转换翻译；准入、租约、粘滞与取消链完全共享。
+  return {
+    chat: createChatCompletionsHandler({
+      dispatch: dispatchService,
+      roundTimeoutMs: deps.roundTimeoutMs,
+    }),
+    messages: createAnthropicMessagesHandler({
+      dispatch: dispatchService,
+      roundTimeoutMs: deps.roundTimeoutMs,
+    }),
+  };
 }
 
 // 入口守卫：只有 node dist/server.js 直接运行本文件时才启动服务；被单测 import 时

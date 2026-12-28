@@ -151,6 +151,14 @@ export const ERROR_CODE_CATALOG: readonly ErrorCodeEntry[] = [
     description: '未分类服务端错误',
   },
   {
+    code: 'unsupported_content',
+    httpStatus: 400,
+    retry: 'none',
+    channel: 'platform',
+    draft: false,
+    description: '消息含无法安全降级的 content 块（如图像/未知块类型）',
+  },
+  {
     code: 'daily_quota_exhausted',
     httpStatus: 429,
     retry: 'retry_after',

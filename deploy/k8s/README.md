@@ -230,6 +230,15 @@ seat-ledger、seat-agent、in-cluster PG 与 Redis（StatefulSet）都不配 PDB
 本小节无新增占位符：PDB 与 startupProbe 只复用已有占位符 `<NAMESPACE>`，
 不引入新值。
 
+## Claude Code 接入拓扑（add-anthropic-messages-api）
+
+`/v1/messages` 是 seat-router 的 Anthropic Messages 兼容面。Claude Code 有两种入口拓扑，取值按实测结论回写本节（design Open Questions：New API 可能透传 `/v1/messages`，也可能在渠道内做协议转换后走 `/v1/chat/completions`，以 New API 渠道请求日志与 seat-router 命中路径为准）：
+
+- 直连 seat-router：`ANTHROPIC_BASE_URL=http://<seat-router Service DNS>:3000`。集群内 Service DNS 形如 `seat-router.<NAMESPACE>.svc.cluster.local`；跨命名空间按网络策略放行。`ANTHROPIC_AUTH_TOKEN`（Bearer）或 `ANTHROPIC_API_KEY`（x-api-key）使用 caller 的 `sk-seat-` key，两种凭据等价，并存时 Bearer 优先。
+- 经 New API：`ANTHROPIC_BASE_URL` 指向 New API 的 Anthropic 入口；New API 侧建渠道指向 seat-router。若 New API 自身完成协议转换，seat-router 命中的是 `/v1/chat/completions`，本 change 的 `/v1/messages` 直接调用方仅为直连客户端与契约测试。
+
+回滚方式：seat-router 回退上一镜像 tag 或移除 `/v1/messages` 路由装配即恢复「501 占位」历史行为；无数据库变更，新增错误码 `unsupported_content` 为 additive，不影响旧版本运行。冒烟消耗坐席额度，执行前须获用户明确确认。
+
 ## seat-agent 上线前置与身份准备（通道二派发，add-seat-dispatch）
 
 ### 池节点主机前置

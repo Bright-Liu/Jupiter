@@ -24,6 +24,7 @@ export type AppErrorCode =
   | 'model_dispatch_unavailable'
   | 'model_dispatch_upstream_error'
   | 'model_dispatch_timeout'
+  | 'unsupported_content'
   | 'internal_error';
 
 export const STATUS_BY_CODE: Record<AppErrorCode, number> = {
@@ -39,6 +40,7 @@ export const STATUS_BY_CODE: Record<AppErrorCode, number> = {
   model_dispatch_unavailable: 503,
   model_dispatch_upstream_error: 502,
   model_dispatch_timeout: 504,
+  unsupported_content: 400,
   internal_error: 500,
 };
 

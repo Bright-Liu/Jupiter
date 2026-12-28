@@ -1,0 +1,17 @@
+{
+  "messages": [
+    { "role": "user", "content": "请读取演示配置文件" },
+    {
+      "role": "assistant",
+      "content": "我来读取。\n[tool_use id=\"toolu_demo01\" name=\"read_file\"] {\"path\":\"/tmp/demo-config.txt\"}"
+    },
+    {
+      "role": "user",
+      "content": "[tool_result id=\"toolu_demo01\" is_error=false] 演示文件内容第一行\n演示文件内容第二行"
+    },
+    { "role": "assistant", "content": "读取完成，共两行。" },
+    { "role": "user", "content": "继续，把第二行改写为大写" }
+  ],
+  "toolBlocksDegraded": 2,
+  "thinkingBlocksDropped": 0
+}

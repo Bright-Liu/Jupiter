@@ -125,6 +125,10 @@ export class HttpSeatAgent implements SeatAgentClient {
             model: req.model,
             messages: req.messages,
             ...(req.stream !== undefined ? { stream: req.stream } : {}),
+            // tasks 3.4（additive）：仅 Anthropic messages 流式注入；chat 不传，body 不变。
+            ...(req.streamOptions !== undefined
+              ? { stream_options: { include_usage: req.streamOptions.includeUsage === true } }
+              : {}),
           }),
           signal: controller.signal,
         }
