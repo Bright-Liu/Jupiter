@@ -258,12 +258,41 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       return;
     }
 
-    // #20 图像输入白名单校验：非法形态（远程 URL/缺失/非白名单 MIME/空 data）在回合
-    // 登记前返回 400 image_input_unsupported，不静默丢弃、不发起 ACP 回合。
-    const imageError = validateImageInputs(parsed);
+    // 图像输入校验与门控（harden #20 + add-multimodal-image-input tasks 2.2/2.5）：
+    // ①总开关关→一律 400；②三级限制（数量/单图/总量）；③含图且模型不在视觉白名单
+    // → 400（reason model_vision_unsupported），不创建 ACP 回合。均先于 breaker.check，
+    // 保证请求形态类拒绝不消耗熔断窗口。
+    if (!cfg.image.inputEnabled) {
+      const hasImage = parsed.messages.some(
+        (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'),
+      );
+      if (hasImage) {
+        openAiError(res, 400, 'image_input_unsupported', 'image part #1: image input is disabled on this deployment');
+        return;
+      }
+    }
+    const imageError = validateImageInputs(parsed, {
+      maxCount: cfg.image.maxCount,
+      maxBytes: cfg.image.maxBytes,
+      totalMaxEncodedBytes: cfg.image.totalMaxEncodedBytes,
+    });
     if (imageError !== null) {
       openAiError(res, 400, 'image_input_unsupported', imageError.message);
       return;
+    }
+    if (cfg.image.visionModels.length > 0) {
+      const hasImage = parsed.messages.some(
+        (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'),
+      );
+      if (hasImage && !cfg.image.visionModels.includes(parsed.model)) {
+        openAiError(
+          res,
+          400,
+          'image_input_unsupported',
+          `image part #1: model_vision_unsupported (model is not in the vision allowlist)`,
+        );
+        return;
+      }
     }
 
     try {
@@ -624,11 +653,15 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
           return;
         }
         const snapshot = catalog.snapshot;
+        // modalities 声明（add-multimodal-image-input tasks 2.5）：视觉白名单内模型
+        // ['text','image']，其余 ['text']；output 恒 ['text']（本 change 只做输入理解）。
         const models = (snapshot?.entries ?? []).map((e) => ({
           object: 'model',
           id: e.id,
           name: e.name,
           context_window: e.contextWindow,
+          input_modalities: cfg.image.visionModels.includes(e.id) ? ['text', 'image'] : ['text'],
+          output_modalities: ['text'],
         }));
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ object: 'list', data: models }));

@@ -74,3 +74,78 @@ test('buildRequestMessages：text/image 交错按原始顺序映射，文本不�
   ]);
   expect(store.size).toBe(2);
 });
+
+// —— 2.5 门控与 /v1/models modalities（服务级，沿用 image-input.test.ts 临时端口模式）——
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll } from 'vitest';
+import { loadShellConfig } from '../../src/shell-config.ts';
+import { startShellServer } from '../../src/server.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURE = path.join(HERE, '..', '..', 'fixtures', 'fake-agy.mjs');
+const CATALOG = [{ modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' }];
+
+const envBackup: Record<string, string | undefined> = {};
+const tmpDirs: string[] = [];
+
+afterAll(() => {
+  for (const [key, value] of Object.entries(envBackup)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+async function startVisionServer(visionModels: string) {
+  for (const key of ['AGY_BIN', 'AGY_STATE_DIR', 'AGY_SHELL_IDENTITY_ID', 'AGY_SHELL_IDENTITY_ROOT', 'AGY_SHELL_PORT', 'AGY_SHELL_VISION_MODELS']) {
+    envBackup[key] ??= process.env[key];
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vision-'));
+  tmpDirs.push(dir);
+  fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify(CATALOG));
+  process.env.AGY_BIN = FIXTURE;
+  process.env.AGY_STATE_DIR = path.join(dir, 'state');
+  fs.mkdirSync(process.env.AGY_STATE_DIR, { recursive: true });
+  process.env.AGY_SHELL_IDENTITY_ID = 'it-vision';
+  process.env.AGY_SHELL_IDENTITY_ROOT = dir;
+  process.env.AGY_SHELL_PORT = '0';
+  process.env.AGY_SHELL_VISION_MODELS = visionModels;
+  const cfg = loadShellConfig();
+  cfg.agy.workingDirectory = dir;
+  return startShellServer(cfg);
+}
+
+async function chatOn(port: number, messages: unknown[]): Promise<{ status: number; json: any }> {
+  const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-4-carbon-medium', messages }),
+  });
+  const text = await res.text();
+  let json: any = null;
+  try { json = JSON.parse(text); } catch { /* 非 JSON */ }
+  return { status: res.status, json };
+}
+
+test('2.5：白名单外模型收图 → 400 model_vision_unsupported，白名单内放行', async () => {
+  const server = await startVisionServer('some-other-model');
+  try {
+    const denied = await chatOn(server.port, [
+      { role: 'user', content: [{ type: 'text', text: 'see' }, pngPart()] },
+    ]);
+    expect(denied.status).toBe(400);
+    expect(denied.json?.error?.code).toBe('image_input_unsupported');
+    expect(denied.json?.error?.message).toContain('model_vision_unsupported');
+
+    const models = await fetch(`http://127.0.0.1:${server.port}/v1/models`);
+    const modelsJson: any = await models.json();
+    const entry = modelsJson.data?.find((m: any) => m.id === 'gemini-4-carbon-medium');
+    expect(entry?.input_modalities).toEqual(['text']);
+    expect(entry?.output_modalities).toEqual(['text']);
+  } finally {
+    await server.close();
+  }
+});
