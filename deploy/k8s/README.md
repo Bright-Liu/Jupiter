@@ -278,6 +278,28 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
   来源 IP 和被拒时的错误码，`attempt finished` 行给出每次上游尝试的结果。
   健康探针不记访问日志。
 
+九江真机实测（2026-12-28，完整态第一波：netpol + seat-ledger + web-console）：
+
+- NetworkPolicy：`network-policies.yaml` apply 到 `jupiter` 命名空间（9 条策略）。
+  apply 前补了三处实规则：assistant-adapter→postgres（准入共用库，缺了会断通道一）、
+  moldex-maas-new（moldex-api/moldex-channel Pod 标签）→assistant-adapter:3000、
+  moldex-maas-new→seat-router:3000（E6 路径）。集群 CNI 是 Calico（calico-system），
+  策略真实执行：无标签临时 Pod 打 seat-router:3000 超时被拦，带标签反代路径全通。
+- seat-ledger：模板渲染后 apply，1 副本（Recreate），启动自迁移一次通过，
+  `/health/ready` 与 `/health/live` 均 200。镜像 `b0aeb35`（该服务此后无代码变更）。
+  Secret 的 DATABASE_URL 复用 seat-router-secret 现值改 `schema=seat_ledger`；
+  ADMIN/OPS_TOKENS 复用 router 现值（console 一套令牌通吃两个后端）。
+- web-console：模板渲染后 apply，2 副本。只读根文件系统下 nginx 正常（官方镜像
+  /tmp 默认行为成立，真机验证清单第 2 项通过）。镜像 `b0aeb35`。
+- 冒烟（全部经 web-console:8080 反代或 port-forward）：页面与 SPA 回落 200；
+  `/admin/v1/callers` 带令牌 200；`/ledger/v1/attempts` 带令牌 200、无令牌 401；
+  `/adapter/health/live` 200；router `/health/ready` 200、无令牌 admin 401。
+- 安全基线真机清单新增确认：readOnlyRootFilesystem 在 seat-ledger 与 web-console
+  上启动并服务正常（第 1 项再添两例）；Redis 带密码就绪经 router /health/ready
+  200 间接印证（第 3 项）；NetworkPolicy 生效性经正反两向核对（第 5 项）。
+- 本轮集群侧同时完成 E6 8.2/8.4 直连验证，记录见
+  `openspec/changes/add-platform-foundation/e6-verification.md`。
+
 试点形态的已知限制（转长跑前逐项处理）：
 
 1. GE 令牌是静态值，写在 Secret 的 `GE_BEARER_TOKEN`，约 1 小时过期。
@@ -302,31 +324,28 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 
 未实测（现场或后续轮补）：
 
-1. seat-router、postgres-redis-incluster、assistant-adapter 三个模板已在
-   九江真机 apply（seat-router 见
-   `openspec/changes/add-platform-foundation/e6-verification.md`）。其余
-   模板未在真实集群 apply 过；本机 kubectl 无集群，client dry-run 需要连
-   API discovery，无法离线执行。
+1. 已在九江真机 apply 的模板：seat-router、postgres-redis-incluster、
+   assistant-adapter、network-policies、seat-ledger、web-console（后三者为
+   2026-12-28）。仅剩 seat-agent 模板未 apply（凭证与 E1 阻塞见下）。本机
+   kubectl 无集群，client dry-run 需要连 API discovery，无法离线执行；上集群前
+   用 server dry-run 预检（本轮即此做法）。
 2. seat-agent 的 initContainer + emptyDir 灌 agy-shell 运行树：方案未经端到端
    实测（E1 真机联调项）。失败的回退方案是把运行树打进 seat-agent 镜像。
-3. seat-agent 镜像内不含 agy 运行树的完整身份启动链路（E1 五项）。
+3. seat-agent 镜像内不含 agy 运行树的完整身份启动链路（E1 五项）；GE 凭证
+   （ADC/授权键）无可用值，模板未 apply。
 4. seat-ledger 多副本并发迁移未验证，副本固定 1。
-5. web-console 镜像未本机构建（依赖根锁文件合并对齐后再构建，见风险注记）。
-6. 资源 requests/limits 全部是保守初值，待真机压测校准。
-7. 安全基线本轮新增项除 adapter 的只读根文件系统外都未真机验证：
-   readOnlyRootFilesystem（含 migrate Job 的 HOME=/tmp 兜底、nginx /tmp
-   依赖）、PG uid 70 运行、Redis requirepass 与带密码探针、seat-agent
-   360s 宽限 + preStop，清单见「安全基线」节。
-8. NetworkPolicy 未真机验证：CNI 是否执行策略、放行关系是否与实际调用方一致；
-   New API（E6 在途）与 assistant-adapter 不同命名空间的来源放行待补
-   （adapter 同命名空间的放行规则已随模板提供）。
+5. 资源 requests/limits 全部是保守初值，待真机压测校准。
+6. 安全基线仅剩 seat-agent 相关项未真机验证（服务未部署）；readOnlyRootFilesystem
+   （router/adapter/ledger/console 四个已部署服务）、Redis requirepass 与带密码
+   探针、PG uid 70 运行、NetworkPolicy ingress 隔离均已实证。
+7. New API（moldex-maas-new）→adapter/router 的跨命名空间放行已按真实 Pod 标签
+   成规则，但 netpol 生效后尚无 New API 真实流量复验；E6 后续渠道操作会覆盖。
 
 ## 边界与遗留
 
-- assistant-adapter 不在本 change（独立通道，另加部署件）。web-console 已预留
-  `/adapter/` 反代 location；该分支部署前该路径会 502/503（属预期），且
-  network-policies.yaml 里 adapter 的放行模板是注释态，合入后按其实际 Pod
-  标签启用，同时确认 adapter→seat-router 是否需要放行。
+- assistant-adapter 不在本 change（独立通道，另加部署件）。web-console 的
+  `/adapter/` 反代与 network-policies 里 adapter 相关放行均已随 2026-12-27/28
+  的部署生效。
 - 网络策略只做 ingress 隔离；egress 隔离需成套设计（DNS + 各自依赖 + agy
   对外出口），模板与原因见 network-policies.yaml 文件尾注释。
 - 服务侧 SIGTERM 排空未接线（seat-agent 遗留项）：当前靠 360s 终止宽限 +
@@ -334,7 +353,5 @@ kubectl -n <NAMESPACE> exec deploy/seat-agent -c seat-agent -- \
 - 不含 HPA、Ingress、TLS、监控栈；New API 不部署不运维（只注册渠道，约束 C8）。
 - agy 授权四个键（GEMINI_API_KEY、GOOGLE_API_KEY、AGY_ADC_AUTH、
   DSH_AGY_LOCAL_KEY）的镜像内消费点核对归 E8。
-- 根 package-lock.json 正被并行会话演进：web-console 镜像构建前先对齐合并后
-  的提交态锁文件。
 - agy-shell 以镜像形式参与（initContainer 引用），不出独立 Deployment
   （127.0.0.1 硬编码监听，独立服务不可达）。

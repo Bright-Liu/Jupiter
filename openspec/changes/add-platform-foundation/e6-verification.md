@@ -1,5 +1,48 @@
 # E6 真实 New API 外部验收记录（实施计划 Task 11）
 
+- 状态：**进行中：8.1 渠道测试已通过（2026-12-27）；8.2/8.4 判据已在真实部署 router 上复现（Agent 直连，2026-12-28）；待 8.1 模型清单半项与 8.3 的 New API 侧核对**。
+- 场地已就绪：九江集群 jupiter 命名空间（原「缺少测试 New API」阻塞因 New API 测试实例在集群内而实质解除）。
+
+## 8.2/8.4 准入行为与第二 caller 隔离（2026-12-28，Agent 直连已部署 router）
+
+直连 `seat-router.jupiter.svc.cluster.local:3000`（8.1 已证 New API→router 真实路径，本节验证 router 准入行为本身）。测试 caller：`e6-wave2-01`（rpm_limit=60、max_concurrency=5、model_patterns=`agy-gemini-*`）与 `e6-wave2-rpm`（rpm_limit=2、max_concurrency=1，专测限流）。key 明文不入本文件，本地在 `/tmp/jupiter-fullstate-deploy/.secrets.env`。
+
+- 成功鉴权：带 key `GET /v1/models` 返回 200。**通过**。
+- 未授权模型：model=`gpt-4o` 请求返回 403 `model_not_allowed`，`request_id` 与日志可关联。**通过**。
+- RPM 429：rpm_limit=2 的 caller 第 3 发返回 429，响应头 `retry-after: 60`（两轮复现，第二轮为干净序列 501→501→429）。换 key 不重置窗口（429 按 caller 计，符合语义）。**通过**。
+- 停用 caller：PATCH status=disabled 后请求返回 403，重新 enable 后恢复。**通过**。
+- key 双活轮换：同 caller 第二枚 key 立即可用（旧 key 同持期间两者均 200）；吊销旧 key 返回 200 后旧 key 即时 401、新 key 不受影响。**通过**。
+- 第二 caller 隔离（8.4）：`e6-wave2-rpm` 触发 429 与停用期间，`e6-wave2-01` 请求不受影响；admin API 列表可见四个 caller 各自状态（含既有 `newapi-test-01`、`newapi-ge-test-01`）。请求经 Service 打到 2 副本（负载均衡），数据在 PG/Redis 共享。**通过**。
+- 并发 429：**未复现**。推理路由当前是 501 占位 handler（app.ts 生产 handler 待后续 change），租约建立后即刻释放，6 并发全部 501，窗口不足以触发并发上限。并发租约语义已由 add-capacity-control 双实例演练（5/5）覆盖；429 观察待派发接线后在真实时延窗口复测。
+- 环境附带实证：本轮此前 apply 了 NetworkPolicy（default-deny + 放行清单），上述全部请求在策略生效下完成；无标签临时 Pod 打 router:3000 超时被拦（Calico 执行策略实证）。
+- 测试数据留存：两个 e6-wave2 caller 保留供 8.3 与后续复验；e6-wave2-01 轮换产生的中间 key 已清理，仅留最新一枚活跃 key。
+
+New API 侧待办（需管理台操作或日志权限）：
+
+1. 8.1 半项：渠道页「获取模型列表」，期望返回 `agy-gemini-4-carbon`。
+2. 8.3：New API 日志中 `upstream_request_id` 与 router `correlation_id` 的核对（router 侧响应头 `X-Request-Id` 与日志关联已在 8.1 与本节逐单印证）。
+3. 可选：用渠道 key 在 New API 路径上复跑本节用例（结果预期一致）。
+
+## 8.1 渠道连通（2026-12-27，用户在 New API 管理台操作）
+
+- 渠道测试：New API 渠道页「测试」按钮发起请求，返回 501，错误正文 `{"error":{"message":"model dispatch is not implemented yet","type":"service_error","code":"model_dispatch_not_implemented","request_id":"req_ebe71aff-791f-4d25-a83a-f10dbbb0ca69"}}`。
+- 预期对照：按 tasks 8.1 与本文件「验收步骤 1」，推理路由 501 `model_dispatch_not_implemented` 即为通过判据，不要求按钮绿。**结论：通过**。
+- 集群侧核对（Agent）：该 `correlation_id` 在 seat-router 结构化日志命中，字段 `route=/v1/chat/completions`、`status_code=501`、`caller_id=newapi-test-01`、`error_code=model_dispatch_not_implemented`、`source_ip=192.168.172.72`（New API Pod IP，跨命名空间直连 Service 可达）。New API 侧 `request_id` 与路由侧 `correlation_id` 逐字一致，8.3 的关联机制在此请求上已预印证。
+- 待办：8.1 的「获取模型列表」半项（期望返回 `agy-gemini-4-carbon`）。
+
+
+## 阶段0 部署记录（2026-12-24，Agent 执行；2026-12-26 镜像已滚动到 b0aeb35）
+
+- 镜像：`harbor.op.moldex.top/jupiter/seat-router:b0aeb35`（2026-12-26 滚动，含优雅停机与准入排障日志，无 API 行为变化；初版为 d78841c，2026-12-24）。
+- 数据层：in-cluster 试点 PG 16（sts/postgres）与 Redis 7（sts/redis）；`select 1` 与 `PONG` 实测连通。
+- 迁移：Job seat-router-migrate 完成至 `20261224000002_capacity_runtime`。
+- 服务：Deployment seat-router 2 副本 rollout 成功；集群内 port-forward 实测 `/health/ready` 与 `/health/live` 均 200。
+- 测试接入方：caller `newapi-test-01`（rpm_limit=5 故意调低便于触发限流，max_concurrency=20，model_patterns=`agy-gemini-*`），key_id `23d6966a-95bd-4269-817a-ee5786df11a1`，前缀 `sk-seat-qaXuDHJZ`（明文不入本文件，本地在 /tmp/jupiter-e6-deploy/.secrets.env）。
+- 预验：集群内经 Service DNS `seat-router.jupiter.svc.cluster.local:3000` 用该 key 调 `GET /v1/models` 返回 200 与 `{"models":["agy-gemini-4-carbon"]}`，与 New API 渠道将走的路径一致。
+- 上一版「阻塞：缺少测试 New API 或管理员配合」（2026-12-23 登记）记录保留在本节下方原文中，作为当时现场状态的如实登记。
+
+## 原阻塞登记（2026-12-23）
+
 - 状态：**阻塞：缺少测试 New API 或管理员配合**（2026-12-23 登记）。
 - 按实施计划 Task 11 Step 5 要求：现场环境缺失时不执行联调、不构造 mock 或本地假 New API 冒充现场验收，tasks 第 8 组（8.1–8.4）保持未勾选。
 
