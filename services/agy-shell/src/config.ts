@@ -172,6 +172,30 @@ const envSchema = z
     }),
     AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED: booleanField('AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED', true),
     AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN: booleanField('AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN', false),
+    // 图像输入配置（add-multimodal-image-input tasks 2.3，design D5 缺省保守值）：
+    // 开关缺省 true（harden-agy-runtime 1.4 已上线 data URI 单图）；限制缺省值与
+    // 契约 DEFAULT_IMAGE_* 常量一致；远程 URL 缺省 deny（fetch 实现落地前
+    // allowlist-proxy/passthrough 仅登记配置，翻译层仍按 deny 拒绝远程 URL）。
+    AGY_SHELL_IMAGE_INPUT_ENABLED: booleanField('AGY_SHELL_IMAGE_INPUT_ENABLED', true),
+    AGY_SHELL_IMAGE_MAX_COUNT: numberField('AGY_SHELL_IMAGE_MAX_COUNT', 4, {
+      test: (n) => Number.isInteger(n) && n >= 0,
+      fact: '必须是非负整数',
+    }),
+    AGY_SHELL_IMAGE_MAX_BYTES: numberField('AGY_SHELL_IMAGE_MAX_BYTES', 4 * 1024 * 1024, {
+      test: (n) => Number.isInteger(n) && n > 0,
+      fact: '必须是大于 0 的整数',
+    }),
+    AGY_SHELL_IMAGE_TOTAL_MAX_ENCODED_BYTES: numberField(
+      'AGY_SHELL_IMAGE_TOTAL_MAX_ENCODED_BYTES',
+      6 * 1024 * 1024,
+      { test: (n) => Number.isInteger(n) && n > 0, fact: '必须是大于 0 的整数' },
+    ),
+    AGY_SHELL_VISION_MODELS: optionalString('AGY_SHELL_VISION_MODELS'),
+    AGY_SHELL_IMAGE_REMOTE_URL_MODE: z.preprocess(
+      (raw) => (raw === undefined || String(raw).trim() === '' ? undefined : String(raw).trim()),
+      z.enum(['deny', 'allowlist-proxy', 'passthrough']).optional(),
+    ),
+    AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS: optionalString('AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS'),
     // 台账 HTTP 上报（complete-ledger-pipeline tasks 2.5）：URL 缺省不上报；
     // LEDGER_WRITER_TOKEN 是服务间写令牌（redactEnv 只列名不列值）；enabled
     // 缺省 true（URL 存在即上报），字面量 false 是部署回滚开关。
@@ -235,6 +259,23 @@ export interface ProductionConfig {
   slot: number | null;
   /** 挂起工具回合独立 TTL（毫秒，harden-agy-runtime #22）；正数，无 0 禁用语义。 */
   toolPendingTtlMs: number;
+  /** 图像输入配置（add-multimodal-image-input tasks 2.3/2.5）：缺省与契约 D5 一致。 */
+  image: {
+    /** 总开关（AGY_SHELL_IMAGE_INPUT_ENABLED，缺省 true）。 */
+    inputEnabled: boolean;
+    /** 单请求图片数上限（AGY_SHELL_IMAGE_MAX_COUNT，缺省 4）。 */
+    maxCount: number;
+    /** 单图解码字节上限（AGY_SHELL_IMAGE_MAX_BYTES，缺省 4 MiB）。 */
+    maxBytes: number;
+    /** 单请求 base64 编码总量上限（AGY_SHELL_IMAGE_TOTAL_MAX_ENCODED_BYTES，缺省 6 MiB）。 */
+    totalMaxEncodedBytes: number;
+    /** 视觉白名单模型（AGY_SHELL_VISION_MODELS，逗号分隔，缺省空=无视觉模型）。 */
+    visionModels: readonly string[];
+    /** 远程 URL 模式（AGY_SHELL_IMAGE_REMOTE_URL_MODE，缺省 deny）。 */
+    remoteUrlMode: 'deny' | 'allowlist-proxy' | 'passthrough';
+    /** 远程白名单主机（AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS，逗号分隔）。 */
+    remoteAllowedHosts: readonly string[];
+  };
   /** 轨迹会话文件保留期（天，harden-agy-runtime #24）。 */
   trajectoryRetentionDays: number;
   /** 轨迹清理开关：false 时清理任务不调度。 */
@@ -292,6 +333,21 @@ export function loadProductionConfig(env: NodeJS.ProcessEnv = process.env): Prod
     pod: v.AGY_SHELL_POD ?? null,
     slot: v.AGY_SHELL_SLOT ?? null,
     toolPendingTtlMs: v.AGY_SHELL_TOOL_PENDING_TTL_MS,
+    image: {
+      inputEnabled: v.AGY_SHELL_IMAGE_INPUT_ENABLED,
+      maxCount: v.AGY_SHELL_IMAGE_MAX_COUNT,
+      maxBytes: v.AGY_SHELL_IMAGE_MAX_BYTES,
+      totalMaxEncodedBytes: v.AGY_SHELL_IMAGE_TOTAL_MAX_ENCODED_BYTES,
+      visionModels: (v.AGY_SHELL_VISION_MODELS ?? '')
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== ''),
+      remoteUrlMode: v.AGY_SHELL_IMAGE_REMOTE_URL_MODE ?? 'deny',
+      remoteAllowedHosts: (v.AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS ?? '')
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== ''),
+    },
     trajectoryRetentionDays: v.AGY_SHELL_TRAJECTORY_RETENTION_DAYS,
     trajectoryCleanupEnabled: v.AGY_SHELL_TRAJECTORY_CLEANUP_ENABLED,
     trajectoryCleanupDryRun: v.AGY_SHELL_TRAJECTORY_CLEANUP_DRY_RUN,

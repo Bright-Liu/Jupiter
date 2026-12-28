@@ -31,6 +31,16 @@ export interface ShellConfig {
   slot: number | null;
   /** 挂起工具回合独立 TTL（毫秒，harden-agy-runtime #22）：worker-pool 消费。 */
   toolPendingTtlMs: number;
+  /** 图像输入配置（add-multimodal-image-input tasks 2.3）：翻译层门控与限制消费。 */
+  image: {
+    inputEnabled: boolean;
+    maxCount: number;
+    maxBytes: number;
+    totalMaxEncodedBytes: number;
+    visionModels: readonly string[];
+    remoteUrlMode: 'deny' | 'allowlist-proxy' | 'passthrough';
+    remoteAllowedHosts: readonly string[];
+  };
   /** 轨迹会话文件保留清理（harden-agy-runtime #24）：server 调度与清理模块消费。 */
   trajectoryRetentionDays: number;
   trajectoryCleanupEnabled: boolean;
@@ -83,6 +93,7 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     pod: cfg.pod,
     slot: cfg.slot,
     toolPendingTtlMs: cfg.toolPendingTtlMs,
+    image: cfg.image,
     trajectoryRetentionDays: cfg.trajectoryRetentionDays,
     trajectoryCleanupEnabled: cfg.trajectoryCleanupEnabled,
     trajectoryCleanupDryRun: cfg.trajectoryCleanupDryRun,

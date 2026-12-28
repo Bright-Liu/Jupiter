@@ -106,7 +106,11 @@ export type ImageInputErrorReason =
   | 'unsupported_mime'
   | 'invalid_data_uri'
   | 'empty_data'
-  | 'undecodable_data';
+  | 'undecodable_data'
+  | 'input_disabled'
+  | 'too_many_images'
+  | 'image_too_large'
+  | 'total_images_too_large';
 
 /** 图像输入非法（harden-agy-runtime #20）：message 面向调用方，reason 供日志与测试。 */
 export class ImageInputError extends Error {
@@ -171,14 +175,54 @@ function validateImageUrlPart(part: Record<string, unknown>): { mime: string; ba
   return { mime, base64 };
 }
 
-/** 校验请求内全部 image_url 输入（回合登记前调用，非法 → 400 image_input_unsupported）。 */
-export function validateImageInputs(req: ChatCompletionRequest): ImageInputError | null {
+/** 校验请求内全部 image_url 输入（回合登记前调用，非法 → 400 image_input_unsupported）。
+ *
+ * add-multimodal-image-input tasks 2.2/2.3：在 harden 1.4 的形态校验之上增加
+ * 数量/单图解码字节/编码总量三级限制（缺省 4 张/4 MiB/6 MiB，design D5），
+ * 限制值由 config.image 传入；不做 IO，失败即首个违规项的 ImageInputError。
+ */
+export interface ImageInputLimits {
+  maxCount: number;
+  maxBytes: number;
+  totalMaxEncodedBytes: number;
+}
+
+export function validateImageInputs(
+  req: ChatCompletionRequest,
+  limits?: ImageInputLimits,
+): ImageInputError | null {
+  let imageCount = 0;
+  let totalEncodedBytes = 0;
   for (const message of req.messages) {
     if (message.role !== 'user' || !Array.isArray(message.content)) continue;
     for (const part of message.content) {
       if (part?.type !== 'image_url') continue;
+      if (limits !== undefined) {
+        if (imageCount >= limits.maxCount) {
+          return new ImageInputError(
+            'too_many_images',
+            `image part #${imageCount + 1}: request exceeds the maximum of ${limits.maxCount} images`,
+          );
+        }
+      }
       const verdict = validateImageUrlPart(part);
       if (verdict instanceof ImageInputError) return verdict;
+      if (limits !== undefined) {
+        imageCount += 1;
+        totalEncodedBytes += verdict.base64.length;
+        if (Math.floor((verdict.base64.length * 3) / 4) > limits.maxBytes) {
+          return new ImageInputError(
+            'image_too_large',
+            `image part #${imageCount}: decoded size exceeds the per-image limit`,
+          );
+        }
+        if (totalEncodedBytes > limits.totalMaxEncodedBytes) {
+          return new ImageInputError(
+            'total_images_too_large',
+            `image part #${imageCount}: total encoded image bytes exceed the per-request limit`,
+          );
+        }
+      }
     }
   }
   return null;
@@ -259,20 +303,27 @@ export function buildRequestMessages(
       continue;
     }
     if (m.role === 'user') {
-      // #20：user 消息的 image_url 块翻译为 vendor 图像块（与文本块并列）；非法形态
-      // 在 validateImageInputs 已被 400 拒绝，这里再抛一次属防御路径。
-      const imageBlocks: ContentBlock[] = [];
+      // #20 + add-multimodal-image-input tasks 2.2：user 消息按 parts 原始顺序翻译，
+      // text/image 交错保序（design D3「顺序保真」）；非法形态在 validateImageInputs
+      // 已被 400 拒绝，这里再抛一次属防御路径。
+      const blocks: ContentBlock[] = [];
       if (Array.isArray(m.content)) {
         for (const part of m.content) {
-          if (part?.type !== 'image_url') continue;
-          imageBlocks.push(imageBlockFromUrlPart(part, imageStore));
+          if (part?.type === 'image_url') {
+            blocks.push(imageBlockFromUrlPart(part, imageStore));
+            continue;
+          }
+          const text = typeof part?.text === 'string' ? part.text : '';
+          if (text !== '') blocks.push({ type: 'text', text });
         }
+      } else {
+        const text = textOfContent(m.content);
+        if (text) blocks.push({ type: 'text', text });
       }
-      const text = textOfContent(m.content);
-      if (!text && imageBlocks.length === 0) continue;
+      if (blocks.length === 0) continue;
       messages.push({
         role: 'user',
-        content: [...(text ? [{ type: 'text', text }] : []), ...imageBlocks],
+        content: blocks,
       });
       continue;
     }
