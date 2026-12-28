@@ -241,6 +241,105 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     description: '粘滞绑定命中续期结果计数，result 白名单 renewed/failed',
     source: 'harden-dispatch-state-machine design.md D7',
   },
+  // 台账服务端指标（complete-ledger-pipeline tasks 4.4 登记，原名由 add-seat-ledger
+  // task 10 与 tasks 3.6 先行产出）：seat-ledger /metrics 暴露，命名与
+  // services/seat-ledger/src/metrics.ts 的 LEDGER_METRIC_NAMES 一一对应。
+  {
+    name: 'jupiter_ledger_write_success_total',
+    type: 'counter',
+    labels: [],
+    description: '台账 attempts 行成功写入累计（按批行数，含 ingest 路由写入）',
+    source: 'add-seat-ledger task 10；complete-ledger-pipeline tasks 4.4 登记',
+  },
+  {
+    name: 'jupiter_ledger_write_failures_total',
+    type: 'counter',
+    labels: [],
+    description: '台账批量写入失败次数累计（批次重试或其后丢弃）',
+    source: 'add-seat-ledger task 10；complete-ledger-pipeline tasks 4.4 登记',
+  },
+  {
+    name: 'jupiter_ledger_write_dropped_total',
+    type: 'counter',
+    labels: [],
+    description: '台账事件丢弃累计（队列溢出或重试预算耗尽）',
+    source: 'add-seat-ledger task 10；complete-ledger-pipeline tasks 4.4 登记',
+  },
+  {
+    name: 'jupiter_ledger_hung_attempts',
+    type: 'gauge',
+    labels: [],
+    description: '最近一次悬挂扫描发现的悬挂尝试数（快照值，非累计）',
+    source: 'add-seat-ledger task 10；complete-ledger-pipeline tasks 4.4 登记',
+  },
+  {
+    name: 'jupiter_ledger_query_duration_ms',
+    type: 'histogram',
+    labels: ['route'],
+    description: '台账查询路由处理时长',
+    source: 'add-seat-ledger task 10；complete-ledger-pipeline tasks 4.4 登记',
+  },
+  {
+    name: 'jupiter_ledger_reconciliation_diffs_total',
+    type: 'counter',
+    labels: ['report_type'],
+    description: '对账报告非零差额行数累计（按报告类型）',
+    source: 'add-seat-ledger Task 12；complete-ledger-pipeline tasks 4.4 登记',
+  },
+  {
+    name: 'jupiter_ledger_retention_deleted_total',
+    type: 'counter',
+    labels: ['table'],
+    description: '保留期清理删除行数累计（按表；dry-run 只统计不进本计数）',
+    source: 'complete-ledger-pipeline tasks 3.6/4.4',
+  },
+  // 台账 HTTP writer 指标（complete-ledger-pipeline tasks 2.6/4.4）：生产端
+  // assistant-adapter 与 agy-shell 各自指标面暴露的队列/丢弃/死信/发送/关停面，
+  // 数据源是 shared/ledger-client LedgerEventWriter 的 WriterCounters 与 pending。
+  {
+    name: 'jupiter_ledger_writer_pending',
+    type: 'gauge',
+    labels: [],
+    description: '台账 HTTP writer 队列待发送事件数（生产端进程内快照）',
+    source: 'complete-ledger-pipeline tasks 2.6/4.4（design.md D5 待发量观测）',
+  },
+  {
+    name: 'jupiter_ledger_writer_dropped_total',
+    type: 'counter',
+    labels: [],
+    description: '台账 HTTP writer 丢弃事件累计（队列溢出或重试预算耗尽被牺牲）',
+    source: 'complete-ledger-pipeline tasks 2.6/4.4',
+  },
+  {
+    name: 'jupiter_ledger_writer_dead_letter_total',
+    type: 'counter',
+    labels: [],
+    description: '台账 HTTP writer 死信累计（入队前校验失败被隔离的坏记录）',
+    source: 'complete-ledger-pipeline tasks 2.6/4.4',
+  },
+  {
+    name: 'jupiter_ledger_writer_send_failures_total',
+    type: 'counter',
+    labels: [],
+    description: '台账 HTTP writer 发送失败批次数累计（含退避重试与关停排空失败）',
+    source: 'complete-ledger-pipeline tasks 2.6/4.4',
+  },
+  {
+    name: 'jupiter_ledger_writer_close_remaining_total',
+    type: 'counter',
+    labels: [],
+    description: '台账 HTTP writer 关停排空时限到仍剩余的事件数累计（design.md D5）',
+    source: 'complete-ledger-pipeline tasks 2.6/4.4',
+  },
+  // 台账词表漂移信号（complete-ledger-pipeline tasks 1.1/4.4）：error_class 是
+  // 自由字符串，非空值未命中分类词表时计数，提示词表需增补。
+  {
+    name: 'jupiter_ledger_unclassified_error_class_total',
+    type: 'counter',
+    labels: [],
+    description: '入库终态事件 error_class 非空但未登记分类词表的计数（词表漂移信号）',
+    source: 'complete-ledger-pipeline tasks 1.1/4.4',
+  },
 ];
 
 const registeredMetricNames: ReadonlySet<string> = new Set(METRIC_CATALOG.map((m) => m.name));
