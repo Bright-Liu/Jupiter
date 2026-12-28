@@ -305,6 +305,9 @@ describe('loadConfig: CAPACITY_METRICS_INTERVAL_MS', () => {
         expect(error.message, badValue).not.toContain(badValue);
       }
     }
+  });
+});
+
 describe('loadConfig PAYG（add-payg-fallback-guard tasks 1.7）', () => {
   it('defaults PAYG to disabled gemini-dev with documented timeout/cache defaults', () => {
     const config = loadConfig(VALID_MINIMAL_ENV);
