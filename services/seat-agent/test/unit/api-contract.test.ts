@@ -253,6 +253,50 @@ describe('rounds 路由（POST /v1/identities/:identityId/rounds）', () => {
     }
   });
 
+  test('stream_options（add-anthropic-messages-api tasks 3.4）：include_usage 透传、缺失不产生键、坏类型 400', async () => {
+    const upstream = await startStubUpstream('json');
+    const stub = makeStub('agy-so', 'ready', 0, upstream.port);
+    const server = createServer(new InstanceRegistry([stub]), {});
+    const base = await listen(server);
+    try {
+      // 1) 携带 {include_usage:true}：转发体出现等值 stream_options。
+      const withOption = await fetch(`${base}/v1/identities/agy-so/rounds`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(roundBody({ stream_options: { include_usage: true } })),
+      });
+      expect(withOption.status).toBe(200);
+      expect(JSON.parse(upstream.seen.body)).toEqual({
+        model: 'agy-model',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream_options: { include_usage: true },
+      });
+
+      // 2) 不带 stream_options（回归面）：转发体不出现该键（g 测试已钉，此处再钉一次省读两文件）。
+      const without = await fetch(`${base}/v1/identities/agy-so/rounds`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(roundBody()),
+      });
+      expect(without.status).toBe(200);
+      expect(JSON.parse(upstream.seen.body)).not.toHaveProperty('stream_options');
+
+      // 3) 坏类型：非对象与非布尔 include_usage 均 400 invalid_request。
+      for (const bad of ['yes', { include_usage: 'true' }]) {
+        const res = await fetch(`${base}/v1/identities/agy-so/rounds`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(roundBody({ stream_options: bad })),
+        });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ error: { code: 'invalid_request' } });
+      }
+    } finally {
+      await server.close();
+      await upstream.close();
+    }
+  });
+
   test('在途回合 cancel：透传桩 cancel 路由并回传上游响应；回合结束后注销', async () => {
     const upstream = await startStubUpstream('gated');
     const stub = makeStub('agy-cancel', 'ready', 0, upstream.port);

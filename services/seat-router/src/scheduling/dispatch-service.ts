@@ -108,6 +108,12 @@ export interface DispatchRoundRequest {
   /** OpenAI 流式开关；缺省按非流式。 */
   stream?: boolean;
   /**
+   * OpenAI stream_options 透传（add-anthropic-messages-api tasks 3.4，additive 扩展）：
+   * 仅 Anthropic messages 流式处理器注入 `{includeUsage:true}`，让上游 SSE 发 usage 帧；
+   * chat 处理器不传，请求体与既有字节直通行为完全不变。
+   */
+  streamOptions?: { includeUsage?: boolean };
+  /**
    * 内容回程 sink：上游内容字节在回合进行中经它逐段回传调用方（add-seat-dispatch）。
    * dispatch 仍在回合终态才 resolve；sink 未提供时调度行为与旧版完全一致（无内容回程）。
    */
@@ -326,6 +332,7 @@ export class DispatchService {
       signal: req.signal,
       messages: req.messages,
       stream: req.stream,
+      streamOptions: req.streamOptions,
       sink: req.sink,
     });
     let timedOut = false;

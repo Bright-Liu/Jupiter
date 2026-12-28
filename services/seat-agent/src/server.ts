@@ -102,7 +102,7 @@ export type DrainFn = (opts: DrainOptions, ctx: DrainContext) => Promise<DrainRe
 /** drain 缺省超时（毫秒）；body.timeout_ms 与 opts.drainTimeoutMs 都未给时使用。 */
 const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
 
-/** rounds 请求体（冻结面）：stream 可选，其余必填。 */
+/** rounds 请求体（冻结面）：stream 与 stream_options（tasks 3.4 additive）可选，其余必填。 */
 interface RoundBody {
   correlation_id?: unknown;
   attempt_id?: unknown;
@@ -110,6 +110,8 @@ interface RoundBody {
   model?: unknown;
   messages?: unknown;
   stream?: unknown;
+  /** add-anthropic-messages-api tasks 3.4：可选透传，仅放行 {include_usage?: boolean}。 */
+  stream_options?: unknown;
 }
 
 /** 逐跳头（RFC 9110）：透传上游响应头时剥离，不跨代理传播。 */
@@ -144,6 +146,15 @@ function validateRoundBody(body: RoundBody): string | null {
   }
   if (body.stream !== undefined && typeof body.stream !== 'boolean') {
     return 'stream 需为布尔';
+  }
+  if (body.stream_options !== undefined) {
+    if (typeof body.stream_options !== 'object' || body.stream_options === null) {
+      return 'stream_options 需为对象';
+    }
+    const includeUsage = (body.stream_options as { include_usage?: unknown }).include_usage;
+    if (includeUsage !== undefined && typeof includeUsage !== 'boolean') {
+      return 'stream_options.include_usage 需为布尔';
+    }
   }
   return null;
 }
@@ -369,11 +380,20 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
             'x-jupiter-attempt-id': attemptId,
             'x-agy-session': body.session_key as string,
           },
-          // 转发体剥离关联字段，只剩 OpenAI 面。
+          // 转发体剥离关联字段，只剩 OpenAI 面；stream_options 仅在有该字段时透传
+          // （add-anthropic-messages-api tasks 3.4，agy-shell 已支持 include_usage）。
           body: JSON.stringify({
             model: body.model,
             messages: body.messages,
             ...(body.stream !== undefined ? { stream: body.stream } : {}),
+            ...(body.stream_options !== undefined
+              ? {
+                  stream_options: {
+                    include_usage:
+                      (body.stream_options as { include_usage?: unknown }).include_usage === true,
+                  },
+                }
+              : {}),
           }),
           signal: abort.signal,
         });

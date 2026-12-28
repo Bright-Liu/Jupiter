@@ -8,6 +8,8 @@ import { correlationHook } from './correlation.js';
 import { registerHealthRoutes, type HealthCheckers } from './health/routes.js';
 import { AppError } from './errors.js';
 import { attachRequestObservability, registerMetricsRoute, type ServiceMetrics } from './observability/metrics.js';
+import { anthropicCredentialNormalizer } from './routes/anthropic-messages.js';
+import { anthropicErrorHandler } from './routes/anthropic-errors.js';
 
 /**
  * 统一错误响应体：OpenAI 兼容的 error 对象，含稳定错误码、可读消息与关联 ID。
@@ -70,9 +72,15 @@ export interface InferenceRouteDeps {
    * chat completions 真实分发处理器（routes/chat-dispatch.ts 工厂产物）。
    * 缺省时该路径维持 501 占位——seat-agent 连接配置（SEAT_AGENT_URL/TOKEN）未装配的
    * 部署态按占位运行，回滚开关与灰度顺序都落在装配层（server.ts）。
-   * `/v1/responses`、`/v1/messages` 恒为 501 占位（本 change 不接线）。
+   * `/v1/responses` 恒为 501 占位（add-openai-responses-api 接线）。
    */
   dispatch?: (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply | void>;
+  /**
+   * `/v1/messages` Anthropic 兼容面处理器（routes/anthropic-messages.ts 工厂产物）。
+   * 缺省时与 chat 同语义占位：通过准入后在 Anthropic 作用域内渲染 501 + api_error
+   * （design D1：不另造「messages 永远占位」分支）。
+   */
+  anthropicDispatch?: (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply | void>;
 }
 
 /** 501 占位 handler（brief Task 7 Step 4）：通过完整准入链后明确拒绝，绝不伪造成功。 */
@@ -86,11 +94,21 @@ function placeholderHandler(): () => Promise<never> {
 
 /**
  * 注册推理路由：chat completions 装配了分发处理器时走真实分发，否则 501 占位；
- * 其余两个推理入口恒为占位。租约由生命周期钩子在响应结束时释放（onResponse/onError）。
+ * `/v1/messages` 在 Fastify 封装插件作用域内注册（design D1）：双头归一 + 同一准入链
+ * 作 preHandler，作用域错误处理器换成 Anthropic 信封——只作用于本路由，全局 OpenAI
+ * 信封与 chat 路径零影响；其余入口恒为占位。租约由生命周期钩子在响应结束时释放。
  */
 export function registerInferenceRoutes(app: FastifyInstance, deps: InferenceRouteDeps): void {
   const placeholder = placeholderHandler();
   for (const path of INFERENCE_ROUTE_PATHS) {
+    if (path === '/v1/messages') {
+      const handler = deps.anthropicDispatch ?? placeholder;
+      app.register(async function anthropicMessagesScope(scope) {
+        scope.setErrorHandler(anthropicErrorHandler);
+        scope.post(path, { preHandler: [anthropicCredentialNormalizer, deps.admission] }, handler);
+      });
+      continue;
+    }
     const isChatCompletions = path === '/v1/chat/completions';
     const handler = isChatCompletions && deps.dispatch !== undefined ? deps.dispatch : placeholder;
     app.post(path, { preHandler: deps.admission }, handler);

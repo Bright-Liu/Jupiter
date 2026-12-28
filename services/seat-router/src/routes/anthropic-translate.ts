@@ -276,3 +276,150 @@ export function guardSamplingParams(body: AnthropicMessagesBody): void {
     throw invalidRequest('stop_sequences must be an array of strings');
   }
 }
+
+// ---- D6 响应映射：usage 五字段与非流式 Message 信封 ----
+
+/** Anthropic usage：两个必填数字 + 三个 0/缺失省略的可选键（扩展键为 additive）。 */
+export interface AnthropicUsage {
+  input_tokens: number;
+  output_tokens: number;
+  /** 0 或缺失时省略（D6）。 */
+  cache_read_input_tokens?: number;
+  /** 本面扩展键：agy thinking 口径；0 或缺失时省略。 */
+  thinking_tokens?: number;
+  /** 本面扩展键；缺失时省略，不本地累加伪造。 */
+  total_tokens?: number;
+}
+
+/** 读数值字段：非 number（含缺失）按 undefined。 */
+function numField(source: Record<string, unknown>, key: string): number | undefined {
+  const value = source[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * 上游 OpenAI 面用量 → Anthropic usage（D6 映射表）：
+ * - input_tokens = prompt_tokens - prompt_tokens_details.cached_tokens（缺省按 0，负值截 0）
+ * - cache_read_input_tokens = cached_tokens（0/缺失省略）
+ * - output_tokens = completion_tokens（缺省 0）
+ * - thinking_tokens = completion_tokens_details.reasoning_tokens（0/缺失省略）
+ * - total_tokens = total_tokens（缺失省略，不本地累加伪造）
+ *
+ * 口径近似（design 已写明）：OpenAI 线 prompt_tokens = input + cacheRead + cacheWrite，
+ * cached_tokens 只单列 cacheRead，因此 input_tokens 把 cacheWrite 并入了 input；
+ * agy-shell 未在 OpenAI 面单列 cacheWrite，一期接受该近似。
+ * usage 缺失或非对象：{input_tokens:0, output_tokens:0}——0 的语义是「上游未提供」，
+ * 不用请求字符数或 tokenizer 估算伪造。
+ */
+export function mapOpenAiUsage(usage: unknown): AnthropicUsage {
+  if (typeof usage !== 'object' || usage === null) {
+    return { input_tokens: 0, output_tokens: 0 };
+  }
+  const source = usage as Record<string, unknown>;
+  const promptTokens = numField(source, 'prompt_tokens') ?? 0;
+  const promptDetails =
+    typeof source.prompt_tokens_details === 'object' && source.prompt_tokens_details !== null
+      ? (source.prompt_tokens_details as Record<string, unknown>)
+      : {};
+  const cachedTokens = numField(promptDetails, 'cached_tokens');
+  const completionDetails =
+    typeof source.completion_tokens_details === 'object' && source.completion_tokens_details !== null
+      ? (source.completion_tokens_details as Record<string, unknown>)
+      : {};
+  const reasoningTokens = numField(completionDetails, 'reasoning_tokens');
+  const totalTokens = numField(source, 'total_tokens');
+
+  const inputTokens = Math.max(0, promptTokens - (cachedTokens ?? 0));
+  return {
+    input_tokens: inputTokens,
+    output_tokens: numField(source, 'completion_tokens') ?? 0,
+    ...(cachedTokens !== undefined && cachedTokens > 0 ? { cache_read_input_tokens: cachedTokens } : {}),
+    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { thinking_tokens: reasoningTokens } : {}),
+    ...(totalTokens !== undefined && totalTokens > 0 ? { total_tokens: totalTokens } : {}),
+  };
+}
+
+/** 上游完全没有 usage 对象时的诚实零值（协议要求的 usage 对象仍必须存在）。 */
+export function zeroAnthropicUsage(): AnthropicUsage {
+  return { input_tokens: 0, output_tokens: 0 };
+}
+
+/** OpenAI finish_reason → Anthropic stop_reason（D6 表：未知值防御归 end_turn）。 */
+export function mapStopReason(finishReason: unknown): 'end_turn' | 'max_tokens' {
+  return finishReason === 'length' ? 'max_tokens' : 'end_turn';
+}
+
+/** 非流式 Anthropic Message 信封（键顺序按 design D6 示例，快照钉死）。 */
+export interface AnthropicMessageEnvelope {
+  id: string;
+  type: 'message';
+  role: 'assistant';
+  model: string;
+  content: { type: 'text'; text: string }[];
+  stop_reason: 'end_turn' | 'max_tokens';
+  stop_sequence: null;
+  usage: AnthropicUsage;
+}
+
+/**
+ * 构建 Message 信封：content 恒为单个 text 块（一期只产 text，D5）。
+ * 上游 content 为块数组时取 parts 中 type:'text' 的文本以 \n 拼接（chat contentText 同款）。
+ */
+export function buildMessageEnvelope(input: {
+  id: string;
+  model: string;
+  text: string;
+  finishReason: unknown;
+  usage: AnthropicUsage;
+}): AnthropicMessageEnvelope {
+  return {
+    id: input.id,
+    type: 'message',
+    role: 'assistant',
+    model: input.model,
+    content: [{ type: 'text', text: input.text }],
+    stop_reason: mapStopReason(input.finishReason),
+    stop_sequence: null,
+    usage: input.usage,
+  };
+}
+
+/** 上游非流式 OpenAI completion JSON → {text, finishReason, usage}；结构异常返回 null。 */
+export function parseUpstreamCompletion(payload: string): {
+  text: string;
+  finishReason: unknown;
+  usage: unknown;
+} | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const choices = (parsed as { choices?: unknown }).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return null;
+  const first = choices[0];
+  if (typeof first !== 'object' || first === null) return null;
+  const message = (first as { message?: unknown }).message;
+  let text = '';
+  if (typeof message === 'string') {
+    text = message;
+  } else if (typeof message === 'object' && message !== null) {
+    const content = (message as { content?: unknown }).content;
+    if (typeof content === 'string') {
+      text = content;
+    } else if (Array.isArray(content)) {
+      text = content
+        .filter((part) => typeof part === 'object' && part !== null && (part as { type?: unknown }).type === 'text')
+        .map((part) => (part as { text?: unknown }).text)
+        .filter((value): value is string => typeof value === 'string')
+        .join('\n');
+    }
+  }
+  return {
+    text,
+    finishReason: (first as { finish_reason?: unknown }).finish_reason,
+    usage: (parsed as { usage?: unknown }).usage,
+  };
+}

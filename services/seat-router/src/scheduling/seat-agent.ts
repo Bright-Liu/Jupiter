@@ -39,6 +39,12 @@ export interface SeatDispatchRequest {
   /** OpenAI 流式开关：true 时上游按 SSE 回程；缺省按非流式。 */
   stream?: boolean;
   /**
+   * OpenAI stream_options 透传（add-anthropic-messages-api tasks 3.4，additive 扩展）：
+   * HTTP 客户端在该选项存在时输出 `stream_options:{include_usage}`；缺省不产生该字段，
+   * 既有请求体逐字节不变。
+   */
+  streamOptions?: { includeUsage?: boolean };
+  /**
    * 内容回程 sink：上游响应头与内容字节的唯一出口。真实客户端在收到上游响应头时调
    * onHeaders（恰一次），随后逐段 write、终态时 end；非 2xx 响应不进 sink（走失败
    * 分支，调用方组装结构化错误）。调度侧（DispatchService/FakeSeatAgent）不感知 sink。
