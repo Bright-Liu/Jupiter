@@ -48,6 +48,24 @@ describe('sanitizeShellEnv', () => {
     // 入参不被改动（组装方可以继续持有原始环境做别的用途）。
     expect(input.AGY_STATE_DIR).toBe('/somewhere/state');
   });
+
+  test('a2) LEDGER_* 整体透传到 agy-shell 子进程环境（complete-ledger-pipeline tasks 2.5）', () => {
+    // seat-agent 清单注入的台账上报三键必须原样到达 agy-shell：整体透传语义下
+    // 不剔除、不改写；该断言锁定「未来加白名单时不得误剔 LEDGER_*」。
+    const input: NodeJS.ProcessEnv = {
+      LEDGER_URL: 'http://seat-ledger:3100',
+      LEDGER_WRITER_TOKEN: 'ledger-writer-token',
+      LEDGER_ENABLED: 'true',
+      AGY_STATE_DIR: '/somewhere/state',
+    };
+
+    const cleaned = sanitizeShellEnv(input);
+
+    expect(cleaned.LEDGER_URL).toBe('http://seat-ledger:3100');
+    expect(cleaned.LEDGER_WRITER_TOKEN).toBe('ledger-writer-token');
+    expect(cleaned.LEDGER_ENABLED).toBe('true');
+    expect(Object.keys(cleaned)).not.toContain('AGY_STATE_DIR');
+  });
 });
 
 describe('spawnShellProcess 的 verify 接入', () => {
