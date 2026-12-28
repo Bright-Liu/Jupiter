@@ -64,8 +64,9 @@ export const PAYG_POLICY_ID_PATTERN = /^pol-[a-z0-9-]{1,60}$/;
 export const PAYG_ATTEMPT_ID_PATTERN =
   /^att_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-payg)?$/;
 
-/** 告警去重键的 level 取值：一期只有 near_limit（hard_stop 走指标与告警事件，不经此键）。 */
-export const PAYG_ALERT_LEVEL = 'near_limit';
+/** 告警去重键的 level 取值：near_limit=近限阈值首次触发；hard_stop=预算硬停拒绝（4.4 事件去重）。 */
+export const PAYG_ALERT_LEVELS = ['near_limit', 'hard_stop'] as const;
+export type PaygAlertLevel = (typeof PAYG_ALERT_LEVELS)[number];
 
 /** 预算拒绝原因（design 6.2 步骤 2 的三个 reason，有界集）。 */
 export const PAYG_DENY_REASONS = ['day_tokens', 'month_tokens', 'requests'] as const;
@@ -155,21 +156,23 @@ export function paygMonthWindow(nowMs: number): { readonly windowKey: string; re
  * 预留脚本（design 6.2 步骤 1-4 的原子形态；决策表见 decideReserve）。
  *
  * KEYS[1]=日窗口 hash  KEYS[2]=月窗口 hash  KEYS[3]=预留去重键
- * KEYS[4]=日告警去重键  KEYS[5]=月告警去重键
+ * KEYS[4]=日 near_limit 去重键  KEYS[5]=月 near_limit 去重键
+ * KEYS[6]=日 hard_stop 去重键  KEYS[7]=月 hard_stop 去重键（tasks 4.4：硬停事件也每窗口一次）
  * ARGV[1]=estTokens  ARGV[2]=dayTokenLimit  ARGV[3]=monthTokenLimit  ARGV[4]=dayRequestLimit
  * ARGV[5]=alertThresholdPct  ARGV[6]=reserveTtlMs  ARGV[7]=dayTtlSeconds  ARGV[8]=monthTtlSeconds
  * ARGV[9]=alertDayTtlSeconds  ARGV[10]=alertMonthTtlSeconds  ARGV[11]=reserveValueJson
  * 上限哨兵：-1=不限制（schema 可 null 的两个维度用）；0=拒绝全部。
- * 返回 {granted, reasonCode, alertDay, alertMonth, reentry}：
+ * 返回 {granted, reasonCode, alertDay, alertMonth, reentry, hardDay, hardMonth}：
  *   granted 1=成功（含幂等重入）0=拒绝；reasonCode 0=无 1=day_tokens 2=month_tokens 3=requests；
- *   alert*=1 表示本窗口首次触发 near_limit；reentry=1 表示幂等重入（未重复计数）。
+ *   alert*=1 表示本窗口首次触发 near_limit；reentry=1 表示幂等重入（未重复计数）；
+ *   hard*=1 表示本窗口首次预算硬停（仅 day/month token 两类拒绝；请求上限拒绝不产硬停事件）。
  */
 export const PAYG_RESERVE_SCRIPT = `-- PAYG 预算原子预留（add-payg-fallback-guard design 6.2 步骤 1-4）。
 local reserveKey = KEYS[3]
 
 -- 步骤 1：预留键已存在 → 幂等成功（重入不重复计数，不重复告警）。
 if redis.call('EXISTS', reserveKey) == 1 then
-  return {1, 0, 0, 0, 1}
+  return {1, 0, 0, 0, 1, 0, 0}
 end
 
 local est = tonumber(ARGV[1])
@@ -179,6 +182,7 @@ local requestLimit = tonumber(ARGV[4])
 local thresholdPct = tonumber(ARGV[5])
 
 -- 步骤 2：读两窗口现值，任一维度超上限 → 拒绝且不写任何计数（决策顺序=reasonCode）。
+-- 硬停拒绝分支同时 SET NX 写 hard_stop 去重键（TTL 到窗口结束），首次拒绝返回 hard*=1。
 local dayUsed = tonumber(redis.call('HGET', KEYS[1], 'used_tokens')) or 0
 local dayReserved = tonumber(redis.call('HGET', KEYS[1], 'reserved_tokens')) or 0
 local dayRequests = tonumber(redis.call('HGET', KEYS[1], 'requests')) or 0
@@ -186,13 +190,21 @@ local monthUsed = tonumber(redis.call('HGET', KEYS[2], 'used_tokens')) or 0
 local monthReserved = tonumber(redis.call('HGET', KEYS[2], 'reserved_tokens')) or 0
 
 if dayLimit ~= -1 and (dayLimit == 0 or dayUsed + dayReserved + est > dayLimit) then
-  return {0, 1, 0, 0, 0}
+  local hardDay = 0
+  if redis.call('SET', KEYS[6], '1', 'EX', ARGV[9], 'NX') then
+    hardDay = 1
+  end
+  return {0, 1, 0, 0, 0, hardDay, 0}
 end
 if monthLimit ~= -1 and (monthLimit == 0 or monthUsed + monthReserved + est > monthLimit) then
-  return {0, 2, 0, 0, 0}
+  local hardMonth = 0
+  if redis.call('SET', KEYS[7], '1', 'EX', ARGV[10], 'NX') then
+    hardMonth = 1
+  end
+  return {0, 2, 0, 0, 0, 0, hardMonth}
 end
 if requestLimit ~= -1 and (requestLimit == 0 or dayRequests + 1 > requestLimit) then
-  return {0, 3, 0, 0, 0}
+  return {0, 3, 0, 0, 0, 0, 0}
 end
 
 -- 步骤 3：通过 → 两窗口 HINCRBY reserved_tokens/requests，写预留去重键（带 TTL），续两窗口 TTL。
@@ -217,7 +229,7 @@ if monthLimit > 0 and (monthUsed + monthReserved + est) * 100 >= monthLimit * th
     alertMonth = 1
   end
 end
-return {1, 0, alertDay, alertMonth, 0}
+return {1, 0, alertDay, alertMonth, 0, 0, 0}
 `;
 
 /**
@@ -261,7 +273,7 @@ return {1}
 
 /** 注册了 PAYG Lua 命令的 Redis 客户端形态（ioredis defineCommand 先例见 shared/admission）。 */
 export interface PaygBudgetRedis extends Redis {
-  /** 预留脚本；调用形态 paygReserve(k1..k5, argv1..argv11)，返回 {granted, reason, alertDay, alertMonth, reentry}。 */
+  /** 预留脚本；调用形态 paygReserve(k1..k7, argv1..argv11)，返回 {granted, reason, alertDay, alertMonth, reentry, hardDay, hardMonth}。 */
   paygReserve(...args: (string | number)[]): Promise<number[]>;
   /** 结算脚本；调用形态 paygSettle(k1..k3, argv1..argv4)，返回 {applied}。 */
   paygSettle(...args: (string | number)[]): Promise<number[]>;
@@ -273,7 +285,7 @@ const SCRIPT_REGISTERED = new WeakSet<object>();
 /** 在注入客户端上注册 PAYG Lua 命令（幂等）；返回带类型签名的同一客户端。 */
 export function registerPaygBudgetScripts(redis: Redis): PaygBudgetRedis {
   if (!SCRIPT_REGISTERED.has(redis)) {
-    redis.defineCommand('paygReserve', { numberOfKeys: 5, lua: PAYG_RESERVE_SCRIPT });
+    redis.defineCommand('paygReserve', { numberOfKeys: 7, lua: PAYG_RESERVE_SCRIPT });
     redis.defineCommand('paygSettle', { numberOfKeys: 3, lua: PAYG_SETTLE_SCRIPT });
     SCRIPT_REGISTERED.add(redis);
   }
@@ -292,7 +304,7 @@ export interface ReserveInput extends ReserveLimits {
   readonly nowMs?: number;
 }
 
-/** 预留结果：成功（含幂等重入标记与首次近限窗口）或带原因拒绝。 */
+/** 预留结果：成功（含幂等重入标记与首次近限窗口）或带原因拒绝（含首次硬停窗口）。 */
 export type ReserveOutcome =
   | {
       readonly granted: true;
@@ -301,7 +313,15 @@ export type ReserveOutcome =
       /** 本次首次跨过阈值的窗口（触发方据此外发 near_limit 告警；去重已由脚本 SET NX 完成）。 */
       readonly nearLimit: readonly ('day' | 'month')[];
     }
-  | { readonly granted: false; readonly reason: PaygDenyReason };
+  | {
+      readonly granted: false;
+      readonly reason: PaygDenyReason;
+      /**
+       * 本次首次预算硬停的窗口（tasks 4.4：触发方据此写 hard_stop 告警事件，去重已由
+       * 脚本 SET NX 完成）；仅 day/month token 两类拒绝会产生，请求上限拒绝恒空。
+       */
+      readonly hardStop: readonly ('day' | 'month')[];
+    };
 
 /** 结算输入：reservedTokens 必须与预留时传入的 estTokens 同值（幂等与钳制都依赖它）。 */
 export interface SettleInput {
@@ -414,9 +434,9 @@ export class BudgetStore {
     return `${PAYG_KEY_PREFIX}reserve:${attemptId}`;
   }
 
-  private alertKey(policyId: string, period: 'day' | 'month', windowSegment: string): string {
+  private alertKey(policyId: string, period: 'day' | 'month', windowSegment: string, level: PaygAlertLevel): string {
     assertPolicyId(policyId);
-    return `${PAYG_KEY_PREFIX}alert:${policyId}:${period}:${windowSegment}:${PAYG_ALERT_LEVEL}`;
+    return `${PAYG_KEY_PREFIX}alert:${policyId}:${period}:${windowSegment}:${level}`;
   }
 
   // ---- 预留 / 结算（design 6.2） ----
@@ -452,8 +472,10 @@ export class BudgetStore {
       dayK,
       monthK,
       reserveK,
-      this.alertKey(input.policyId, 'day', day.windowKey),
-      this.alertKey(input.policyId, 'month', month.windowKey),
+      this.alertKey(input.policyId, 'day', day.windowKey, 'near_limit'),
+      this.alertKey(input.policyId, 'month', month.windowKey, 'near_limit'),
+      this.alertKey(input.policyId, 'day', day.windowKey, 'hard_stop'),
+      this.alertKey(input.policyId, 'month', month.windowKey, 'hard_stop'),
       input.estTokens,
       input.dayTokenLimit,
       input.monthTokenLimit ?? -1,
@@ -474,7 +496,10 @@ export class BudgetStore {
       if (reason === undefined) {
         throw new Error(`payg reserve script returned unknown deny reason code '${String(result[1])}'`);
       }
-      return { granted: false, reason };
+      const hardStop: ('day' | 'month')[] = [];
+      if (result[5] === 1) hardStop.push('day');
+      if (result[6] === 1) hardStop.push('month');
+      return { granted: false, reason, hardStop };
     }
     const nearLimit: ('day' | 'month')[] = [];
     if (result[2] === 1) nearLimit.push('day');

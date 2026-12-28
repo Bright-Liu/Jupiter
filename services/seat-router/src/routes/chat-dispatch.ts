@@ -2,6 +2,8 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { OutgoingHttpHeaders } from 'node:http';
 import { randomUUID } from 'node:crypto';
 
+import type { CallerRecord } from '@jupiter/admission';
+
 import { AppError } from '../errors.js';
 import { resolveSessionKey } from '../scheduling/session-resolver.js';
 import { SchedulingUnavailableError } from '../scheduling/scheduling-errors.js';
@@ -18,6 +20,13 @@ import {
   type UpstreamFaultDisposition,
 } from '../scheduling/dispatch-service.js';
 import type { RoundContentHeaders, RoundContentSink } from '../scheduling/seat-agent.js';
+import type {
+  FallbackCallerGrant,
+  FallbackGenerationParams,
+  FallbackOrchestratorInput,
+  FallbackRunResult,
+} from '../payg/fallback-orchestrator.js';
+import type { PaygTriggerClass } from '../payg/grant-evaluation.js';
 
 /**
  * `/v1/chat/completions` 真实分发处理器（add-seat-dispatch tasks.md 2.1）。
@@ -40,6 +49,13 @@ import type { RoundContentHeaders, RoundContentSink } from '../scheduling/seat-a
  * 回程头关联：correlationHook 已写入 x-request-id / x-oneapi-request-id（reply.header），
  * sink 写响应头时经 getHeaders() 一并下发（specs/seat-dispatch 关联标识要求）。
  * 未开始 sink 的错误路径走 Fastify 正常错误响应，关联头由错误处理器保持。
+ *
+ * PAYG 兜底接线（add-payg-fallback-guard tasks 3.6，design 5.1/5.2）：deps.fallback
+ * 已装配时，三处失败现场（SchedulingUnavailableError 且流未开始且未取消、timeout 且
+ * 流未开始、upstream_error 429/403 且流未开始）在既有错误映射之前调用编排器一次；
+ * handled=true 表示响应已被编排器经同一 sink 写出（200 JSON/SSE 或流中截断），直接
+ * 收尾返回。declined/未装配/其余分支保持既有终态映射逐字不变——默认部署（PAYG 关闭）
+ * 不装配编排器，本处理器行为与接线前逐字节一致。
  */
 
 /** chat completions 请求体的本处理器读取面（其余字段原样透传，不在路由层展开）。 */
@@ -47,6 +63,12 @@ interface ChatCompletionsBody {
   model?: unknown;
   messages?: unknown;
   stream?: unknown;
+  /** PAYG 兜底生成参数白名单（design 5.4 四项 + tools），形态合法才进编排器。 */
+  temperature?: unknown;
+  max_tokens?: unknown;
+  top_p?: unknown;
+  stop?: unknown;
+  tools?: unknown;
 }
 
 /** 派发处理器依赖的调度最小结构面（DispatchService 结构性满足；测试注入桩同构）。 */
@@ -54,11 +76,25 @@ export interface ChatDispatchPort {
   dispatchRound(req: DispatchRoundRequest): Promise<DispatchOutcome>;
 }
 
-/** 派发处理器依赖：调度端口与本地回合超时。 */
+/**
+ * PAYG 兜底端口（add-payg-fallback-guard tasks 3.6）：FallbackOrchestrator 结构性满足。
+ * input 类型直接取自编排器（类型面单向依赖：编排器不 import 本文件，无类型循环）；
+ * deps.fallback 缺省时兜底分支整体不进，既有错误映射逐字不变（默认零付费流量红线）。
+ */
+export interface ChatFallbackPort {
+  run(input: FallbackOrchestratorInput): Promise<FallbackRunResult>;
+}
+
+/** 派发处理器依赖：调度端口、本地回合超时与可选 PAYG 兜底端口。 */
 export interface ChatDispatchDeps {
   dispatch: ChatDispatchPort;
   /** 本地回合超时（毫秒）；超时路径 cancel agent 并按 504 收尾。 */
   roundTimeoutMs: number;
+  /**
+   * PAYG 兜底编排器（add-payg-fallback-guard）；缺省（未启用 PAYG 或未装配）时
+   * 派发失败保持既有终态映射，绝不触发付费调用。
+   */
+  fallback?: ChatFallbackPort;
 }
 
 /** 响应体内容守卫：messages 必须是非空数组（明显垃圾不进调度与上游，400 拒绝）。 */
@@ -163,7 +199,63 @@ export class ReplyContentSink implements RoundContentSink {
   }
 }
 
-/** 创建 chat completions 处理器（真实分发版）。 */
+/**
+ * PAYG 兜底生成参数白名单提取（design 5.4：temperature/max_tokens/top_p/stop 四项 +
+ * tools）。形态合法才带上（非法或缺省即丢弃，交给 Gemini 侧缺省值），其余请求体
+ * 字段一律不进编排器，绝不透传未知参数到付费上游产生意外计费特性。
+ */
+export function extractFallbackGeneration(body: ChatCompletionsBody): FallbackGenerationParams {
+  const generation: FallbackGenerationParams = {};
+  if (typeof body.temperature === 'number' && Number.isFinite(body.temperature)) {
+    generation.temperature = body.temperature;
+  }
+  if (typeof body.max_tokens === 'number' && Number.isInteger(body.max_tokens) && body.max_tokens > 0) {
+    generation.maxTokens = body.max_tokens;
+  }
+  if (typeof body.top_p === 'number' && Number.isFinite(body.top_p)) {
+    generation.topP = body.top_p;
+  }
+  if (typeof body.stop === 'string' && body.stop.length > 0) {
+    generation.stop = body.stop;
+  } else if (Array.isArray(body.stop)) {
+    const stops = body.stop.filter((item): item is string => typeof item === 'string' && item.length > 0);
+    if (stops.length > 0) generation.stop = stops;
+  }
+  if (Array.isArray(body.tools) && body.tools.length > 0) {
+    generation.tools = body.tools;
+  }
+  return generation;
+}
+
+/**
+ * 从准入 caller 记录读取兜底授权三字段（add-payg-fallback-guard tasks 3.6）。
+ *
+ * seat-router CallerRepository 返回的行带 fallback_enabled/allowed_fallback_families/
+ * fallback_policy_id（迁移 20261228000004）；shared/admission 的 CallerRecord 类型面
+ * 尚未包含这三列（跨包类型收敛归台账/准入波次），这里按自有属性防御读取：
+ * 字段缺失/形态不符一律按「未授权」缺省（fail closed），宁可少兜底不可误兜底。
+ */
+export function readFallbackGrant(caller: CallerRecord): FallbackCallerGrant {
+  const extended = caller as CallerRecord & {
+    fallbackEnabled?: unknown;
+    allowedFallbackFamilies?: unknown;
+    fallbackPolicyId?: unknown;
+  };
+  return {
+    fallbackEnabled: extended.fallbackEnabled === true,
+    allowedFallbackFamilies: Array.isArray(extended.allowedFallbackFamilies)
+      ? extended.allowedFallbackFamilies.filter((item): item is string => typeof item === 'string')
+      : [],
+    fallbackPolicyId:
+      typeof extended.fallbackPolicyId === 'string' && extended.fallbackPolicyId.length > 0
+        ? extended.fallbackPolicyId
+        : null,
+  };
+}
+
+/**
+ * 创建 chat completions 处理器（真实分发版）。
+ */
 export function createChatCompletionsHandler(
   deps: ChatDispatchDeps
 ): (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply | void> {
@@ -198,6 +290,31 @@ export function createChatCompletionsHandler(
     request.raw.on('error', abort);
 
     const sink = new ReplyContentSink(reply);
+    // PAYG 兜底（add-payg-fallback-guard tasks 3.6）：每次 handler 调用最多触发一次
+    // （局部布尔防重入，design 5.3）；三处触发点见下——其余分支（completed/cancelled、
+    // 400 透传、其他 upstream 状态码、headersSent 之后）绝不触发。
+    let fallbackAttempted = false;
+    const tryFallback = async (triggerClass: PaygTriggerClass): Promise<boolean> => {
+      if (deps.fallback === undefined || fallbackAttempted || sink.headersSent) return false;
+      fallbackAttempted = true;
+      const result = await deps.fallback.run({
+        callerId: caller.callerId,
+        ...(request.admittedModel !== undefined ? { admittedModel: request.admittedModel } : {}),
+        grant: readFallbackGrant(caller),
+        model,
+        triggerClass,
+        correlationId,
+        attemptId,
+        messages,
+        stream,
+        generation: extractFallbackGeneration(body),
+        signal: controller.signal,
+        sink,
+      });
+      return result.handled;
+    };
+
+    const attemptId = `att_${randomUUID()}`;
     let outcome: DispatchOutcome;
     try {
       outcome = await deps.dispatch.dispatchRound({
@@ -205,7 +322,7 @@ export function createChatCompletionsHandler(
         model,
         correlationId,
         session,
-        attemptId: `att_${randomUUID()}`,
+        attemptId,
         signal: controller.signal,
         timeoutMs: deps.roundTimeoutMs,
         messages,
@@ -214,6 +331,11 @@ export function createChatCompletionsHandler(
       });
     } catch (error) {
       if (error instanceof SchedulingUnavailableError) {
+        // 触发点 1（pool_exhausted）：无候选/全占用/熔断的 503 现场；流已开始或客户端
+        // 已取消不触发（design 5.1）。handled=false 保持既有 503 映射逐字不变。
+        if (!controller.signal.aborted && (await tryFallback('pool_exhausted'))) {
+          return reply;
+        }
         throw new AppError('no available seat identity for this model', {
           code: 'model_dispatch_unavailable',
           retryAfter: error.retryAfterSeconds,
@@ -250,6 +372,10 @@ export function createChatCompletionsHandler(
         sink.end();
         return reply;
       }
+      // 触发点 2（upstream_timeout）：本地/上游超时的 504 现场且流未开始。
+      if (await tryFallback('upstream_timeout')) {
+        return reply;
+      }
       throw new AppError('model dispatch round timed out', { code: 'model_dispatch_timeout' });
     }
     if (outcome.status === 'upstream_error') {
@@ -258,11 +384,19 @@ export function createChatCompletionsHandler(
         return reply;
       }
       // seat-agent 400 是调用方输入问题（校验在 seat-agent 侧），透传 400 语义。
+      // 400 不触发兜底（换付费上游同样会被拒且放大成本，design 5.1）。
       if (outcome.httpStatus === 400) {
         throw new AppError('upstream rejected the request payload', {
           code: 'invalid_request',
           statusCode: 400,
         });
+      }
+      // 触发点 3（upstream_429 / upstream_403）：身份级限流/条款拒绝且流未开始；
+      // 其余状态码（5xx 等）不是兜底触发类别，绝不进入编排器。
+      if (outcome.httpStatus === 429 || outcome.httpStatus === 403) {
+        if (await tryFallback(outcome.httpStatus === 429 ? 'upstream_429' : 'upstream_403')) {
+          return reply;
+        }
       }
       throw new AppError('model dispatch upstream error', { code: 'model_dispatch_upstream_error' });
     }

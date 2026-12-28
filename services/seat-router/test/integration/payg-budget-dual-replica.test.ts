@@ -145,7 +145,8 @@ describeRedis('PAYG 预算存储（真实 Redis：Lua 原子性/幂等/TTL）', 
     await storeA.reserve(base);
     await storeA.settle({ policyId: 'pol-relife', attemptId: attemptId(3), reservedTokens: 50, usedTokens: 40 });
     // 结算释放预留键后，同 attemptId 的再次预留是新一次调用（计数重新走一遍）。
-    await expect(storeA.reserve(base)).resolves.toEqual({ granted: true, reentry: false, nearLimit: [] });
+    // nearLimit=['day']：结算后 used=40，本预留 est=50，40+50=90 ≥ 80%×100 日阈值。
+    await expect(storeA.reserve(base)).resolves.toEqual({ granted: true, reentry: false, nearLimit: ['day'] });
     const snapshot = await storeA.getSnapshot('pol-relife');
     expect(snapshot.day).toMatchObject({ usedTokens: 40, reservedTokens: 50, requests: 2 });
   });
@@ -160,7 +161,7 @@ describeRedis('PAYG 预算存储（真实 Redis：Lua 原子性/幂等/TTL）', 
       dayRequestLimit: 10,
       alertThresholdPct: 80,
     });
-    expect(outcome).toEqual({ granted: false, reason: 'day_tokens' });
+    expect(outcome).toEqual({ granted: false, reason: 'day_tokens', hardStop: ['day'] });
     const snapshot = await storeA.getSnapshot('pol-daydeny');
     expect(snapshot.day).toMatchObject({ usedTokens: 0, reservedTokens: 0, requests: 0 });
     expect(snapshot.month).toMatchObject({ usedTokens: 0, reservedTokens: 0, requests: 0 });
@@ -176,7 +177,7 @@ describeRedis('PAYG 预算存储（真实 Redis：Lua 原子性/幂等/TTL）', 
       dayRequestLimit: null,
       alertThresholdPct: 80,
     });
-    expect(outcome).toEqual({ granted: false, reason: 'day_tokens' });
+    expect(outcome).toEqual({ granted: false, reason: 'day_tokens', hardStop: ['day'] });
   });
 
   it('月上限拒绝：日上限宽、月上限窄 → month_tokens', async () => {
@@ -189,7 +190,7 @@ describeRedis('PAYG 预算存储（真实 Redis：Lua 原子性/幂等/TTL）', 
       dayRequestLimit: 10,
       alertThresholdPct: 80,
     });
-    expect(outcome).toEqual({ granted: false, reason: 'month_tokens' });
+    expect(outcome).toEqual({ granted: false, reason: 'month_tokens', hardStop: ['month'] });
     const snapshot = await storeA.getSnapshot('pol-monthdeny');
     expect(snapshot.day).toMatchObject({ reservedTokens: 0, requests: 0 });
   });
@@ -223,7 +224,7 @@ describeRedis('PAYG 预算存储（真实 Redis：Lua 原子性/幂等/TTL）', 
       granted: true,
     });
     const denied = await storeA.reserve({ ...base, attemptId: attemptId(9), estTokens: 10 });
-    expect(denied).toEqual({ granted: false, reason: 'requests' });
+    expect(denied).toEqual({ granted: false, reason: 'requests', hardStop: [] });
   });
 
   it('近限告警：预留后首次跨阈值 → nearLimit=[day]；同窗口第二次跨阈值被 SET NX 去重', async () => {
@@ -266,6 +267,43 @@ describeRedis('PAYG 预算存储（真实 Redis：Lua 原子性/幂等/TTL）', 
       { granted: true }
     >;
     expect(monthAlert.nearLimit).toEqual(['month']);
+  });
+
+  it('硬停告警去重（tasks 4.4）：首次 day_tokens 拒绝 hardStop=[day]；同窗口再拒 hardStop=[]；请求上限拒绝不产硬停', async () => {
+    const base = {
+      policyId: 'pol-hardstop',
+      attemptId: attemptId(13),
+      estTokens: 60,
+      dayTokenLimit: 50,
+      monthTokenLimit: null,
+      dayRequestLimit: null,
+      alertThresholdPct: 80,
+    };
+    // 首次硬停：est 60 > day 50 → day_tokens 且 hardStop 含 day（NX 首胜）。
+    const first = await storeA.reserve(base);
+    expect(first).toEqual({ granted: false, reason: 'day_tokens', hardStop: ['day'] });
+    const snapshot = await storeA.getSnapshot('pol-hardstop');
+    const hardKey = `payg:alert:pol-hardstop:day:${snapshot.day.windowKey}:hard_stop`;
+    expect(await redisA.get(hardKey)).toBe('1');
+    expect(await redisA.ttl(hardKey)).toBeGreaterThan(0);
+
+    // 同窗口第二次拒绝：去重键已在 → hardStop=[]（事件每窗口每级别至多一条）。
+    const second = await storeA.reserve({ ...base, attemptId: attemptId(14) });
+    expect(second).toEqual({ granted: false, reason: 'day_tokens', hardStop: [] });
+
+    // 请求上限拒绝不产硬停（token 预算维度才有硬停事件）。
+    const requestBase = {
+      policyId: 'pol-hardstop-req',
+      attemptId: attemptId(15),
+      estTokens: 1,
+      dayTokenLimit: 10_000,
+      monthTokenLimit: null,
+      dayRequestLimit: 1,
+      alertThresholdPct: 80,
+    };
+    await storeA.reserve(requestBase);
+    const requestDeny = await storeA.reserve({ ...requestBase, attemptId: attemptId(16) });
+    expect(requestDeny).toEqual({ granted: false, reason: 'requests', hardStop: [] });
   });
 
   it('键 TTL：日键 ≤48h、预留键 ≤10 分钟、告警键 ≤窗口剩余（design 6.1）', async () => {

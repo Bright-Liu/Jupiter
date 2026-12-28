@@ -260,10 +260,10 @@ function buildStore(): { store: BudgetStore; fake: FakeBudgetRedis } {
 }
 
 describe('BudgetStore 脚本注册与 KEYS/ARGV 组装', () => {
-  it('构造时经 defineCommand 注册 paygReserve(5 键)/paygSettle(3 键)，脚本正本即导出常量', () => {
+  it('构造时经 defineCommand 注册 paygReserve(7 键)/paygSettle(3 键)，脚本正本即导出常量', () => {
     const { fake } = buildStore();
     expect(fake.definedCommands).toHaveLength(2);
-    expect(fake.definedCommands[0]).toEqual({ name: 'paygReserve', numberOfKeys: 5, lua: PAYG_RESERVE_SCRIPT });
+    expect(fake.definedCommands[0]).toEqual({ name: 'paygReserve', numberOfKeys: 7, lua: PAYG_RESERVE_SCRIPT });
     expect(fake.definedCommands[1]).toEqual({ name: 'paygSettle', numberOfKeys: 3, lua: PAYG_SETTLE_SCRIPT });
   });
 
@@ -274,7 +274,7 @@ describe('BudgetStore 脚本注册与 KEYS/ARGV 组装', () => {
     expect(fake.definedCommands).toHaveLength(2);
   });
 
-  it('reserve 按 design 6.1 组装五键（窗口段=注入时刻的 UTC 日/月）与 11 个 ARGV', async () => {
+  it('reserve 按 design 6.1 组装七键（窗口段=注入时刻的 UTC 日/月）与 11 个 ARGV', async () => {
     const { store, fake } = buildStore();
     const outcome = await store.reserve({
       policyId: POLICY,
@@ -290,13 +290,15 @@ describe('BudgetStore 脚本注册与 KEYS/ARGV 组装', () => {
 
     expect(fake.paygReserveCalls).toHaveLength(1);
     const { keys, argv } = fake.paygReserveCalls[0]!;
-    // KEYS：日窗口、月窗口、预留去重、日告警去重、月告警去重。
+    // KEYS：日窗口、月窗口、预留去重、日/月 near_limit 去重、日/月 hard_stop 去重。
     expect(keys).toEqual([
       `payg:budget:${POLICY}:day:2026-12-28`,
       `payg:budget:${POLICY}:month:2026-12`,
       'payg:reserve:att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff',
       `payg:alert:${POLICY}:day:2026-12-28:near_limit`,
       `payg:alert:${POLICY}:month:2026-12:near_limit`,
+      `payg:alert:${POLICY}:day:2026-12-28:hard_stop`,
+      `payg:alert:${POLICY}:month:2026-12:hard_stop`,
     ]);
     // ARGV：est、日上限、月上限（null→-1 哨兵）、请求上限（null→-1）、阈值、预留 TTL、
     // 两窗口 TTL、两告警去重 TTL（到窗口结束）、预留值 JSON。
@@ -365,12 +367,16 @@ describe('BudgetStore 脚本注册与 KEYS/ARGV 组装', () => {
       alertThresholdPct: 80,
       nowMs: T0,
     };
-    fake.reserveReturn = [0, 1, 0, 0, 0];
-    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'day_tokens' });
-    fake.reserveReturn = [0, 2, 0, 0, 0];
-    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'month_tokens' });
-    fake.reserveReturn = [0, 3, 0, 0, 0];
-    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'requests' });
+    fake.reserveReturn = [0, 1, 0, 0, 0, 0, 0];
+    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'day_tokens', hardStop: [] });
+    fake.reserveReturn = [0, 2, 0, 0, 0, 0, 0];
+    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'month_tokens', hardStop: [] });
+    fake.reserveReturn = [0, 3, 0, 0, 0, 0, 0];
+    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'requests', hardStop: [] });
+    fake.reserveReturn = [0, 1, 0, 0, 0, 1, 0];
+    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'day_tokens', hardStop: ['day'] });
+    fake.reserveReturn = [0, 2, 0, 0, 0, 0, 1];
+    await expect(store.reserve(base)).resolves.toEqual({ granted: false, reason: 'month_tokens', hardStop: ['month'] });
   });
 
   it('脚本返回未知 reasonCode → 抛错（不静默映射成 undefined）', async () => {

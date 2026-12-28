@@ -21,6 +21,10 @@ const VALID_CALLER_BASE = {
   rpmLimit: 600,
   maxConcurrency: 30,
   allowedCidrs: ['10.0.0.0/8'],
+  // 兜底授权三字段为 CallerCreateInput 必填（校验层填默认值的契约，add-payg-fallback-guard）。
+  fallbackEnabled: false,
+  allowedFallbackFamilies: [],
+  fallbackPolicyId: null,
 } as const;
 
 /** SHA-256 hex 哈希在库里是 char(64)，测试用固定 64 位十六进制串即可，不构造真实密钥（生成逻辑属于 Task 3）。 */

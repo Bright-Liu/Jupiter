@@ -52,6 +52,8 @@ import { SchedulingEventRepository } from './scheduling/scheduling-event-reposit
 import { StateReconciler } from './scheduling/state-reconciler.js';
 import { HttpSeatAgent } from './scheduling/seat-agent-http.js';
 import { StickyManager } from './scheduling/sticky-manager.js';
+import { assemblePaygFallback, type PaygFallbackComponents } from './payg/payg-assembly.js';
+import type { FallbackOrchestrator } from './payg/fallback-orchestrator.js';
 
 /**
  * 服务入口：启动即校验配置，缺配置直接拒绝启动（配置错误消息不含任何变量值）。
@@ -105,6 +107,11 @@ export interface ShutdownComponents {
    * clearInterval，避免关停中 tick 撞到已关闭连接池；未装配指标时缺省。
    */
   stopCapacityMetrics?: () => void;
+  /**
+   * PAYG 兜底运行时（add-payg-fallback-guard payg-assembly）：gauge 定时器 + 台账
+   * 客户端/池的 stop() 与两条专用 Redis 连接；未启用 PAYG（默认）时缺省（零装配）。
+   */
+  payg?: PaygFallbackComponents;
   pool: Pool;
   logger: ShutdownLogger;
 }
@@ -115,10 +122,11 @@ export interface ShutdownComponents {
  * 顺序：app.close() → 派发栈后台定时器 clearInterval（对账/心跳/事件清理）→
  * 容量指标周期采集 stop（complete-capacity-runtime D5）→
  * 准入 Redis quit → capacity Redis quit → 派发栈 Redis quit → 后台循环 Redis quit →
- * closeDb(pool)（db/client.ts 现成的池关闭函数：等在途查询结束、关闭全部空闲连接）。
- * app.close() 停收新请求并等在途请求自然完成（在途回合的续期定时器挂在回合终态，
- * 不受后台定时器清理影响）；后台定时器在在途排空后停表，再逐条关 Redis——
- * clearInterval 先于 Redis quit（harden-dispatch-state-machine D2 停机范式）。
+ * PAYG 兜底组件（gauge 定时器/台账客户端停 + 两条 payg Redis quit；置于 capacity
+ * 之后、pool 之前）→ closeDb(pool)（db/client.ts 现成的池关闭函数：等在途查询结束、
+ * 关闭全部空闲连接）。app.close() 停收新请求并等在途请求自然完成（在途回合的续期
+ * 定时器挂在回合终态，不受后台定时器清理影响）；后台定时器在在途排空后停表，再逐条
+ * 关 Redis——clearInterval 先于 Redis quit（harden-dispatch-state-machine D2 停机范式）。
  * 这里不设在途等待上限，兜底交给容器运行时：k8s 默认
  * terminationGracePeriodSeconds=30s，宽限期到点 SIGKILL 强杀。需要更长排空窗口时
  * 在部署清单调大宽限期，不在本服务代码内实现。
@@ -142,6 +150,12 @@ export function createShutdownRunner(components: ShutdownComponents): () => Prom
     }
     if (components.schedulingBackground?.redis !== undefined) {
       await closeRedisGracefully(components.schedulingBackground.redis, components.logger);
+    }
+    if (components.payg !== undefined) {
+      // stop()：清 gauge 定时器 + LedgerClient.close()（尽力 flush 台账队列）+ 台账池 end。
+      await components.payg.stop();
+      await closeRedisGracefully(components.payg.redis, components.logger);
+      await closeRedisGracefully(components.payg.subscriberRedis, components.logger);
     }
     await closeDb(components.pool);
   };
@@ -250,6 +264,12 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
   registerModelsRoutes(app, { callerAuth, rpmLimiter });
   // 通道二派发栈（add-seat-dispatch）：SEAT_AGENT_URL / SEAT_AGENT_SERVICE_TOKEN / POD_ID
   // 三者齐备才装配；任一缺省 `/v1/chat/completions` 维持 501 占位（部署顺序与回滚开关落在装配层）。
+  // PAYG 兜底栈（add-payg-fallback-guard tasks 2.7/3.5）：PAYG_FALLBACK_ENABLED=false
+  //（默认）时零装配；true 时先于派发栈装配，编排器注入 chat handler 的 deps.fallback。
+  let paygFallback: ReturnType<typeof assemblePaygFallback> | undefined;
+  if (config.paygFallbackEnabled) {
+    paygFallback = assemblePaygFallback({ config, pool, logger, registry: metrics.registry });
+  }
   let dispatchHandler: ReturnType<typeof assembleDispatchStack> | undefined;
   let schedulingRedis: ShutdownRedis | undefined;
   let schedulingBackground: SchedulingBackgroundComponents | undefined;
@@ -271,6 +291,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
       roundTimeoutMs: config.dispatchRoundTimeoutMs,
       logger,
       metrics: reliabilityMetrics,
+      paygFallback: paygFallback?.orchestrator,
       reconcile: {
         enabled: config.schedulingReconcileEnabled,
         intervalMs: config.schedulingReconcileIntervalMs,
@@ -314,7 +335,17 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
     capacityRedis,
     schedulingRedis,
     schedulingBackground,
+
     stopCapacityMetrics: capacityRoutesHandle.stopCapacityMetrics,
+    ...(paygFallback !== undefined
+      ? {
+          payg: {
+            stop: paygFallback.stop,
+            redis: paygFallback.redis,
+            subscriberRedis: paygFallback.subscriberRedis,
+          },
+        }
+      : {}),
     pool,
     logger,
   });
@@ -360,6 +391,7 @@ function assembleDispatchStack(deps: {
   eventRetention: { enabled: boolean; days: number; intervalMs: number; batchSize: number };
   /** Responses 兼容丢弃开关（add-openai-responses-api，默认 false 严格）。 */
   responsesCompatDropUnsupported: boolean;
+
   /** 排空候选过滤开关（CAPACITY_DRAIN_GATE_ENABLED）：false 时装配裸 CandidateSelector（D4.5）。 */
   capacityDrainGateEnabled: boolean;
   /**
@@ -367,6 +399,11 @@ function assembleDispatchStack(deps: {
    * 用结构类型而非具体类：装配层只依赖 recordExcluded 一个方法。
    */
   capacityMetrics?: { recordExcluded(count: number): void };
+  /**
+   * PAYG 兜底编排器（add-payg-fallback-guard tasks 3.6）；PAYG 未启用时缺省，
+   * chat handler 的兜底分支整体不进（默认零付费流量红线）。
+   */
+  paygFallback?: FallbackOrchestrator;
 }): {
   chat: InferenceRouteDeps['dispatch'];
   messages: InferenceRouteDeps['anthropicDispatch'];
@@ -532,10 +569,13 @@ function assembleDispatchStack(deps: {
 
   // 同一 DispatchService 三个协议面（add-anthropic-messages-api / add-openai-responses-api D1）：
   // chat 字节直通、messages 转换翻译、responses 无状态子集翻译；准入、租约、粘滞与取消链完全共享。
+  // chat 面额外接 PAYG 兜底编排器（add-payg-fallback-guard）：未装配时 deps.fallback
+  // 缺省，兜底分支整体不进。
   return {
     chat: createChatCompletionsHandler({
       dispatch: dispatchService,
       roundTimeoutMs: deps.roundTimeoutMs,
+      ...(deps.paygFallback !== undefined ? { fallback: deps.paygFallback } : {}),
     }),
     messages: createAnthropicMessagesHandler({
       dispatch: dispatchService,
