@@ -52,6 +52,19 @@ deploy/scripts/buildx-push.sh assistant-adapter
 期望末行输出 `OK <tag>`；缺环境变量、未知服务名都非零退出。
 模板里的 `<GIT_SHA>` 填这次输出的短 sha（用 `git rev-parse --short HEAD` 对齐）。
 
+egress-tunnel 镜像不走上述脚本（buildx-push.sh 只认五个 node 服务，见
+harden-egress-network design D5），独立构建推送：
+
+```bash
+docker buildx build --platform linux/amd64 --push \
+  -t $JUPITER_REGISTRY/$JUPITER_PROJECT/egress-tunnel:<GIT_SHA> deploy/egress-tunnel
+```
+
+构建前把 `deploy/egress-tunnel/Dockerfile` 的 `<ALPINE_320_DIGEST>` 换成核对过的
+alpine:3.20 digest（`docker buildx imagetools inspect alpine:3.20`）。构建后核验：
+`docker run --rm <image> ssh -V` 输出 OpenSSH 客户端版本，容器以 uid 1000 运行；
+推送后按惯例查 Harbor tags/list 确认 tag 存在。
+
 ### 第 1 步：namespace + 配置
 
 1. 替换所有模板里的 `<NAMESPACE>`（见下方替换清单）。
@@ -67,9 +80,14 @@ deploy/scripts/buildx-push.sh assistant-adapter
 5. 服务间令牌一致性：seat-router Secret 的 `SEAT_AGENT_SERVICE_TOKEN` 与
    seat-agent Secret 的 `agent-service-token` 必须同值；不一致时通道二派发
    被 seat-agent 401 拒绝（对外表现为 502 model_dispatch_upstream_error）。
-6. `kubectl apply -f network-policies.yaml`（可与其他文件一起 apply；
-   放行关系与 New API/adapter 的待补规则见文件头注释；seat-router →
-   seat-agent:8790 的放行规则已在模板内）。
+6. `kubectl apply -f network-policies.yaml`（放行关系与 New API/adapter 的
+   待补规则见文件头注释；seat-router → seat-agent:8790 的放行规则已在模板内）。
+   ⚠️ harden-egress-network 起文件含 egress 段（default-deny-egress + 10 条
+   allow）：任一带 egress 规则的策略选中某 Pod，该 Pod 出站立即转白名单制——
+   **必须整套一次性 apply，禁止只挑 DNS 单条**；且 default-deny-egress 要等
+   egress-tunnel 部署冒烟、adapter 切换验证就位后最后 apply。已运行集群的
+   两段式应用顺序见「egress 加固 runbook」节；首次全新部署可整套 apply
+   （allow 集已覆盖全部既有依赖），但同样先过 tasks 2.1 的 CNI/DNS 核对。
 
 `--validate=false` 说明：本目录模板未经 schema 校验器（APIServer dry-run）
 验证过的字段以源码事实核对过；现场 apply 前建议先
@@ -345,8 +363,8 @@ rclone lsf s3:jupiter-identities/
 | 占位符 | 出现文件 | 取什么值、来源 |
 | :--- | :--- | :--- |
 | `<NAMESPACE>` | 全部文件 | k8s 命名空间名，九江现场定（如 `jupiter`） |
-| `<REGISTRY>` / `<PROJECT>` | 五个 workload 文件 | 镜像仓库地址与项目名，与第 0 步 `JUPITER_REGISTRY`/`JUPITER_PROJECT` 一致 |
-| `<GIT_SHA>` | 五个 workload 文件 | 第 0 步构建输出的 HEAD 短 sha |
+| `<REGISTRY>` / `<PROJECT>` | 六个 workload 文件 | 镜像仓库地址与项目名，与第 0 步 `JUPITER_REGISTRY`/`JUPITER_PROJECT` 一致（含 egress-tunnel.yaml） |
+| `<GIT_SHA>` | 六个 workload 文件 | 第 0 步构建输出的 HEAD 短 sha |
 | `<DB_USER>` / `<DB_PASSWORD>` / `<PG_HOST>` / `<PG_PORT>` / `<DB_NAME>` | seat-router.yaml、seat-ledger.yaml、assistant-adapter.yaml | 现场 PG 账号与地址；in-cluster 试点见 `postgres-redis-incluster.yaml` 尾注。adapter 的连接串还必须带 `options` 参数，见「数据库约定」 |
 | `<REDIS_HOST>` / `<REDIS_PORT>` | seat-router.yaml、assistant-adapter.yaml | 现场 Redis 地址 |
 | `<REDIS_PASSWORD>` | postgres-redis-incluster.yaml、seat-router.yaml | Redis 口令；in-cluster 试点时两处必须同值（redis-incluster-secret 与 REDIS_URL 密码段），见第 1 步第 4 项 |
@@ -363,7 +381,11 @@ rclone lsf s3:jupiter-identities/
 | `<STORAGE_CLASS_NAME>` | postgres-redis-incluster.yaml（注释内） | 仅试点：集群存储类；用默认 StorageClass 则不填 |
 | `<GE_PROJECT_ID>` / `<GE_APP_ID>` | assistant-adapter.yaml | GE 项目与引擎 ID，属标识不是凭据；取值来源见 Virgo 号池设计的 GE 准备流程 |
 | `<GE_BEARER_TOKEN>` | assistant-adapter.yaml | GE 上游 Bearer 令牌，约 1 小时过期；续期步骤见「验证状态」节的试点限制；禁止入库 |
-| `<PROXY_USER>` / `<PROXY_PASSWORD>` / `<PROXY_HOST>` / `<PROXY_PORT>` | assistant-adapter.yaml | 出海 HTTP 代理的账号与地址；九江现场复用公司海外 Squid，凭证禁止入库 |
+| `<PROXY_USER>` / `<PROXY_PASSWORD>` / `<PROXY_HOST>` / `<PROXY_PORT>` | assistant-adapter.yaml | 出海 HTTP 代理的账号与地址；九江现场复用公司海外 Squid，凭证禁止入库。adapter 已切换集群内代理（harden-egress-network），本行仅回滚保留，勿删；清理归 tasks 3.6 |
+| `<SSH_PRIVATE_KEY_PLACEHOLDER>` | egress-tunnel.yaml | egress-tunnel SSH 私钥（ed25519，无 passphrase）。`deploy/egress-tunnel/gen-ssh-key.sh` 生成到 0700 临时目录，用 `kubectl create secret generic egress-tunnel-ssh --from-file=ssh-privatekey=<tmpdir>/...` 注入、不落渲染件；私钥严禁入库/入 openspec/入 Virgo/入记忆 |
+| `<SERVER_HOST_KEY_LINE>` | egress-tunnel.yaml | 出海服务器主机公钥 known_hosts 行：经跳转链路 `ssh-keyscan -p 22 43.163.112.48` 或在服务器读 `/etc/ssh/ssh_host_ed25519_key.pub`，指纹经第二通道核对后填入；主机公钥不是机密，可入 ConfigMap |
+| `<SQUID_LOOPBACK_PORT>` | egress-tunnel.yaml | 服务器环回 Squid 免认证端口：草案 1088，tasks 1.2 核对后填实——1087 已对环回免认证则复用 1087（同步改 authorized_keys 受限行 permitopen 与 Deployment args 的 -L 目标端口） |
+| `<ALPINE_320_DIGEST>` | deploy/egress-tunnel/Dockerfile | alpine:3.20 基础镜像 digest（`docker buildx imagetools inspect alpine:3.20` 核对），构建 egress-tunnel 镜像前填入 |
 
 ## 数据库约定
 
@@ -404,10 +426,19 @@ rclone lsf s3:jupiter-identities/
   语义见 postgres-redis-incluster.yaml 注释）。
 - seat-agent：terminationGracePeriodSeconds 360s + preStop 延迟 10s
   （服务侧 SIGTERM 排空未接线，覆盖单回合上限 300s，见 seat-agent.yaml 注释）。
-- 网络：network-policies.yaml 做 default-deny ingress + 按调用关系放行
-  （web-console→router:3000、web-console→ledger:3100、web-console→adapter:3000、
-  router/ledger/migrate→PG:5432、router→redis:6379、router→agent:8790）；
-  只隔离 ingress、不隔离 egress 的原因与 New API 待补规则见该文件头注释。
+- 网络：network-policies.yaml 做 ingress + egress 成套隔离（harden-egress-network
+  收口出站面）。ingress 侧 default-deny 为底按调用关系放行（web-console→
+  router:3000、web-console→ledger:3100、web-console→adapter:3000、
+  router/ledger/migrate→PG:5432、router→redis:6379、router→agent:8790、
+  adapter/seat-agent→egress-tunnel:3128、New API 跨命名空间两条）。egress 侧
+  default-deny-egress 为底按依赖放行：六个工作负载 → 集群 DNS UDP/TCP 53；
+  各服务只到自己依赖（web-console→adapter/router/ledger、router→PG/Redis/
+  agent、ledger/migrate→PG、adapter→PG/Redis/egress-tunnel、seat-agent→
+  egress-tunnel）；egress-tunnel→43.163.112.48/32:22 是唯一公网出口；观察期
+  临时保留 adapter→43.163.112.48/32:1087 直连回滚规则（稳定后删）。PG/Redis
+  主动外发、Harbor（镜像拉取走节点 containerd）、云元数据地址均不放行。原因、
+  对象清单与 apply 顺序见该文件头/尾注释与「egress 加固 runbook」节；
+  egress 方向 CNI 执行性尚未真机验证（见「验证状态」未实测清单）。
 
 真机验证清单（本机无法验证，现场 apply 后逐项确认）：
 
@@ -425,6 +456,119 @@ rclone lsf s3:jupiter-identities/
    无标签临时 Pod 打 seat-router:3000 应不通。
 6. seat-agent 滚动更新：旧 Pod 在 preStop 睡满 10s 后才收 SIGTERM，在跑回合
    不被 360s 宽限之外的路径打断。
+
+## egress 加固 runbook：代理切换、策略应用顺序与 SSH 密钥（harden-egress-network）
+
+本节是 2026-12-28 立项（评审通过）的 harden-egress-network 落地手册。清单与策略
+模板已全部入库（egress-tunnel.yaml、network-policies.yaml egress 段、adapter/
+seat-agent 代理 env 占位），真机 apply 与验证 BLOCKED-ON-现场，需用户批准窗口。
+
+### 出口拓扑与授权
+
+- 拓扑：adapter/seat-agent → `egress-proxy:3128`（ClusterIP，无代理认证）→
+  egress-tunnel Pod（`ssh -N -L`，ServerAlive 30s×3 断线自愈）→ 出海服务器
+  `43.163.112.48:22` → 服务器环回 Squid 免认证端口（草案 1088）→ Google GE 端点。
+- 集群内代理 URL 不含凭证；3128 的授权由 egress-tunnel Pod 的 ingress
+  NetworkPolicy 承担，只放行 assistant-adapter 与 seat-agent 两类 Pod。
+- 集群到公网的唯一显式出口是 egress-tunnel → `43.163.112.48/32` 的 TCP 22；
+  SSH 私钥是集群侧唯一长期凭据，对应公钥在服务器被
+  `restrict,port-forwarding,permitopen` 锁死为只能转发到 Squid 环回端口。
+
+### 首次落地与应用顺序（先 allow 后 deny）
+
+前置核对（tasks 2.1/1.1/1.2，BLOCKED-ON-现场）：CNI 执行 NetworkPolicy（Calico
+已实证 ingress 方向，egress 首验）；DNS 架构（kube-dns podSelector 或 NodeLocal
+ipBlock /32，决定 allow-egress-dns 写法）；Squid 环回端口（1087 复用或新增 1088）。
+
+1. 生成密钥（`deploy/egress-tunnel/gen-ssh-key.sh`）→ 安装服务器受限公钥 →
+   `kubectl create secret generic egress-tunnel-ssh` 注入私钥 → 填
+   `<SERVER_HOST_KEY_LINE>` 建 known_hosts ConfigMap。
+2. 构建/推送 egress-tunnel 镜像（第 0 步独立 buildx 命令）后
+   `kubectl apply -f egress-tunnel.yaml`（此时无任何 egress 策略，不破坏现状）；
+   冒烟见下文「观测面」。
+3. 维护窗口一次性 apply network-policies.yaml 的全部 allow 类 egress 策略与
+   tunnel ingress 策略（**禁止只 apply DNS 单条**——任一 egress 策略选中 Pod
+   即转白名单制）；观察各服务 `/health/ready` 与迁移 Job。
+4. 切换 adapter：apply assistant-adapter.yaml + `kubectl -n <NAMESPACE> rollout
+   restart deploy/assistant-adapter`，通道一真实请求冒烟（烧额度需用户确认）。
+5. 最后 apply `default-deny-egress`，随后按 tasks 2.3 做全量正负向验证。
+6. 任一步出现大面积 503/连接超时，按下文「分级回滚」处理，不继续推进。
+
+### SSH 密钥生成、安装与服务器侧 Squid 端口
+
+- 密钥生成：`deploy/egress-tunnel/gen-ssh-key.sh [输出目录]`，缺省 mktemp 0700
+  临时目录；输出指纹、公钥与 authorized_keys 受限行模板。私钥严禁入库/入
+  openspec/入 Virgo/入记忆；窗口结束 `rm -rf <tmpdir>`，集群 Secret 是唯一私钥副本。
+- 公钥安装（需用户当场批准）：把 `restrict,port-forwarding,permitopen="127.0.0.1:<SQUID_LOOPBACK_PORT>" <公钥>`
+  单行追加到 `/home/ubuntu/.ssh/authorized_keys`（先备份原文件）；authorized_keys
+  即时生效无需 reload。装完验证三条拒绝路径（tasks 1.9）：远程命令被拒、越权
+  `-L` 转发被拒、agent 转发不可用。
+- Squid 环回端口核对（tasks 1.2）：服务器本机
+  `curl -sS -o /dev/null -w '%{http_code}\n' -x http://127.0.0.1:1087 https://www.google.com/generate_204`
+  返回 204/200 → 复用 1087；返回 407 → 新增 1088（草案值）。
+- 新增 1088（需批准，tasks 1.5）：`/etc/squid/conf.d/jupiter-egress-tunnel.conf`
+  内容为 design D1 片段——`http_port 127.0.0.1:1088` + `src 127.0.0.1/32` +
+  继承 1087 管控面的端口白名单（`acl CONNECT method CONNECT`、443/80/8080，
+  端口值以 1.1 核对的现网 ACL 为准）+ `http_access deny !白名单端口` /
+  `deny CONNECT !SSL 端口` 兜底。conf.d include 插入点必须位于主配置末尾
+  `http_access deny` 之前（http_access 首条匹配，插到末尾 deny 之后则段内
+  allow 永不生效）。落盘后 `sudo squid -k parse` → `sudo systemctl reload squid`
+  → `ss -ltnp | grep -E '1087|1088'`（1088 仅 127.0.0.1）→ 正负向 curl：
+  本机 204/200；CONNECT 8443 被拒；非 CONNECT 8081 被拒（两条全拒才算未绕过管控）。
+- 服务器侧回滚：`sudo rm /etc/squid/conf.d/jupiter-egress-tunnel.conf && sudo systemctl reload squid`；
+  删 authorized_keys 受限行即吊销隧道（立即失效）。
+
+### SSH 密钥轮换（双密钥重叠）与紧急吊销（design D3）
+
+1. 生成新密钥对（新文件名，同 gen-ssh-key.sh 流程）。
+2. 追加新公钥行到 authorized_keys（旧行保留）；用新私钥从临时调试 Pod 验证隧道可建。
+3. 更新集群 Secret：`kubectl create secret generic egress-tunnel-ssh --from-file=ssh-privatekey=<新私钥> --dry-run=client -o yaml | kubectl apply -f -`，
+   然后 `kubectl -n <NAMESPACE> rollout restart deploy/egress-tunnel`，等 Ready + 冒烟。
+4. 观察稳定窗口（建议 ≥1 天，由用户定）后，删除服务器旧公钥行与操作员旧私钥。
+5. 轮换窗口异常回滚：把 Secret 数据改回旧私钥（轮换前的 Secret 导出备份存操作员
+   0600 临时文件，窗口结束删除）并 restart；新旧公钥并存期间两条路都可用。
+- 紧急吊销：直接删除服务器 authorized_keys 中受限行（立即失效，无需动集群），
+  随后删除集群 Secret 与 Deployment。
+
+### 分级回滚（design D8）
+
+1. 代理切换回滚（业务层，最快）：`kubectl -n <NAMESPACE> rollout undo
+   deployment/assistant-adapter` 恢复引用 Secret 型 `HTTPS_PROXY` 的旧 Pod 模板；
+   旧 Secret 键未删，且观察期保留了 `allow-adapter-egress-direct-proxy-rollback`
+   放行 `43.163.112.48/32:1087`，通道一恢复直连旧路径。预期 rollout 成功后
+   `/health/ready` 200。
+2. 隧道层回滚：`kubectl -n <NAMESPACE> scale deploy/egress-tunnel --replicas=0`
+   （或删除 Deployment/Service）。adapter 若仍指向 egress-proxy 会立即连接失败，
+   因此必须与第 1 级成对执行。
+3. egress 策略回滚：`kubectl -n <NAMESPACE> delete networkpolicy default-deny-egress`
+   先恢复全出站（其余 allow 策略仍让被选中 Pod 处于白名单模式）。要完全回到
+   「只有 ingress 隔离」的现状，需显式 delete 本 change 新增的全部 11 个策略对象：
+   default-deny-egress、allow-egress-dns、allow-web-console-egress-upstreams、
+   allow-seat-router-egress-deps、allow-seat-ledger-egress-postgres、
+   allow-migrate-egress-postgres、allow-assistant-adapter-egress-deps、
+   allow-adapter-egress-direct-proxy-rollback、allow-seat-agent-egress-proxy、
+   allow-egress-tunnel-to-ssh、allow-authorized-to-egress-proxy。
+   `kubectl apply` 不带 `--prune`，重新 apply 旧版文件不会删除新对象，回滚必须
+   显式 delete。
+4. 服务器侧回滚：删 authorized_keys 受限行；若新增了 1088 段按上文删除并 reload；
+   `jupiter-egress` Squid 账号在本 change 中不动。
+
+### 观测面（本 change 不建监控栈）
+
+- 隧道日志：`kubectl -n <NAMESPACE> logs deploy/egress-tunnel`——启动行
+  `egress-tunnel starting upstream=... forward=...`、`Authenticated to 43.163.112.48`、
+  退出标记行 `egress-tunnel ssh exited code=<n> at=<utc>`；`Timeout, server not
+  responding` 即心跳超时退出。
+- 健康面：tcpSocket 探针 + Pod Ready + Deployment availableReplicas；断连时
+  RESTARTS 增加、readiness 失败期间 EndpointSlice 无端点。
+- 请求审计：adapter 既有访问日志（correlationId）+ 出海服务器 Squid
+  `/var/log/moldex-proxy/http-access.log`（环回免认证模式下隧道流量来源是
+  `127.0.0.1`、用户字段 `-`，按目标域名（仅 GE 域名）+ 时间窗识别；如启用
+  `egress-tunnel-access.log` 专用日志则以常量标签 `jupiter-egress-tunnel` 归因）。
+- 不部署 Prometheus/Grafana/采集器（归 add-observability-stack）；未来可消费
+  kube-state-metrics 的 `kube_pod_container_status_restarts_total`。
+- 观察期清理（tasks 3.6，另需批准）：隧道稳定 ≥1 天后删
+  `allow-adapter-egress-direct-proxy-rollback` 与旧 Secret 键集群实值。
 
 ## 验证状态（如实标注，未实测不得冒充已验证）
 
@@ -510,8 +654,12 @@ rclone lsf s3:jupiter-identities/
    `kubectl -n jupiter rollout restart deploy/assistant-adapter`（期望
    输出 `deployment.apps/assistant-adapter restarted`）。只 apply 不
    restart 时 Pod 仍在用旧令牌，因为 Deployment 不随 Secret 变更滚动。
-2. 代理凭证以 Basic 认证内嵌在 `HTTPS_PROXY`，公网段是明文传输。
-   转长跑前改成集群内 SSH 隧道。
+2. 代理凭证以 Basic 认证内嵌在 `HTTPS_PROXY`，公网段是明文传输。处置状态
+   （harden-egress-network，2026-12-28 立项评审通过）：集群内 SSH 隧道方案的
+   清单与策略模板已入库（egress-tunnel.yaml、network-policies.yaml egress 段、
+   adapter/seat-agent 代理 env 占位，本仓不含任何私钥与代理密码实值）；真机
+   apply 与验证 BLOCKED-ON-现场（tasks 2.x/3.x/4.x）。apply 之前本风险仍在，
+   切换、回滚与密钥步骤见「egress 加固 runbook」节。
 3. 本轮接法是 New API 直连 adapter，不经 seat-router。seat-router 的
    限额与审计不覆盖这部分流量，准入由 adapter 用同一套 control-plane
    数据自行完成。派发接线归 seat-router 后恢复统一入口。
@@ -542,14 +690,24 @@ rclone lsf s3:jupiter-identities/
    （2026-12-28 渠道操作请求完成准入，见 e6-verification.md 8.1 半项节）；
    →adapter 方向的规则已按真实 Pod 标签配置，netpol 生效后待下一次通道一
    真实请求覆盖。
+8. harden-egress-network 全部真机项未实测（模板 2026-12-28 落地，本机已过
+   yamllint 级语法检查与 `openspec validate --strict`；apply 与验证 BLOCKED-ON-现场）：
+   egress 方向 CNI 执行性与 DNS 放行写法核对（tasks 2.1/2.3/2.4）、隧道部署
+   冒烟与受限密钥拒绝矩阵（1.4/1.5/1.8/1.9/4.1）、通道一切换与真实请求
+   （3.1/3.2/4.2）、agy 代理继承与 DNS 泄漏（4.3/4.4；3.3 静态核对已完成——
+   两跳 env 黑名单透传，HTTP(S)_PROXY/NO_PROXY 可达 agy）、断线自愈与快速
+   失败计时（4.5）、回滚演练（3.5）。完成前「已知限制 #2」的明文凭证风险
+   照旧存在。
 
 ## 边界与遗留
 
 - assistant-adapter 不在本 change（独立通道，另加部署件）。web-console 的
   `/adapter/` 反代与 network-policies 里 adapter 相关放行均已随 2026-12-27/28
   的部署生效。
-- 网络策略只做 ingress 隔离；egress 隔离需成套设计（DNS + 各自依赖 + agy
-  对外出口），模板与原因见 network-policies.yaml 文件尾注释。
+- 网络策略已从「只做 ingress」收口为 ingress+egress 成套（harden-egress-network
+  模板 2026-12-28 落地，真机验证 BLOCKED-ON-现场，对象清单与顺序见
+  network-policies.yaml 文件尾与「egress 加固 runbook」节）；每身份独立出口
+  IP 归后续 change。
 - 服务侧 SIGTERM 排空未接线（seat-agent 遗留项）：当前靠 360s 终止宽限 +
   preStop 延迟 10s 兜底，排空接线后可回调宽限。
 - 不含 HPA、Ingress、TLS、监控栈；New API 不部署不运维（只注册渠道，约束 C8）。
