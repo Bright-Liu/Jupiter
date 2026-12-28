@@ -1,12 +1,12 @@
+import type { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
-import { type Pool } from 'pg';
 
 import {
-  CapacityConfigRepository,
   type CapacityConfigRecord,
+  CapacityConfigRepository,
 } from '../../src/capacity/capacity-config-repository.js';
 import { CapacityControlService } from '../../src/capacity/capacity-routes.js';
-import { type QueryRunner } from '../../src/db/client.js';
+import type { QueryRunner } from '../../src/db/client.js';
 
 /**
  * 容量配置行锁单元测试（complete-capacity-runtime tasks 1.1-1.3，design D2）。
@@ -197,6 +197,7 @@ describe('CapacityControlService.updateConfig 行锁事务（task 1.2）', () =>
     const service = new CapacityControlService({
       pool,
       config: new CapacityConfigRepository(pool),
+      drains: { countCompletedIdentitySince: async () => 0 },
     });
 
     const record = await service.updateConfig(ACTOR, { activeTarget: 2, maxActiveIdentities: 2, reason: 'raise' }, CTX);
@@ -226,6 +227,7 @@ describe('CapacityControlService.updateConfig 行锁事务（task 1.2）', () =>
     const service = new CapacityControlService({
       pool,
       config: new CapacityConfigRepository(pool),
+      drains: { countCompletedIdentitySince: async () => 0 },
     });
 
     await expect(
@@ -257,6 +259,7 @@ describe('并发 PATCH 的行锁串行化（task 1.3）', () => {
     const service = new CapacityControlService({
       pool,
       config: new CapacityConfigRepository(pool),
+      drains: { countCompletedIdentitySince: async () => 0 },
     });
 
     const [resultA, errorB] = await Promise.all([
@@ -295,7 +298,11 @@ describe('并发 PATCH 的行锁串行化（task 1.3）', () => {
         initialRow: makeConfigRow({ max_active_identities: 5 }),
         putReturnRow: afterARow,
       });
-      const service = new CapacityControlService({ pool, config: new CapacityConfigRepository(pool) });
+      const service = new CapacityControlService({
+        pool,
+        config: new CapacityConfigRepository(pool),
+        drains: { countCompletedIdentitySince: async () => 0 },
+      });
 
       const outcomes = await Promise.allSettled([
         service.updateConfig(ACTOR, { maxActiveIdentities: 2, activeTarget: 2, reason: 'a' }, CTX),

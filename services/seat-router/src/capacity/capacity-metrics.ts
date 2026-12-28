@@ -1,6 +1,5 @@
-import { Counter, Gauge, type Registry } from 'prom-client';
-
 import { findMetricDefinition, metricNameSchema } from '@jupiter/contracts';
+import { Counter, Gauge, type Registry } from 'prom-client';
 
 import type { CapacitySnapshot } from './capacity-snapshot-service.js';
 

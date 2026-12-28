@@ -1,9 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { buildIdentityStateKey } from '@jupiter/contracts';
 import type { FastifyInstance } from 'fastify';
 import { Redis } from 'ioredis';
-import { type Client, type Pool } from 'pg';
-
-import { buildIdentityStateKey } from '@jupiter/contracts';
+import type { Client, Pool } from 'pg';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { buildApp } from '../../src/app.js';
 import { registerCapacityAdminRoutes } from '../../src/capacity/capacity-routes.js';
@@ -32,6 +31,9 @@ import { createAdminClient, dropSeatControlSchema, integrationDatabaseUrl, integ
  * - reason 缺失 422 invalid_request_body（config/drain/pod-scale 三写面）。
  * - drain identity 404（身份不存在）/ 202（受理，busy+租约+粘滞 → 保持 draining）。
  * - pod-scale-events 回执（pod_scale_requested 事件行 + 审计行，不执行扩容）。
+ * - 硬上限执行点（complete-capacity-runtime #34）：PATCH maxTotalSlots 收紧守卫、
+ *   pod-scale slots 投影校验、GET /capacity 的 turnover 评估块、排空 202 的
+ *   limit_warnings 非阻断警告。
  * - 排空全流程（tasks.md 3.2）：建身份+粘滞绑定+并发租约 → 请求排空保持 draining →
  *   释放租约与绑定后 GET 惰性求值 → completed 且 enabled=false、Redis frozen；
  *   pod 排空超时路径 → timeout + 未完成清单（不强杀：身份 enabled 与 Redis 状态不动）。
@@ -747,6 +749,139 @@ describe('容量管理 API', () => {
       expect(conflict.statusCode).toBe(409);
       expect(conflict.json().error.code).toBe('drain_conflict');
       expect(conflict.json().error.message).toContain('completed');
+    });
+  });
+
+  describe('硬上限执行点（complete-capacity-runtime #34，design D6）', () => {
+    it('GET /capacity 追加 turnover 块：config 未初始化时 active_target/threshold 为 null，计数真实且 enforced=false', async () => {
+      const response = await injectJSON('GET', '/admin/v1/capacity', ADMIN_AUTH);
+      expect(response.statusCode).toBe(200);
+      expect(response.json().turnover).toEqual({
+        turns_last_hour: 0,
+        active_target: null,
+        threshold: null,
+        exceeded: false,
+        enforced: false,
+        basis: 'completed_identity_drains_1h',
+      });
+    });
+
+    it('PATCH maxTotalSlots 收紧到已声明槽位（pod-a:4）之下 400；等号放行', async () => {
+      const rejected = await injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, {
+        reason: 'tighten below declared slots',
+        maxTotalSlots: 3,
+      });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().error.code).toBe('invalid_capacity_params');
+      expect(rejected.json().error.message).toContain('max_total_slots');
+
+      const accepted = await injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, {
+        reason: 'equal to declared slots',
+        maxTotalSlots: 4,
+      });
+      expect(accepted.statusCode).toBe(200);
+      expect(accepted.json().config.max_total_slots).toBe(4);
+    });
+
+    it('pod-scale-events slots 投影：无 config 行 advisory 放行；超投影上限 400 零事件；投影内 201 且 slots 落 details/审计', async () => {
+      // 无 config 行：提供 slots 也 advisory 放行（跳过强制，默认 0 配置既有行为）。
+      const advisory = await injectJSON('POST', '/admin/v1/capacity/pod-scale-events', ADMIN_AUTH, {
+        reason: 'scale out pod-b',
+        slots: 4,
+      });
+      expect(advisory.statusCode).toBe(201);
+
+      // config 行存在（上限 6 < 已声明 4 + slots 4 = 8）：400 且零事件写入。
+      const patch = await injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, {
+        reason: 'set slot limit',
+        maxTotalSlots: 6,
+      });
+      expect(patch.statusCode).toBe(200);
+      const countEvents = async (): Promise<number> => {
+        const rows = await pool.query(
+          `SELECT count(*)::int AS n FROM seat_control.scheduling_events WHERE kind = 'pod_scale_requested'`
+        );
+        return rows.rows[0].n as number;
+      };
+      const before = await countEvents();
+      const rejected = await injectJSON('POST', '/admin/v1/capacity/pod-scale-events', ADMIN_AUTH, {
+        reason: 'over projection limit',
+        slots: 4,
+      });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().error.code).toBe('invalid_capacity_params');
+      expect(rejected.json().error.message).toContain('max_total_slots');
+      expect(await countEvents()).toBe(before);
+
+      // 投影内（4+1=5 ≤ 6）：201，事件 details.slots 与审计 afterData.slots 在场。
+      const within = await injectJSON('POST', '/admin/v1/capacity/pod-scale-events', ADMIN_AUTH, {
+        reason: 'scale out pod-c',
+        slots: 1,
+      });
+      expect(within.statusCode).toBe(201);
+      expect(within.json().event.details.slots).toBe(1);
+      const auditRows = await pool.query(
+        `SELECT after_data FROM seat_control.admin_audit WHERE action = 'capacity.pod_scale_request' ORDER BY audit_id`
+      );
+      expect((auditRows.rows.at(-1) as { after_data: { slots?: number } }).after_data.slots).toBe(1);
+    });
+
+    it('排空 202 响应带 limit_warnings：identity 投影越阈值给一条非阻断警告，pod 恒空数组', async () => {
+      // 初始化 config：active_target=5（须同时给 max_active_identities 否则收紧被拒），
+      // max_identity_turnover_percent 保持库层默认 0 = 阈值 0，任何完成计数都越阈值。
+      const patch = await injectJSON('PATCH', '/admin/v1/capacity/config', ADMIN_AUTH, {
+        reason: 'init turnover config',
+        activeTarget: 5,
+        maxActiveIdentities: 5,
+      });
+      expect(patch.statusCode).toBe(200);
+
+      // 播一行窗口内 completed 身份排空（turnover 真实数据源）。
+      await pool.query(
+        `INSERT INTO seat_control.capacity_drains (scope, target_id, reason, requested_by, finished_at, status)
+         VALUES ('identity', 'ge-cap-seed', 'seed completed drain', 'seed', now(), 'completed')`
+      );
+
+      // 身份排空：无在途无粘滞 → 提交即完成；警告按完成后的计数 + 1 投影给出。
+      await identities.create({ ...IDENTITY_BASE, identityId: 'ge-cap-warn' });
+      const identityDrain = await injectJSON('POST', '/admin/v1/capacity/drain', ADMIN_AUTH, {
+        scope: 'identity',
+        identityId: 'ge-cap-warn',
+        reason: 'warning projection',
+      });
+      expect(identityDrain.statusCode).toBe(202);
+      expect(identityDrain.json().drain.status).toBe('completed');
+      expect(identityDrain.json().limit_warnings).toHaveLength(1);
+      expect(identityDrain.json().limit_warnings[0].code).toBe('max_identity_turnover');
+
+      // pod 排空不参与身份周转口径：limit_warnings 恒空数组。
+      const podDrain = await injectJSON('POST', '/admin/v1/capacity/drain', ADMIN_AUTH, {
+        scope: 'pod',
+        podId: 'pod-a',
+        reason: 'pod drain no warnings',
+        timeoutMs: 60_000,
+      });
+      expect(podDrain.statusCode).toBe(202);
+      expect(podDrain.json().limit_warnings).toEqual([]);
+    });
+
+    it('turnover 计数以真 PG 行为源：completed 身份排空计入 GET /capacity 的 turns_last_hour', async () => {
+      await pool.query(
+        `INSERT INTO seat_control.capacity_drains (scope, target_id, reason, requested_by, finished_at, status)
+         VALUES ('identity', 'ge-cap-counted', 'counted drain', 'seed', now(), 'completed')`
+      );
+      // 窗口外的旧行不计入（finished_at 两小时前）。
+      await pool.query(
+        `INSERT INTO seat_control.capacity_drains (scope, target_id, reason, requested_by, finished_at, status)
+         VALUES ('identity', 'ge-cap-stale', 'stale drain', 'seed', now() - interval '2 hours', 'completed')`
+      );
+
+      const response = await injectJSON('GET', '/admin/v1/capacity', ADMIN_AUTH);
+      expect(response.statusCode).toBe(200);
+      expect(response.json().turnover.turns_last_hour).toBe(1);
+      // config 未初始化：阈值 0，计数 > 0 即 exceeded=true；enforced 仍 false。
+      expect(response.json().turnover.exceeded).toBe(true);
+      expect(response.json().turnover.enforced).toBe(false);
     });
   });
 });

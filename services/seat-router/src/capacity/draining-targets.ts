@@ -1,6 +1,6 @@
-import { type CapacityDrainRecord, type CapacityDrainRepository } from './capacity-drain-repository.js';
-import { type IdentityRepository } from '../scheduling/identity-repository.js';
-import { type IdentityStateStore } from '../scheduling/identity-state-store.js';
+import type { IdentityRepository } from '../scheduling/identity-repository.js';
+import type { IdentityStateStore } from '../scheduling/identity-state-store.js';
+import type { CapacityDrainRecord, CapacityDrainRepository } from './capacity-drain-repository.js';
 
 /**
  * draining 身份集合的装配辅助（complete-capacity-runtime tasks 2.6，design D4.2）：

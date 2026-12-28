@@ -1,4 +1,4 @@
-import { type CandidateSelectInput, type CandidateSelectOutput } from '../scheduling/candidate-selector.js';
+import type { CandidateSelectInput, CandidateSelectOutput } from '../scheduling/candidate-selector.js';
 
 /**
  * 排空候选过滤包装器（add-capacity-control brief Task 5 / tasks.md 3.1 的选择侧半边）。

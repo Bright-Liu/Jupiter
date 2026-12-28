@@ -1,12 +1,11 @@
 import { describe, expect, it } from 'vitest';
-
-import { type DispatchSelector, DispatchService } from '../../src/scheduling/dispatch-service.js';
 import { DrainExclusionSelector } from '../../src/capacity/drain-gate.js';
+import { type DispatchSelector, DispatchService } from '../../src/scheduling/dispatch-service.js';
 import type { PoolIdentityRecord } from '../../src/scheduling/identity-repository.js';
 import type { IdentityStateEntry, Rate429Snapshot, StickyBinding } from '../../src/scheduling/identity-state-store.js';
-import type { SchedulingSessionKey } from '../../src/scheduling/session-resolver.js';
 import { SchedulingUnavailableError } from '../../src/scheduling/scheduling-errors.js';
 import type { SeatAgentClient, SeatDispatchRequest, SeatDispatchResult } from '../../src/scheduling/seat-agent.js';
+import type { SchedulingSessionKey } from '../../src/scheduling/session-resolver.js';
 
 /**
  * 排空选择器接入派发链的 DispatchService 级单测（complete-capacity-runtime tasks 2.7/2.9，

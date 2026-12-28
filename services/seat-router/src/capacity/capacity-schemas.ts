@@ -75,9 +75,15 @@ export const capacityDrainCancelBodySchema = z.strictObject({
 
 export type CapacityDrainCancelBody = z.infer<typeof capacityDrainCancelBodySchema>;
 
-/** POST /admin/v1/capacity/pod-scale-events 请求体：只有审计必填的 reason（本服务不执行扩容）。 */
+/**
+ * POST /admin/v1/capacity/pod-scale-events 请求体：reason 必填（审计）；slots 可选
+ * （complete-capacity-runtime tasks 4.2，design D6）：拟新增 Pod 的槽位数，提供时服务层
+ * 以「当前静态槽位总和 + slots」跑 max_total_slots 投影校验，越界 400；缺省维持
+ * 「只留痕不扩容」的既有 advisory 行为。正整数域在本层判定（0/负数无投影语义）。
+ */
 export const podScaleEventBodySchema = z.strictObject({
   reason: z.string().min(1).max(512),
+  slots: z.number().int().positive().optional(),
 });
 
 export type PodScaleEventBody = z.infer<typeof podScaleEventBodySchema>;

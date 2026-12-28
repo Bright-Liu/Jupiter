@@ -1,4 +1,4 @@
-import { type QueryRunner } from '../db/client.js';
+import type { QueryRunner } from '../db/client.js';
 
 /** capacity_drains.scope 的取值集合，由库层 CHECK 约束保证，读取时收窄即可。 */
 export type DrainScope = 'identity' | 'pod';
@@ -151,5 +151,20 @@ export class CapacityDrainRepository {
     );
     const row = result.rows[0];
     return row ? toDrain(row) : null;
+  }
+
+  /**
+   * 近期已完成身份排空计数（complete-capacity-runtime tasks 4.3，design D6）：
+   * turnover 评估的真实数据源——只数 scope='identity' 且 finished_at 落在窗口内的
+   * completed 行。pg 的 count(*) 以字符串返回，转 number 安全（int8 计数）。
+   */
+  async countCompletedIdentitySince(since: Date): Promise<number> {
+    const result = await this.runner.query<{ count: string }>(
+      `SELECT count(*) AS count FROM capacity_drains
+       WHERE scope = 'identity' AND status = 'completed' AND finished_at >= $1`,
+      [since]
+    );
+    const row = result.rows[0];
+    return row ? Number(row.count) : 0;
   }
 }

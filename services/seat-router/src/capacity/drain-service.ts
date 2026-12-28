@@ -1,20 +1,19 @@
-import { type Pool, type PoolClient } from 'pg';
-
-import { type AdminActor, type AuditContext } from '../callers/service.js';
+import type { Pool, PoolClient } from 'pg';
 import { AuditRepository } from '../audit/audit-repository.js';
-import { type QueryRunner } from '../db/client.js';
+import type { AdminActor, AuditContext } from '../callers/service.js';
+import type { QueryRunner } from '../db/client.js';
 import { AppError } from '../errors.js';
+import { IdentityRepository, type PoolIdentityRecord } from '../scheduling/identity-repository.js';
+import type { IdentityStateEntry, IdentityStateStore } from '../scheduling/identity-state-store.js';
+import { SchedulingEventRepository } from '../scheduling/scheduling-event-repository.js';
 import {
-  CapacityDrainRepository,
   type CapacityDrainCreateInput,
   type CapacityDrainRecord,
+  CapacityDrainRepository,
   type DrainScope,
 } from './capacity-drain-repository.js';
-import { CapacityEventRepository } from './capacity-event-repository.js';
-import { type StickyCapacitySource } from './capacity-snapshot-service.js';
-import { IdentityRepository, type PoolIdentityRecord } from '../scheduling/identity-repository.js';
-import { type IdentityStateEntry, IdentityStateStore } from '../scheduling/identity-state-store.js';
-import { SchedulingEventRepository } from '../scheduling/scheduling-event-repository.js';
+import type { CapacityEventRepository } from './capacity-event-repository.js';
+import type { StickyCapacitySource } from './capacity-snapshot-service.js';
 
 /**
  * 安全排空域服务（add-capacity-control brief Task 5 / design D4 / tasks.md 3.1-3.3）。

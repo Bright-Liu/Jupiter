@@ -15,17 +15,17 @@
 
 ### Requirement: 硬上限与登入速率
 
-系统 MUST 同时执行 `max_total_slots`、`max_active_identities`、`max_new_logins_per_hour` 与 `max_identity_turnover`。任何调整或自动策略都不得越过这些上限；达到上限时 MUST 停止增加 active_target 并返回明确原因。
+系统 MUST 执行 `max_active_identities` 与 `max_total_slots`：配置 PATCH 与扩容投影越过上限时 MUST 拒绝并返回含上限名的明确原因。`max_identity_turnover` SHALL 由真实排空/变更事件滚动计算并在容量视图给出带口径标识的阈值判定。登入管道未接线期间 `max_new_logins_per_hour` MUST NOT 被声称为已强制执行，`logins_last_hour` 等为带 `login_pipeline_not_wired_stub` 标记的估算桩；管道接入后该上限转为 MUST 强制。
 
 #### Scenario: 超过激活身份上限
 
 - **WHEN** 管理员或自动策略请求把 active_target 调到 max_active_identities 之上
 - **THEN** 请求被拒绝或钳制到上限并提示，配置不记录为更高值
 
-#### Scenario: 登入速率达到上限
+#### Scenario: 登入管道未接线时返回诚实桩与数据质量标记
 
-- **WHEN** 最近一小时新登入数达到上限且仍需激活身份
-- **THEN** 系统停止发起新登入，保持当前容量并产生告警，不绕过限制批量上号
+- **WHEN** 登入管道未接线，容量视图或下游消费方读取 `logins_last_hour` 与登入失败率
+- **THEN** 系统返回桩值 0/null 并携带 `login_pipeline_not_wired_stub` 数据质量标记，不把桩值解读为真实「零登入」，也不产生基于该上限的强制拒绝
 
 ### Requirement: 人工调整与审计
 

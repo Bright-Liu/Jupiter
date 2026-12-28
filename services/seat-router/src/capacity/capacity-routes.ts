@@ -1,54 +1,53 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { type Redis } from 'ioredis';
-import { type Pool, type PoolClient } from 'pg';
-
 import { STICKY_KEY_SEGMENT } from '@jupiter/contracts';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { Redis } from 'ioredis';
+import type { Pool, PoolClient } from 'pg';
 
 import { resolveSourceIp } from '../admission/source-ip.js';
-import { type AdminActor, type AuditContext } from '../callers/service.js';
 import { AuditRepository } from '../audit/audit-repository.js';
 import { adminAuth } from '../auth/admin-auth.js';
-import { type SchedulingBreakerProbe } from '../scheduling/candidate-selector.js';
-import { SchedulingBreakerStore } from '../scheduling/breaker-store.js';
-import { type QueryRunner } from '../db/client.js';
+import type { AdminActor, AuditContext } from '../callers/service.js';
+import type { QueryRunner } from '../db/client.js';
 import { AppError } from '../errors.js';
+import { SchedulingBreakerStore } from '../scheduling/breaker-store.js';
+import type { SchedulingBreakerProbe } from '../scheduling/candidate-selector.js';
 import { IdentityRepository } from '../scheduling/identity-repository.js';
 import { IdentityStateStore, SCHEDULING_KEY_PREFIX } from '../scheduling/identity-state-store.js';
 import {
-  SchedulingEventRepository,
   type SchedulingEventRecord,
+  SchedulingEventRepository,
 } from '../scheduling/scheduling-event-repository.js';
 import {
-  CapacityConfigRepository,
   type CapacityConfigPatch,
   type CapacityConfigRecord,
+  CapacityConfigRepository,
 } from './capacity-config-repository.js';
-import { CapacityDrainRepository, type CapacityDrainRecord } from './capacity-drain-repository.js';
+import { type CapacityDrainRecord, CapacityDrainRepository } from './capacity-drain-repository.js';
 import { CapacityEventRepository } from './capacity-event-repository.js';
 import { CAPACITY_EVENT_KINDS } from './capacity-events.js';
-import { checkActiveTarget } from './capacity-limits.js';
-import { CapacityMetrics } from './capacity-metrics.js';
+import { type CapacityLimitsConfig, checkActiveTarget, checkSlotCapacity, checkTurnover } from './capacity-limits.js';
+import type { CapacityMetrics } from './capacity-metrics.js';
 import { CapacityMetricsReporter } from './capacity-metrics-reporter.js';
 import {
-  CapacitySnapshotService,
-  type CapacitySnapshot,
-  type LoginMetricsSource,
-  type QueueMetricsSource,
-  type StickyCapacitySource,
-} from './capacity-snapshot-service.js';
-import {
-  CapacityRecommendationService,
-  type CapacityRecommendationItem,
-} from './recommendation-service.js';
-import { CapacityDrainService, type DrainConflictExtras } from './drain-service.js';
-import {
+  type CapacityConfigPatchBody,
   capacityConfigPatchBodySchema,
   capacityDrainBodySchema,
   capacityDrainCancelBodySchema,
   capacityEventsQuerySchema,
   podScaleEventBodySchema,
-  type CapacityConfigPatchBody,
 } from './capacity-schemas.js';
+import {
+  type CapacitySnapshot,
+  CapacitySnapshotService,
+  type LoginMetricsSource,
+  type QueueMetricsSource,
+  type StickyCapacitySource,
+} from './capacity-snapshot-service.js';
+import { CapacityDrainService, type DrainConflictExtras } from './drain-service.js';
+import {
+  type CapacityRecommendationItem,
+  CapacityRecommendationService,
+} from './recommendation-service.js';
 
 /**
  * 容量管理路由（前缀 /admin/v1/capacity，add-capacity-control tasks.md 2.1 / 3.1 / 5.1，
@@ -87,10 +86,12 @@ import {
  *   下调恒放行（Task 3 边界语义）；限值收紧到当前 active_target 之下同样被拒
  *   （等号维持原值也按上限判定，config 不记录为越限状态）。reason 含上限名
  *   max_active_identities。
- * - 其余三个上限（max_total_slots / max_new_logins_per_hour / max_identity_turnover）
- *   是运行时执行点（槽位观测、身份激活路径），在 config PATCH 面没有对应的被调值，
- *   故不在此运行；四上限的数值域校验（非负整数、百分比 0-100，镜像库层 CHECK）
- *   仍在服务内逐字段执行。
+ * - max_total_slots 的两个执行点（complete-capacity-runtime tasks 4.1/4.2，design D6）：
+ *   patch 触及 maxTotalSlots 时锁内对已声明物理槽位总和跑 checkSlotCapacity（收紧到
+ *   槽位之下 400）；pod-scale 事件提供 slots 时以「槽位总和 + slots」为投影跑同一检查。
+ * - max_new_logins_per_hour 与 max_identity_turnover 不在 PATCH 面运行（登入管道未接线、
+ *   turnover 走 GET /capacity 的评估块与排空 202 警告，见 evaluateTurnover）；四上限的
+ *   数值域校验（非负整数、百分比 0-100，镜像库层 CHECK）仍在服务内逐字段执行。
  * - 校验通过后同事务：CapacityConfigRepository.put + audit('capacity.config_update') +
  *   capacity_config_updated 事件（before/after 白名单快照）；返回新配置。
  */
@@ -433,13 +434,51 @@ function requireNonNegativeInt(patch: ConfigPatchFields, field: NonNegativeIntFi
   }
 }
 
+/**
+ * GET /capacity 响应的 turnover 评估块（complete-capacity-runtime tasks 4.3，design D6）：
+ * 计数真实（近一小时 completed 身份排空行），但只覆盖「排空完成」这一周转分量，
+ * 字段显式标 basis 与 enforced=false，消费方不得当作完整周转口径。
+ */
+export interface CapacityTurnoverView {
+  turnsLastHour: number;
+  activeTarget: number | null;
+  threshold: number | null;
+  exceeded: boolean;
+  enforced: false;
+  basis: 'completed_identity_drains_1h';
+}
+
+/** 排空 202 响应的 limit_warnings 条目（tasks 4.4）：投影越阈值时的非阻断警告。 */
+export interface CapacityLimitWarning {
+  code: 'max_identity_turnover';
+  reason: string;
+}
+
+/** turnover 评估所需的回看窗口：滚动一小时（design D6）。 */
+const TURNOVER_WINDOW_MS = 3_600_000;
+
 export class CapacityControlService {
   private readonly pool: Pool;
   private readonly config: CapacityConfigRepository;
+  /** 排空计数面（turnover 真实数据源）；生产装配传 CapacityDrainRepository 的最小切片。 */
+  private readonly drains: Pick<CapacityDrainRepository, 'countCompletedIdentitySince'>;
+  /**
+   * 已声明物理槽位总和读取面（SLOT_CAPACITY_PODS map 求和，tasks 4.1/4.2）：
+   * 环境变量静态 map，非编排平台实时数据；未注入按 0 处理（0 上限语义 = 全禁，
+   * 与 checkSlotCapacity 边界语义一致）。
+   */
+  private readonly declaredSlotTotal: () => Promise<number>;
 
-  constructor(deps: { pool: Pool; config: CapacityConfigRepository }) {
+  constructor(deps: {
+    pool: Pool;
+    config: CapacityConfigRepository;
+    drains: Pick<CapacityDrainRepository, 'countCompletedIdentitySince'>;
+    declaredSlotTotal?: () => Promise<number>;
+  }) {
     this.pool = deps.pool;
     this.config = deps.config;
+    this.drains = deps.drains;
+    this.declaredSlotTotal = deps.declaredSlotTotal ?? (async () => 0);
   }
 
   /** 读当前配置（池级客户端，只读路径）。 */
@@ -516,6 +555,23 @@ export class CapacityControlService {
         const check = checkActiveTarget(current, next, limits);
         if (!check.ok) throw invalidCapacityParams(check.reason);
       }
+      // max_total_slots 收紧守卫（complete-capacity-runtime tasks 4.1，design D6）：patch
+      // 触及 maxTotalSlots 时，用 merged 终态上限对「已声明物理槽位总和」跑
+      // checkSlotCapacity——把上限收紧到已声明槽位之下即 400（与 active_target「收紧到
+      // 当前值之下同样被拒」同语义，reason 含 max_total_slots 与观测/上限值）；
+      // 未触及该字段不拦（该上限的运行时执行点在扩容投影，tasks 4.2）。
+      if (patch.maxTotalSlots !== undefined) {
+        const mergedLimits: CapacityLimitsConfig = {
+          maxActiveIdentities: patch.maxActiveIdentities ?? before?.maxActiveIdentities ?? 0,
+          maxTotalSlots: patch.maxTotalSlots,
+          maxNewLoginsPerHour: patch.maxNewLoginsPerHour ?? before?.maxNewLoginsPerHour ?? 0,
+          maxIdentityTurnoverPercent:
+            patch.maxIdentityTurnoverPercent ?? before?.maxIdentityTurnoverPercent ?? 0,
+        };
+        const declaredTotal = await this.declaredSlotTotal();
+        const slotCheck = checkSlotCapacity(declaredTotal, mergedLimits);
+        if (!slotCheck.ok) throw invalidCapacityParams(slotCheck.reason);
+      }
       const after = await tx.config.put(patch as CapacityConfigPatch, actor.actor);
       await tx.audit.append({
         actor: actor.actor,
@@ -546,16 +602,44 @@ export class CapacityControlService {
    * （只写不回读），回执行在事务内用 currval(pg_get_serial_sequence(...)) 读回：
    * 事件 id 是本会话 bigserial 刚分配的值，currval 是会话级（并发请求互不可见），
    * 序列名由 pg_get_serial_sequence 解析，不硬编码迁移实现细节。
+   *
+   * max_total_slots 投影校验（complete-capacity-runtime tasks 4.2，design D6）：请求
+   * 提供 slots（拟新增 Pod 槽位数）且 config 行存在时，以「当前静态槽位总和 + slots」
+   * 为 projectedTotal 跑 checkSlotCapacity，越界 400 且零事件/审计写入（校验先于任何
+   * INSERT）；无 config 行跳过强制（默认 0 配置下维持既有 advisory-only 留痕行为）。
+   * 不提供 slots 时维持既有行为。
    */
-  async submitPodScaleEvent(actor: AdminActor, reason: string, ctx: AuditContext): Promise<SchedulingEventRecord> {
+  async submitPodScaleEvent(
+    actor: AdminActor,
+    input: { reason: string; slots?: number },
+    ctx: AuditContext
+  ): Promise<SchedulingEventRecord> {
     return this.inTransaction(async (tx) => {
+      if (input.slots !== undefined) {
+        const config = await tx.config.get();
+        if (config !== null) {
+          const declaredTotal = await this.declaredSlotTotal();
+          const projectedTotal = declaredTotal + input.slots;
+          const limits: CapacityLimitsConfig = {
+            maxActiveIdentities: config.maxActiveIdentities,
+            maxTotalSlots: config.maxTotalSlots,
+            maxNewLoginsPerHour: config.maxNewLoginsPerHour,
+            maxIdentityTurnoverPercent: config.maxIdentityTurnoverPercent,
+          };
+          const check = checkSlotCapacity(projectedTotal, limits);
+          if (!check.ok) throw invalidCapacityParams(check.reason);
+        }
+      }
       await tx.schedulingEvents.append({
         kind: 'pod_scale_requested',
-        reason,
+        reason: input.reason,
         actor: actor.actor,
         correlationId: ctx.correlationId,
         sourceIp: ctx.sourceIp,
-        details: { note: 'advisory-only; seat-router does not scale pods (SRE handles the request)' },
+        details: {
+          note: 'advisory-only; seat-router does not scale pods (SRE handles the request)',
+          ...(input.slots !== undefined ? { slots: input.slots } : {}),
+        },
       });
       const receipt = await tx.runner.query<ReceiptRow>(
         `SELECT event_id, ts, identity_id, caller_id, kind, reason, correlation_id, actor,
@@ -585,10 +669,77 @@ export class CapacityControlService {
         action: 'capacity.pod_scale_request',
         correlationId: ctx.correlationId,
         sourceIp: ctx.sourceIp,
-        afterData: { eventId: event.eventId, kind: 'pod_scale_requested', reason },
+        afterData: {
+          eventId: event.eventId,
+          kind: 'pod_scale_requested',
+          reason: input.reason,
+          ...(input.slots !== undefined ? { slots: input.slots } : {}),
+        },
       });
       return event;
     });
+  }
+
+  /**
+   * turnover 评估（complete-capacity-runtime tasks 4.3，design D6）：近一小时 completed
+   * 身份排空计数 + config 的 active_target/百分比阈值 → checkTurnover 判定。config 无行时
+   * active_target/threshold 为 null（计数仍真实返回）、按 0 上限判定（exceeded 仅在
+   * 计数 > 0 时为 true）。enforced 恒 false：硬拦截属登入/激活管道（可见未来不存在），
+   * 本视图不做也绝不伪装强制。
+   */
+  async evaluateTurnover(now: Date = new Date()): Promise<CapacityTurnoverView> {
+    const [config, turnsLastHour] = await Promise.all([
+      this.config.get(),
+      this.drains.countCompletedIdentitySince(new Date(now.getTime() - TURNOVER_WINDOW_MS)),
+    ]);
+    const activeTarget = config?.activeTarget ?? null;
+    const threshold = config?.maxIdentityTurnoverPercent ?? null;
+    const check = checkTurnover(
+      turnsLastHour,
+      activeTarget ?? 0,
+      this.turnoverLimits(config?.maxIdentityTurnoverPercent ?? 0)
+    );
+    return {
+      turnsLastHour,
+      activeTarget,
+      threshold,
+      exceeded: !check.ok,
+      enforced: false,
+      basis: 'completed_identity_drains_1h',
+    };
+  }
+
+  /**
+   * 排空 202 响应的 turnover 警告（tasks 4.4）：以「当前计数 + 1」为投影值跑
+   * checkTurnover——这笔排空完成后即落入的判定。越阈值给一条非阻断警告
+   * （不拒绝安全排空）；config 无行（无阈值语义）返回空数组。
+   */
+  async turnoverLimitWarnings(now: Date = new Date()): Promise<CapacityLimitWarning[]> {
+    const config = await this.config.get();
+    if (config === null) return [];
+    const turnsLastHour = await this.drains.countCompletedIdentitySince(
+      new Date(now.getTime() - TURNOVER_WINDOW_MS)
+    );
+    const check = checkTurnover(
+      turnsLastHour + 1,
+      config.activeTarget,
+      this.turnoverLimits(config.maxIdentityTurnoverPercent)
+    );
+    if (check.ok) return [];
+    // checkTurnover 的失败码只有 max_identity_turnover；收窄保证警告 code 恒为该值。
+    return check.code === 'max_identity_turnover'
+      ? [{ code: check.code, reason: check.reason }]
+      : [];
+  }
+
+  /** checkTurnover 只消费 turnover 百分比；其余三上限与本评估无关，按结构要求填 0。 */
+  private turnoverLimits(maxIdentityTurnoverPercent: number): CapacityLimitsConfig {
+    return {
+      maxActiveIdentities: 0,
+      maxTotalSlots: 0,
+      maxNewLoginsPerHour: 0,
+      maxIdentityTurnoverPercent,
+    };
   }
 
   /** 在单个事务里执行一段编排（镜像 CapacityDrainService.inTransaction）。 */
@@ -656,7 +807,12 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
     audit,
   });
 
-  const control = new CapacityControlService({ pool: deps.pool, config: configRepository });
+  const control = new CapacityControlService({
+    pool: deps.pool,
+    config: configRepository,
+    drains: drainRepository,
+    declaredSlotTotal: async () => Object.values(deps.slotCapacityPods).reduce((sum, slots) => sum + slots, 0),
+  });
 
   // 周期指标采集（complete-capacity-runtime 组3，design D5）：注入 CapacityMetrics 时与
   // 七端点共用同一 snapshotService 实例/数据源；立即异步触发一次 tick 再 setInterval
@@ -672,13 +828,26 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
     reporter.start();
   }
 
-  // ---- 读：容量总览（快照 + 配置摘要 + dataQuality） ----
+  // ---- 读：容量总览（快照 + 配置摘要 + dataQuality + turnover 评估块） ----
   app.get('/admin/v1/capacity', { preHandler: requireReader }, async () => {
-    const [snapshot, config] = await Promise.all([snapshotService.snapshot(), control.getConfig()]);
+    const [snapshot, config, turnover] = await Promise.all([
+      snapshotService.snapshot(),
+      control.getConfig(),
+      control.evaluateTurnover(),
+    ]);
     return {
       snapshot: capacitySnapshotDto(snapshot),
       config: config === null ? null : capacityConfigDto(config),
       data_quality: snapshot.dataQuality,
+      // complete-capacity-runtime tasks 4.3：turnover 真实计数评估块（追加键，不改既有键）。
+      turnover: {
+        turns_last_hour: turnover.turnsLastHour,
+        active_target: turnover.activeTarget,
+        threshold: turnover.threshold,
+        exceeded: turnover.exceeded,
+        enforced: turnover.enforced,
+        basis: turnover.basis,
+      },
     };
   });
 
@@ -727,8 +896,13 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
               { podId: parsed.data.podId, reason: parsed.data.reason, timeoutMs: parsed.data.timeoutMs },
               ctx
             );
+      // turnover 警告（complete-capacity-runtime tasks 4.4，design D6）：身份排空在成功
+      // 受理后以「计数 + 1」投影跑 checkTurnover，越阈值给非阻断警告；Pod 排空不参与
+      // 身份周转口径，恒空数组（字段稳定）。警告不改变 202 语义，也绝不回滚已受理任务。
+      const limitWarnings =
+        parsed.data.scope === 'identity' ? await control.turnoverLimitWarnings() : [];
       void reply.status(202);
-      return { drain: drainDto(record) };
+      return { drain: drainDto(record), limit_warnings: limitWarnings };
     })
   );
 
@@ -781,13 +955,13 @@ export function registerCapacityAdminRoutes(app: FastifyInstance, deps: Capacity
     return { events: page.events.map(capacityEventDto), total: page.total };
   });
 
-  // ---- 写：Pod 扩容事件（admin；只留痕不扩容，返回事件回执） ----
+  // ---- 写：Pod 扩容事件（admin；只留痕不扩容；slots 提供时跑 max_total_slots 投影校验） ----
   app.post('/admin/v1/capacity/pod-scale-events', { preHandler: requireAdmin }, async (request, reply) => {
     const parsed = podScaleEventBodySchema.safeParse(request.body);
     if (!parsed.success) throw invalidRequestBody();
     const event = await control.submitPodScaleEvent(
       adminPrincipal(request),
-      parsed.data.reason,
+      { reason: parsed.data.reason, ...(parsed.data.slots !== undefined ? { slots: parsed.data.slots } : {}) },
       auditContext(request, trustedProxyCidrs)
     );
     void reply.status(201);

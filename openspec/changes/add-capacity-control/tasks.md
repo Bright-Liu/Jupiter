@@ -2,14 +2,14 @@
 
 - [x] 1.1 建立容量配置与调整事件迁移：active_target、模式、硬上限、步长、冷却、策略版本，预期迁移幂等且与 scheduling 身份表不破坏既有数据。（迁移 20261224000002 交付；建表/幂等集成测试 DEFERRED 九江，详见 verification-report.md 第 4 节）
 - [x] 1.2 实现容量快照聚合：slot_capacity、实际 active、dispatchable_concurrency、queue_depth、dispatch_wait、utilization、储备与登入计数，预期用状态夹具验证各字段定义，尤其 utilization 不使用 CPU 代替。（7 例单测钉死各字段口径；queue/logins 为诚实桩源 + dataQuality 注记）
-- [x] 1.3 实现三个硬上限与每小时登入/周转率校验，预期管理员和内部调整都无法越过限制，达到上限时返回明确原因。（17 例单测过；登入预算运行时执行点待登入管道接线）
+- [x] 1.3 实现硬上限校验，预期管理员和内部调整都无法越过限制，达到上限时返回明确原因。（17 例单测过；complete-capacity-runtime 修订口径：active/slot 已执行、turnover 估算判定、login 桩待登入管道接线）
 
 ## 2. 人工调整、建议与审计
 
 - [x] 2.1 实现 `GET /admin/v1/capacity`、`GET /recommendations`、`PATCH /config` 与 `GET /events`，预期 admin 可写、ops 只读、参数校验和 403 测试通过。（七端点交付，单元面过；API 集成测试 11 例 DEFERRED 九江）
 - [x] 2.2 实现有序扩容建议算法（先并发余量、再 active_target、最后 Pod）与储备/登入/上游故障停止条件，预期构造不同压力快照时建议理由与顺序正确。（18 例单测过，spec 场景①②钉死；upstream_error_surge 词汇保留未产出）
 - [x] 2.3 实现调整审计与指标，预期事件包含触发指标快照、前后值、actor、原因、correlation_id，且不含秘密。（config PATCH 审计/事件同事务双落，pod-scale 回执含 correlation_id/source_ip；无新增告警指标——契约未登记）
-- [ ] 2.4 接入控制台容量与弹性页、总览关键数字和储备消耗预测，预期 live 数据、分页、空态与「估算/待校准」标识正确。（DEFERRED 归 add-admin-console：本轮 web/ 禁改，后端数据面已就绪）
+- [ ] 2.4 接入控制台容量与弹性页、总览关键数字和储备消耗预测，预期 live 数据、分页、空态与「估算/待校准」标识正确。（DEFERRED 归 complete-console-operations：本轮 web/ 禁改，后端数据面已就绪）
 
 ## 3. 安全排空
 

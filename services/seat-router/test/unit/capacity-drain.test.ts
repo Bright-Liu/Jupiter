@@ -1,28 +1,27 @@
+import type { IdentityState } from '@jupiter/contracts';
+import type { Pool } from 'pg';
 import { describe, expect, it } from 'vitest';
-import { type Pool } from 'pg';
 
-import { type IdentityState } from '@jupiter/contracts';
-
-import { type AuditAppendInput, type AuditRecord, type AuditRepository } from '../../src/audit/audit-repository.js';
-import {
-  type CapacityDrainCreateInput,
-  type CapacityDrainRecord,
-  type CapacityDrainRepository,
+import type { AuditAppendInput, AuditRecord, AuditRepository } from '../../src/audit/audit-repository.js';
+import type {
+  CapacityDrainCreateInput,
+  CapacityDrainRecord,
+  CapacityDrainRepository,
 } from '../../src/capacity/capacity-drain-repository.js';
 import { CapacityEventRepository } from '../../src/capacity/capacity-event-repository.js';
-import { type StickyCapacitySource } from '../../src/capacity/capacity-snapshot-service.js';
-import { type DrainTxRepositories, CapacityDrainService, evaluateDrainEligibility } from '../../src/capacity/drain-service.js';
+import type { StickyCapacitySource } from '../../src/capacity/capacity-snapshot-service.js';
 import { DRAIN_EXCLUSION_REASON, DrainExclusionSelector } from '../../src/capacity/drain-gate.js';
-import { type QueryRunner } from '../../src/db/client.js';
+import { CapacityDrainService, type DrainTxRepositories, evaluateDrainEligibility } from '../../src/capacity/drain-service.js';
+import type { QueryRunner } from '../../src/db/client.js';
 import { AppError } from '../../src/errors.js';
 import { CANDIDATE_EXCLUSION_REASONS, type CandidateSelectOutput } from '../../src/scheduling/candidate-selector.js';
-import {
-  type IdentityRepository,
-  type PoolIdentityPatch,
-  type PoolIdentityRecord,
+import type {
+  IdentityRepository,
+  PoolIdentityPatch,
+  PoolIdentityRecord,
 } from '../../src/scheduling/identity-repository.js';
-import { type IdentityStateEntry, type IdentityStateStore } from '../../src/scheduling/identity-state-store.js';
-import { type SchedulingEventInput, type SchedulingEventRepository } from '../../src/scheduling/scheduling-event-repository.js';
+import type { IdentityStateEntry, IdentityStateStore } from '../../src/scheduling/identity-state-store.js';
+import type { SchedulingEventInput, SchedulingEventRepository } from '../../src/scheduling/scheduling-event-repository.js';
 
 /**
  * CapacityDrainService / DrainExclusionSelector 单元测试（add-capacity-control brief Task 5）。
