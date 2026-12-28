@@ -37,6 +37,13 @@ export const ANONYMOUS_CALLER_ID = '__anonymous__';
  */
 export const DROPPED_PARAMS_HEADER = 'x-jupiter-dropped-params';
 
+/**
+ * 工具调用模式响应头（add-adapter-tool-simulation design D9）：
+ * 每个聊天响应标注本请求对 caller 的模拟结论 simulated|disabled，
+ * 让调用方与探针结论可发现。与丢弃头同机制下发。
+ */
+export const TOOL_CALLING_HEADER = 'x-jupiter-tool-calling';
+
 /** 逐请求访问日志端口：一行结构化日志。obj 只含下面列出的安全字段，不含凭证与提示词。 */
 export interface RequestLog {
   info: (obj: object, msg: string) => void;

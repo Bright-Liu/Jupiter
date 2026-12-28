@@ -23,6 +23,21 @@
  * - parse/resolveSessionKey/无租约 select
  *   失败不产生尝试，只出 error + end，不记台账；
  * - 内部未知异常包装为 kind='internal' 走失败路径，绝不吞成成功。
+ *
+ * 工具调用模拟接线（add-adapter-tool-simulation design D3/D4/D7/D8）：
+ * - 仅 req.toolContext 非 null（模拟生效、tools 出现、tool_choice 非 none）时，
+ *   text 事件喂入流式状态机：安全 content 照常出帧，块校验成功后每调用一帧
+ *   delta.tool_calls（arguments 为完整 JSON 字符串片段），结束帧 finish_reason
+ *   按是否产出调用取 'tool_calls' 或 'stop'；thought 帧直接走 reasoning_content，
+ *   绝不进状态机（思考通道讨论工具 JSON 不构成调用）；
+ * - 恢复路径：畸形/未闭合/未知工具等校验失败的块把原文（含围栏）作为普通
+ *   content 下发，不产生 tool_calls，并记 parse_recovered 结构化事件；
+ * - 流式中途上游断流：沿用「输出开始后错误以 SSE error 帧结束、不重试」语义，
+ *   错误收尾前尽量把状态机缓冲块文本 flush 为 content；
+ * - 非流式用同一台机器整段喂入后聚合，产出 message.tool_calls（经
+ *   respondNonStream 按 index 合并）与 finish_reason:'tool_calls'；
+ * - 结构化事件经可选 onToolEvent 端口（design D8），回调抛错吞掉不进事件流；
+ *   请求侧协议校验 400（toolReason 存在）记 request_rejected 事件。
  */
 
 import { randomBytes } from 'node:crypto';
@@ -41,7 +56,23 @@ import {
   makeChatChunk,
   sseHeader,
   type OpenAiChunkDelta,
+  type OpenAiMessageToolCall,
 } from '../protocol/openai-response.js';
+import { toolCountBucket } from '../protocol/tool-simulation/encode.js';
+import type {
+  ToolEventSink,
+  ToolSimulationEvent,
+  ToolSimulationOutcome,
+  ToolSimulationPhase,
+} from '../protocol/tool-simulation/events.js';
+import {
+  validateToolCallPayload,
+} from '../protocol/tool-simulation/parse.js';
+import { toolNameRef } from '../protocol/tool-simulation/tool-result.js';
+import {
+  ToolCallStreamMachine,
+  type StreamMachineEvent,
+} from '../protocol/tool-simulation/stream-machine.js';
 import { resolveSessionKey } from '../session/session-key.js';
 import {
   callStreamAssist,
@@ -87,6 +118,8 @@ export interface ExecuteDeps {
   config: AdapterConfig;
   onLedger: (event: AttemptLedgerEvent) => void;
   metrics: AttemptMetrics;
+  /** 工具模拟结构化事件端口（design D8，可选）：app 装配接到既有 deps.log.info。 */
+  onToolEvent?: ToolEventSink;
 }
 
 /** 执行编排输入。 */
@@ -128,6 +161,57 @@ export interface SessionTrace {
 }
 
 /**
+ * 工具模拟结构化事件发射器（design D8）：固定字段集合，工具名只记 SHA-256
+ * 前 12 位，白名单命中才附明文。回调抛错吞掉（与 onLedger 同纪律），
+ * 绝不让可观测性故障放大进事件流。
+ * 导出供 app.ts 在路由层 parse 拒绝路径复用（同一字段口径，避免双份实现）。
+ */
+export function createToolEventEmitter(options: {
+  correlationId: string;
+  callerId: string;
+  model: string;
+  sink: ToolEventSink | undefined;
+  nameAllowlist: readonly string[];
+}): {
+  setDeclaredToolCount(count: number): void;
+  emit(phase: ToolSimulationPhase, outcome: ToolSimulationOutcome, detail?: { callCount?: number; toolNames?: string[] }): void;
+} {
+  const { correlationId, callerId, model, sink, nameAllowlist } = options;
+  let declaredToolCount = 0;
+  return {
+    setDeclaredToolCount(count: number): void {
+      declaredToolCount = count;
+    },
+    emit(
+      phase: ToolSimulationPhase,
+      outcome: ToolSimulationOutcome,
+      detail?: { callCount?: number; toolNames?: string[] },
+    ): void {
+      if (sink === undefined) return;
+      const names = detail?.toolNames ?? [];
+      const plaintext = names.find((name) => nameAllowlist.includes(name));
+      const event: ToolSimulationEvent = {
+        msg: 'tool_simulation',
+        correlationId,
+        callerId,
+        model,
+        phase,
+        outcome,
+        toolCountBucket: toolCountBucket(declaredToolCount),
+        callCount: detail?.callCount ?? 0,
+        toolRefs: names.map(toolNameRef),
+        ...(plaintext !== undefined ? { toolName: plaintext } : {}),
+      };
+      try {
+        sink(event);
+      } catch {
+        // 可观测性故障不进事件流（与 onLedger/metrics 同纪律）。
+      }
+    },
+  };
+}
+
+/**
  * 输出开始前的重试判定（裁决 2）：upstream_status 且原始状态 >=500、
  * upstream_unavailable 且非取消（credential_missing 除外，它补不出凭证）、
  * upstream_body 三类重试；4xx（含 429、401、403）、
@@ -156,14 +240,37 @@ export async function* executeAssist(
   deps: ExecuteDeps,
   input: ExecuteInput,
 ): AsyncGenerator<ExecutorEvent> {
+  // 0. 工具模拟事件发射器（design D8）：声明数在解析成功后回填；
+  // 请求侧拒绝发生在回填前，toolCountBucket 恒 '0'。
+  const toolEvents = createToolEventEmitter({
+    correlationId: input.correlationId,
+    callerId: input.callerId,
+    model: input.model,
+    sink: deps.onToolEvent,
+    nameAllowlist: deps.config.toolSimulation?.nameLogAllowlist ?? [],
+  });
+
   // 1. 请求解析：invalid_request 不产生尝试，error + end 收场。
+  //    工具协议校验类 400（toolReason 存在）补记 request_rejected 事件（design D7）。
   let req: ChatRequest;
   try {
-    req = parseChatRequest(input.body, deps.config);
+    req = parseChatRequest(input.body, deps.config, { callerId: input.callerId });
   } catch (err) {
-    yield { type: 'error', error: toAdapterError(err) };
+    const error = toAdapterError(err);
+    if (error.toolReason !== undefined) {
+      toolEvents.emit('request_rejected', error.toolReason as ToolSimulationOutcome);
+    }
+    yield { type: 'error', error };
     yield { type: 'end' };
     return;
+  }
+
+  // 模拟生效（协议段已编码）记 request_encoded 事件；哈希口径只含声明工具名。
+  if (req.toolContext !== null) {
+    toolEvents.setDeclaredToolCount(req.toolContext.tools.length);
+    toolEvents.emit('request_encoded', 'ok', {
+      toolNames: req.toolContext.tools.map((tool) => tool.name),
+    });
   }
 
   // 2. 会话键：进关联日志（本阶段挂在与 payload 同级的局部变量上），不进上游请求体。
@@ -271,6 +378,14 @@ export async function* executeAssist(
     const sessionTrace: SessionTrace = { lastSession: null };
     let outcome: AttemptOutcome = { kind: 'success' };
 
+    // 工具模拟状态机：每尝试新建（重试从头消费），仅模拟生效请求创建。
+    const toolContext = req.toolContext;
+    const machine = toolContext !== null ? new ToolCallStreamMachine() : null;
+    const declaredNames = toolContext?.declaredNames;
+    let nextToolCallIndex = 0;
+    let toolCallsEmitted = 0;
+    const emittedCallNames: string[] = [];
+
     try {
       const resp = await callStreamAssist(
         { fetchImpl: deps.fetchImpl, provider: deps.provider, config: deps.config },
@@ -280,33 +395,123 @@ export async function* executeAssist(
 
       if (req.stream) {
         // 流式：首帧 role → 逐事件 delta 帧 → finish → done。
-        for await (const ev of consumeUpstream(resp)) {
-          if (input.signal.aborted) break;
-          if (ev.kind === 'session') {
-            sessionTrace.lastSession = ev.session ?? null;
-            continue;
+        // 模拟生效时 text 事件先喂状态机：安全 content 即时出帧，块缓冲期间
+        // 不放行任何字节（design D3），首个 text/thought 事件仍即发 role 首帧。
+        const emitMachineEvent = function* (mEv: StreamMachineEvent): Generator<ExecutorEvent> {
+          if (mEv.type === 'content') {
+            yield {
+              type: 'chunk',
+              data: chunkToSse(makeChatChunk(chatId, created, input.model, { content: mEv.text })),
+            };
+            return;
           }
-          if (!headerSent) {
-            yield { type: 'chunk', data: sseHeader(chatId, created, input.model) };
-            headerSent = true;
+          if (mEv.type === 'unclosed_block') {
+            toolEvents.emit('parse_recovered', 'unclosed_fence');
+            yield {
+              type: 'chunk',
+              data: chunkToSse(makeChatChunk(chatId, created, input.model, { content: mEv.raw })),
+            };
+            return;
           }
-          if (firstChunkMs === null) firstChunkMs = performance.now() - attemptStartMs;
-          const delta: OpenAiChunkDelta = ev.kind === 'text'
-            ? { content: ev.text ?? '' }
-            : { reasoning_content: ev.text ?? '' };
-          yield {
-            type: 'chunk',
-            data: chunkToSse(makeChatChunk(chatId, created, input.model, delta)),
-          };
+          const validated = validateToolCallPayload(mEv.payload, declaredNames ?? new Set());
+          if (!validated.ok) {
+            toolEvents.emit('parse_recovered', validated.reason, {
+              ...(validated.toolName !== undefined ? { toolNames: [validated.toolName] } : {}),
+            });
+            yield {
+              type: 'chunk',
+              data: chunkToSse(makeChatChunk(chatId, created, input.model, { content: mEv.raw })),
+            };
+            return;
+          }
+          for (const call of validated.calls) {
+            const delta: OpenAiChunkDelta = {
+              tool_calls: [
+                {
+                  index: nextToolCallIndex,
+                  id: call.id,
+                  type: 'function',
+                  function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+                },
+              ],
+            };
+            nextToolCallIndex += 1;
+            toolCallsEmitted += 1;
+            emittedCallNames.push(call.name);
+            yield {
+              type: 'chunk',
+              data: chunkToSse(makeChatChunk(chatId, created, input.model, delta)),
+            };
+          }
+        };
+
+        try {
+          for await (const ev of consumeUpstream(resp)) {
+            if (input.signal.aborted) break;
+            if (ev.kind === 'session') {
+              sessionTrace.lastSession = ev.session ?? null;
+              continue;
+            }
+            if (!headerSent) {
+              yield { type: 'chunk', data: sseHeader(chatId, created, input.model) };
+              headerSent = true;
+            }
+            if (firstChunkMs === null) firstChunkMs = performance.now() - attemptStartMs;
+            if (ev.kind === 'thought') {
+              // thought 帧不进状态机：思考通道讨论工具 JSON 不构成实际调用（design D3）。
+              yield {
+                type: 'chunk',
+                data: chunkToSse(makeChatChunk(chatId, created, input.model, { reasoning_content: ev.text ?? '' })),
+              };
+              continue;
+            }
+            if (machine === null) {
+              yield {
+                type: 'chunk',
+                data: chunkToSse(makeChatChunk(chatId, created, input.model, { content: ev.text ?? '' })),
+              };
+              continue;
+            }
+            for (const mEv of machine.push(ev.text ?? '')) {
+              yield* emitMachineEvent(mEv);
+            }
+          }
+        } catch (err) {
+          // 输出开始后上游断流：错误收尾前尽量把缓冲块文本作为 content flush
+          // （design D7），不伪造 tool_calls；随后按既有语义抛出分类。
+          if (machine !== null && headerSent) {
+            try {
+              for (const mEv of machine.flush()) {
+                yield* emitMachineEvent(mEv);
+              }
+            } catch {
+              // flush 失败不掩盖原始错误。
+            }
+          }
+          throw err;
         }
         if (!input.signal.aborted) {
+          if (machine !== null) {
+            for (const mEv of machine.flush()) {
+              yield* emitMachineEvent(mEv);
+            }
+          }
           if (!headerSent) {
             yield { type: 'chunk', data: sseHeader(chatId, created, input.model) };
             headerSent = true;
           }
+          // 结束帧：产出过调用时 finish_reason 为 tool_calls（design D4）。
+          if (toolCallsEmitted > 0) {
+            toolEvents.emit('calls_emitted', 'ok', {
+              callCount: toolCallsEmitted,
+              toolNames: emittedCallNames,
+            });
+          }
           yield {
             type: 'chunk',
-            data: chunkToSse(makeChatChunk(chatId, created, input.model, {}, 'stop')),
+            data: chunkToSse(
+              makeChatChunk(chatId, created, input.model, {}, toolCallsEmitted > 0 ? 'tool_calls' : 'stop'),
+            ),
           };
           yield { type: 'chunk', data: doneFrame() };
         } else {
@@ -315,8 +520,40 @@ export async function* executeAssist(
       } else {
         // 非流式：收集全部事件后产出一个整段 chunk + finish chunk（裁决 1）。
         // firstChunkMs 按裁决 6 以首个 text/thought 事件计时，与产出时机无关。
+        // 模拟生效时 text 全文喂入同一台状态机，与流式共用解析核心（design D4）。
         let text = '';
         let thought = '';
+        const calls: OpenAiChunkDelta['tool_calls'] = [];
+        const collectMachineEvent = (mEv: StreamMachineEvent): void => {
+          if (mEv.type === 'content') {
+            text += mEv.text;
+            return;
+          }
+          if (mEv.type === 'unclosed_block') {
+            toolEvents.emit('parse_recovered', 'unclosed_fence');
+            text += mEv.raw;
+            return;
+          }
+          const validated = validateToolCallPayload(mEv.payload, declaredNames ?? new Set());
+          if (!validated.ok) {
+            toolEvents.emit('parse_recovered', validated.reason, {
+              ...(validated.toolName !== undefined ? { toolNames: [validated.toolName] } : {}),
+            });
+            text += mEv.raw;
+            return;
+          }
+          for (const call of validated.calls) {
+            calls.push({
+              index: nextToolCallIndex,
+              id: call.id,
+              type: 'function',
+              function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+            });
+            nextToolCallIndex += 1;
+            emittedCallNames.push(call.name);
+            toolCallsEmitted += 1;
+          }
+        };
         for await (const ev of consumeUpstream(resp)) {
           if (input.signal.aborted) break;
           if (ev.kind === 'session') {
@@ -324,21 +561,56 @@ export async function* executeAssist(
             continue;
           }
           if (firstChunkMs === null) firstChunkMs = performance.now() - attemptStartMs;
-          if (ev.kind === 'text') text += ev.text ?? '';
-          else thought += ev.text ?? '';
+          if (ev.kind === 'text') {
+            if (machine === null) {
+              text += ev.text ?? '';
+            } else {
+              for (const mEv of machine.push(ev.text ?? '')) collectMachineEvent(mEv);
+            }
+          } else {
+            thought += ev.text ?? '';
+          }
         }
         if (!input.signal.aborted) {
-          // 裁决 1：非流式只产出整段 chunk + finish chunk，不带 role 首帧。
-          const delta: OpenAiChunkDelta = { content: text };
-          if (thought.length > 0) delta.reasoning_content = thought;
-          yield {
-            type: 'chunk',
-            data: chunkToSse(makeChatChunk(chatId, created, input.model, delta)),
-          };
-          yield {
-            type: 'chunk',
-            data: chunkToSse(makeChatChunk(chatId, created, input.model, {}, 'stop')),
-          };
+          if (machine !== null) {
+            for (const mEv of machine.flush()) collectMachineEvent(mEv);
+          }
+          if (calls.length > 0) {
+            // design D4：有调用时 message.content 为 null（content 不出帧）、
+            // tool_calls 按 index 逐帧、finish_reason 为 tool_calls；thought 保留。
+            if (thought.length > 0) {
+              yield {
+                type: 'chunk',
+                data: chunkToSse(makeChatChunk(chatId, created, input.model, { reasoning_content: thought })),
+              };
+            }
+            for (const call of calls) {
+              yield {
+                type: 'chunk',
+                data: chunkToSse(makeChatChunk(chatId, created, input.model, { tool_calls: [call] })),
+              };
+            }
+            toolEvents.emit('calls_emitted', 'ok', {
+              callCount: toolCallsEmitted,
+              toolNames: emittedCallNames,
+            });
+            yield {
+              type: 'chunk',
+              data: chunkToSse(makeChatChunk(chatId, created, input.model, {}, 'tool_calls')),
+            };
+          } else {
+            // 裁决 1：非流式只产出整段 chunk + finish chunk，不带 role 首帧。
+            const delta: OpenAiChunkDelta = { content: text };
+            if (thought.length > 0) delta.reasoning_content = thought;
+            yield {
+              type: 'chunk',
+              data: chunkToSse(makeChatChunk(chatId, created, input.model, delta)),
+            };
+            yield {
+              type: 'chunk',
+              data: chunkToSse(makeChatChunk(chatId, created, input.model, {}, 'stop')),
+            };
+          }
         } else {
           outcome = { kind: 'cancelled' };
         }

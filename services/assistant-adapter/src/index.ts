@@ -100,6 +100,12 @@ async function main(): Promise<void> {
       provider: new StaticTokenCredentialProvider(config.bearerToken),
       onLedger: ledger.onLedger,
       metrics: createAttemptMetrics(registry),
+      // 工具模拟结构化事件（design D8）：与访问日志同一 JSON 出口。
+      // 事件字段固定且脱敏（工具名哈希），event.msg 覆盖外层 msg 使行内
+      // msg 恒为 tool_simulation，便于按事件类型检索。
+      onToolEvent: (event) => {
+        log.info(event, 'tool simulation event');
+      },
     },
   });
 

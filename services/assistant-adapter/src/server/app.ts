@@ -69,6 +69,7 @@ import { Registry } from 'prom-client';
 
 import { PgAdmissionStore } from '../admission/pg-store.js';
 import type { AdapterConfig } from '../config.js';
+import { resolveToolSimulationMode } from '../config.js';
 import {
   AdapterError,
   responseStatusFor,
@@ -76,6 +77,7 @@ import {
   type AdapterErrorBody,
 } from '../errors.js';
 import {
+  createToolEventEmitter,
   executeAssist,
   type ExecuteDeps,
   type ExecuteInput,
@@ -86,9 +88,11 @@ import { parseChatRequest, type ChatRequest } from '../protocol/openai-request.j
 import {
   assembleNonStreamResponse,
   type OpenAiChunk,
+  type OpenAiMessageToolCall,
 } from '../protocol/openai-response.js';
 import {
   DROPPED_PARAMS_HEADER,
+  TOOL_CALLING_HEADER,
   registerMetricsEndpoint,
   registerRequestLog,
   type RequestLog,
@@ -107,8 +111,9 @@ export interface AdapterAppDeps {
   /**
    * executeAssist 依赖中不属于本文件装配职责的部分，原样透传；
    * selector 与 config 由上面独立字段供给，不在此重复。
+   * onToolEvent（工具模拟结构化事件端口）可选：缺省不记事件。
    */
-  executor: Pick<ExecuteDeps, 'fetchImpl' | 'provider' | 'onLedger' | 'metrics'>;
+  executor: Pick<ExecuteDeps, 'fetchImpl' | 'provider' | 'onLedger' | 'metrics' | 'onToolEvent'>;
   /**
    * /metrics 暴露的 prom-client 注册表。生产装配把 executor 尝试指标
    * （createAttemptMetrics）与该注册表接同一个实例，使 /metrics 同时含
@@ -156,6 +161,11 @@ function respondAdapterError(reply: FastifyReply, correlationId: string, error: 
  * 非流式响应：完整消费生成器，把执行器的 SSE 帧聚合为单个 chat.completion JSON。
  * 聚合规则对齐裁决 1（整段 chunk + finish chunk，无 role 首帧）：文本取
  * delta.content/reasoning_content，元数据取帧内 id/created/model。
+ *
+ * 工具调用（add-adapter-tool-simulation design D4）：delta.tool_calls 按 index
+ * 合并（arguments 字符串拼接，id/name 以首片段为准），产出过 tool_calls 帧时
+ * message.tool_calls 为标准数组、message.content 为 null、finish_reason 为
+ * tool_calls（由 assembleNonStreamResponse 按调用存在性判定）。
  */
 async function respondNonStream(
   reply: FastifyReply,
@@ -167,6 +177,7 @@ async function respondNonStream(
   let model: string | undefined;
   let text = '';
   let thought = '';
+  const toolCallsByIndex = new Map<number, OpenAiMessageToolCall>();
   let error: AdapterError | undefined;
 
   for await (const event of generator) {
@@ -193,6 +204,22 @@ async function respondNonStream(
     if (delta?.role !== undefined) continue; // 首帧 role 不进聚合（防御：非流式路径不产出）
     if (delta?.content !== undefined) text += delta.content;
     if (delta?.reasoning_content !== undefined) thought += delta.reasoning_content;
+    if (delta?.tool_calls !== undefined) {
+      for (const toolCall of delta.tool_calls) {
+        const existing = toolCallsByIndex.get(toolCall.index);
+        if (existing === undefined) {
+          toolCallsByIndex.set(toolCall.index, {
+            id: toolCall.id,
+            type: 'function',
+            function: { name: toolCall.function.name, arguments: toolCall.function.arguments },
+          });
+        } else {
+          // OpenAI 流式语义：同一 index 的后续片段拼接 arguments；本实现当前
+          // 每调用只发一个完整片段，拼接规则保证对分段下发同样正确。
+          existing.function.arguments += toolCall.function.arguments;
+        }
+      }
+    }
     chatId ??= chunk.id;
     created ??= chunk.created;
     model ??= chunk.model;
@@ -209,7 +236,10 @@ async function respondNonStream(
     reply.raw.end();
     return;
   }
-  void reply.send(assembleNonStreamResponse(chatId, created, model, text, thought));
+  const toolCalls = [...toolCallsByIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, toolCall]) => toolCall);
+  void reply.send(assembleNonStreamResponse(chatId, created, model, text, thought, toolCalls));
 }
 
 /**
@@ -284,15 +314,28 @@ async function handleChatCompletions(
   // 上游段第 1 步：请求解析（结构非法 → 既有 invalid_request 路径：AdapterError →
   // 对外码 internal_error 的 OpenAI 兼容错误体，HTTP 状态 400；模型白名单未命中
   // → 受控 model_not_allowed 403，见 src/errors.ts 与 openai-request.ts）。
-  // 解析结果只用于本处理器的路由决策（stream/model）；executeAssist 仍接收原始
-  // body 并自行解析。
+  // 解析结果只用于本处理器的路由决策（stream/model/工具模式头）；executeAssist 仍接收
+  // 原始 body 并自行解析（同一入参与 callerId，两处结论一致）。callerId 供工具模拟灰度判定。
   let req: ChatRequest;
   try {
-    req = parseChatRequest(request.body, deps.config);
+    req = parseChatRequest(request.body, deps.config, { callerId: caller.callerId });
   } catch (err) {
     const error = err instanceof AdapterError
       ? err
       : new AdapterError({ kind: 'invalid_request', detail: String(err), cause: err });
+    // 工具协议校验类 400 记 request_rejected 结构化事件（design D7）。
+    // model 在工具校验前必已通过校验，从请求体防御性回读；失败场景仅影响日志字段。
+    if (error.toolReason !== undefined) {
+      const bodyModel = (request.body as { model?: unknown } | null)?.model;
+      const toolEvents = createToolEventEmitter({
+        correlationId,
+        callerId: caller.callerId,
+        model: typeof bodyModel === 'string' ? bodyModel : 'unknown',
+        sink: deps.executor.onToolEvent,
+        nameAllowlist: deps.config.toolSimulation?.nameLogAllowlist ?? [],
+      });
+      toolEvents.emit('request_rejected', error.toolReason as Parameters<typeof toolEvents.emit>[1]);
+    }
     respondAdapterError(reply, correlationId, error);
     return;
   }
@@ -301,6 +344,9 @@ async function handleChatCompletions(
   if (req.droppedParams.length > 0) {
     reply.header(DROPPED_PARAMS_HEADER, req.droppedParams.join(','));
   }
+  // 工具调用模式头（design D9）：本请求对 caller 的模拟结论，simulated|disabled。
+  // 与丢弃头同机制：流式随首帧 writeHead 的 reply.getHeaders() 一并下发。
+  reply.header(TOOL_CALLING_HEADER, req.toolMode === 'simulated' ? 'simulated' : 'disabled');
 
   // 客户端断开 → 取消上游与生成器。三条互补信号收敛到同一个 AbortController：
   // - reply.raw 'close' 且响应未写完：跨版本可靠的断开信号（与共享包 admissionHook
@@ -375,10 +421,20 @@ function handleListModels(
     return;
   }
   const patterns = request.callerModelPatterns ?? [];
+  // 能力声明（design D9）：模拟对该 caller 生效时 simulated，否则 unsupported。
+  // simulated 语义是「提示词文本模拟」而非 GE 原生函数调用（README 与探针报告写明）；
+  // 探针 no-go 部署不打开开关，字段恒 unsupported。
+  const toolCalling = resolveToolSimulationMode(deps.config, caller.callerId);
   const data = Object.keys(deps.config.modelMap)
     .filter((model) => matchModelPattern(model, patterns))
     .sort()
-    .map((model) => ({ id: model, object: 'model', created: MODELS_CREATED_UNIX_SECONDS, owned_by: MODELS_OWNED_BY }));
+    .map((model) => ({
+      id: model,
+      object: 'model',
+      created: MODELS_CREATED_UNIX_SECONDS,
+      owned_by: MODELS_OWNED_BY,
+      capabilities: { tool_calling: toolCalling },
+    }));
   void reply.send({ object: 'list', data });
 }
 
