@@ -24,11 +24,13 @@ linux/amd64。镜像在 arm64 构建机上交叉构建，全部走占位符，�
 2. 集群：kubectl 可连九江集群，`kubectl auth can-i create deploy -n <NAMESPACE>`
    返回 yes。
 3. 镜像仓库：九江可拉取的 registry 地址与项目/命名空间名。
-4. 主机目录（seat-agent 所在池节点）：
-   - `/data/identities` 已创建，属主 uid 1000，权限 0700。
-   - agy CLI 无需主机预置：已内置在 seat-agent 镜像 `/opt/agy`（Dockerfile
-     agy-install 层，下载时强校验发布物 sha256 并生成安装收据）。升级 agy =
-     改 Dockerfile 的 `AGY_*` ARG 重建镜像滚动。
+4. 身份授权态备份源（seat-agent）：
+   - 共享 MinIO 现存实例可达（九江 infra 命名空间，端点见「授权态存储」章节）；
+   - jupiter 专用 bucket 已创建、独立 AccessKey 已申请（minio-console 操作，见
+     「授权态存储」章节）；
+   - 池节点无任何主机目录前置：授权态工作集是 Pod 内 emptyDir，agy CLI 已内置
+     在 seat-agent 镜像 `/opt/agy`。升级 agy = 改 Dockerfile 的 `AGY_*` ARG 重建
+     镜像滚动。
 5. 数据库：PG 与 Redis 地址、账号、两个 schema 已规划（见「数据库约定」）。
 
 ## 部署顺序
@@ -174,21 +176,23 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
 
 ## seat-agent 上线前置与身份准备（通道二派发，add-seat-dispatch）
 
-### 池节点主机前置（runbook §4 同源，节点上手工执行一次）
+### 池节点主机前置
 
-1. `/data/identities` 存在、属主 uid 1000、权限 0700：hostPath 不受 fsGroup 管，
-   k8s 不代为 chown；`sudo install -d -o 1000 -g 1000 -m 0700 /data/identities`。
-2. agy 发布物无需主机预置：seat-agent 镜像已内置 `/opt/agy/antigravity` 与安装收据
-   `/opt/agy/receipt.json`（Dockerfile agy-install 层，构建期校验 tar 包 sha256、按
-   解包后二进制写收据）；模板 `AGY_AGENT_AGY_BIN`/`AGY_AGENT_RECEIPT_PATH` 已指向
-   镜像内路径，无需替换。升级 agy = 改 Dockerfile `AGY_*` ARG 重建镜像滚动。
+无。授权态工作集是 Pod 内 emptyDir（initContainer 从共享 MinIO 拉取，sidecar
+周期回写），agy CLI 已内置在 seat-agent 镜像 `/opt/agy/antigravity` 与收据
+`/opt/agy/receipt.json`（构建期校验 tar 包 sha256、按解包后二进制写收据）；
+模板 `AGY_AGENT_AGY_BIN`/`AGY_AGENT_RECEIPT_PATH` 已指向镜像内路径。主机既不需
+`/data/identities` 也不需 `/opt/agy`。
 
-### 身份目录与凭据灌入（用户所有权步骤，Agent 不经手凭据明文）
+### 授权态初灌（用户所有权步骤，Agent 不经手凭据明文）
 
-1. 每个池身份在 `/data/identities/<identityId>/` 下准备 agy 授权态目录（identityId
-   与 `POST /admin/v1/identities` 登记的 `identity_id` 一致）。
-2. 凭据来源与灌入方式由用户提供（GE ADC 已在 seat-agent-secret 的 adc.json，身份级
-   agy 授权态按 E8 结论核对键名后灌入）；目录属主保持 uid 1000。
+初灌把每个池身份的 agy 授权态目录推入共享 MinIO 专用 bucket；之后 Pod 起动经
+initContainer 拉取，不再依赖任何节点本地目录。具体操作见下节「授权态存储」。
+
+1. 每个池身份准备 agy 授权态目录 `<local-dir>/<identityId>/`（identityId 与
+   `POST /admin/v1/identities` 登记的 `identity_id` 一致）。
+2. 凭据来源由用户提供（GE ADC 已在 seat-agent-secret 的 adc.json，身份级 agy
+   授权态按 E8 结论核对键名后灌入）。
 3. `POST /admin/v1/identities` 登记身份（channel=channel2、allowed_models 含
    `agy-gemini-4-carbon`、凭据卷引用 credential_ref 指向目录名），再
    `POST /v1/identities/:identityId/start`（seat-agent 面）或由管理面触发启动。
@@ -203,6 +207,70 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
   `agent-service-token` 必须同值（不一致时派发调用被 401 拒绝，表现为 502）。
 - 本地回合超时 `DISPATCH_ROUND_TIMEOUT_MS` 默认 90000，必须小于并发租约 TTL
   （源码 DEFAULT_LEASE_TTL_MS=120000）。
+
+## 授权态存储（共享 MinIO 备份恢复式，add-identity-state-store）
+
+### 备份源接入参数
+
+- 实例：九江集群现存共享 MinIO（infra 命名空间，helm 安装 4 副本分布式；
+  开源 MinIO 已于 2026-04-25 归档且分发下架，本仓不自建实例，复用现存）。
+- 端点：`<MINIO_ENDPOINT_URL>`，参考值 `http://minio.infra.svc.cluster.local:9000`
+  （对齐 new-pms 等参考应用的 `MINIO_ENDPOINT` 接线；scheme 按 `MINIO_SECURE`
+  现场核对）。
+- bucket：`jupiter-identities`（jupiter 专用，minio-console 创建）。
+- 凭据：jupiter 专用 AccessKey/SecretKey（minio-console 申请，不使用 root 凭据），
+  填入 `minio-credentials` Secret；消费端经 rclone 环境变量配置（force-path-style）。
+- 授权态布局：bucket 内 `<identityId>/` 前缀与本地 `AGENT_IDENTITY_ROOT/<identityId>/`
+  一一对应；pull/push 均整目录 `rclone copy`（只新增/更新、不删除）。
+
+### 初灌步骤（凭据明文不经手 Agent）
+
+```bash
+# 1) 端口转发共享 MinIO（infra 命名空间）到本地
+kubectl port-forward -n infra svc/minio 9000:9000
+
+# 2) 本地 rclone 配置（另开终端；MinIO 为 path-style S3）
+export RCLONE_CONFIG_S3_TYPE=s3
+export RCLONE_CONFIG_S3_ENDPOINT=http://127.0.0.1:9000
+export RCLONE_CONFIG_S3_ACCESS_KEY_ID=<jupiter 专用 AccessKey>
+export RCLONE_CONFIG_S3_SECRET_ACCESS_KEY=<jupiter 专用 SecretKey>
+export RCLONE_CONFIG_S3_FORCE_PATH_STYLE=true
+
+# 3) 推入授权态目录（每个身份一个前缀；推完 rclone lsf 核对）
+rclone copy /path/to/identities/agy-seat-01 s3:jupiter-identities/agy-seat-01
+rclone lsf s3:jupiter-identities/
+```
+
+### 运行语义与恢复
+
+- Pod 起动：initContainer `pull` 等备份源就绪（有限重试，默认 15×4s）后整目录拉取；
+  备份源不可达则 Pod 起动失败重试（fail-fast），空桶为无操作。
+- 运行期：sidecar 每 `SYNC_INTERVAL_SECONDS`（默认 60s）回写一次；本地删除不传播
+  到备份源。
+- Pod 终止：sidecar preStop 补一次最终回写。
+- 节点漂移/重建：新 Pod 仅依赖备份源拉取恢复，原节点无本地状态依赖。
+
+### 边界（如实标注，不得冒充已解决）
+
+1. 回写损失窗口 = 回写间隔 + 在途写入；崩溃落在窗口内，最近一轮变更丢失。
+2. 令牌轮换风险：agy refresh_token 轮换撞上损失窗口，该身份授权态可能失效，
+   需重新初灌（按 GE 令牌约 1 小时续期节奏，60s 窗口撞上概率低）。
+3. 共享实例无网络层隔离：jupiter 无 egress 默认拒绝、infra 无 netpol，跨命名空间
+   可达（与现网消费方同姿态）；靠独立 AccessKey 与专用桶隔离。
+4. 集群内明文传输（scheme 为 http 时）；TLS 登记后续加固。
+5. 单属主假设：同一身份同时只由一个 Pod 运行（每池节点一条 Deployment + Recreate，
+   跨节点漂移仅发生在原 Pod 消失后；派发租约兜底运行期互斥）。
+
+### 回滚（回到节点绑定模式）
+
+身份卷换回 hostPath 模板（git 历史 `identity-state-store` 合并前版本）：
+`/data/identities` hostPath + 手工灌目录，删除 initContainer 与 sidecar。存储实例
+无需任何变更；回滚后备份源中数据保留，可随时再次切换。
+
+### 版本记录
+
+- state-sync 镜像：alpine 3.22 基线，rclone v1.69.3（alpine 包版本，构建日志可查）；
+  升级 = 改 Dockerfile 基线 tag 重建推送。
 
 ## 占位符替换清单
 
@@ -224,6 +292,8 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
 | `<ADC_JSON_CONTENT_PLACEHOLDER>` | seat-agent.yaml | GE ADC 凭证 JSON 全文（服务账号密钥），来自 GE 准备流程（Virgo 号池设计 B 册）；禁止入库 |
 | `<GEMINI_API_KEY_IF_USED>` 等 4 个授权键 | seat-agent.yaml | agy 授权占位；agy CLI 实际消费点在 vendor 内，现场接线前按 E8 设计核对 |
 | `<POOL_NODE_LABEL_KEY>` / `<POOL_NODE_LABEL_VALUE>` | seat-agent.yaml | 池节点标签（如 `kubernetes.io/hostname: jiujiang-pool-01`） |
+| `<MINIO_ACCESS_KEY>` / `<MINIO_SECRET_KEY>` | seat-agent.yaml | 授权态备份源（共享 MinIO）的 jupiter 专用凭据，minio-console 申请；不使用 root 凭据，禁止入库 |
+| `<MINIO_ENDPOINT_URL>` | seat-agent.yaml | 备份源端点（含 scheme），参考值 `http://minio.infra.svc.cluster.local:9000`；scheme 按 `MINIO_SECURE` 现场核对 |
 | `<POSTGRES_PASSWORD>` | postgres-redis-incluster.yaml | 仅试点：in-cluster PG 口令 |
 | `<STORAGE_CLASS_NAME>` | postgres-redis-incluster.yaml（注释内） | 仅试点：集群存储类；用默认 StorageClass 则不填 |
 | `<GE_PROJECT_ID>` / `<GE_APP_ID>` | assistant-adapter.yaml | GE 项目与引擎 ID，属标识不是凭据；取值来源见 Virgo 号池设计的 GE 准备流程 |

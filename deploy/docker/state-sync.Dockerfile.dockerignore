@@ -1,0 +1,5 @@
+# BuildKit 按 Dockerfile 路径自动加载本文件（deploy/docker/state-sync.Dockerfile
+# → deploy/docker/state-sync.Dockerfile.dockerignore），把仓库根 context 裁剪到
+# 同步脚本本体，其余一概不进构建上下文。
+**
+!deploy/docker/state-sync/state-sync.sh

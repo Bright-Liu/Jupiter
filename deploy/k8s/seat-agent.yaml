@@ -13,12 +13,14 @@
 # 打 Pod IP 将全部失败）。本模板把 token 设为 Secret 必填项、AGENT_LISTEN_HOST
 # 固定 0.0.0.0；Secret 不填 token 会导致 Pod 起来但探针全挂，属预期 fail 行为。
 #
-# 主机前置（九江现场，README 有步骤）：
-# - /data/identities 存在且属主 uid 1000、权限 0700（hostPath 不受 fsGroup 管，
-#   k8s 不会代为 chown，runbook §4）。
+# 授权态供给（add-identity-state-store，2026-12-28 用户拍板）：身份授权态工作集
+# 是 Pod 内 emptyDir，起动由 initContainer 从共享 MinIO（九江 infra 现存实例）
+# 拉取，sidecar 周期回写 + preStop 最终回写；主机不再需要 /data/identities 与
+# /opt/agy 任何 hostPath。备份源接入参数与五项边界（损失窗口/令牌轮换/共享实例
+# 无网络隔离/明文传输/单属主）见 README「授权态存储」章节。
+# 回滚：身份卷换回 hostPath 模板即回到节点绑定模式（git 历史）。
 # agy 供给：agy CLI 与安装收据已内置在 seat-agent 镜像 /opt/agy（Dockerfile
-# agy-install 层，2026-12-28 用户拍板的镜像内置方案），主机不再需要 /opt/agy。
-# 升级 agy = 改 Dockerfile 的 AGY_* ARG 重建镜像并滚动本 Deployment。
+# agy-install 层）。升级 agy = 改 Dockerfile 的 AGY_* ARG 重建镜像并滚动本 Deployment。
 apiVersion: v1
 kind: Secret
 metadata:
@@ -41,6 +43,23 @@ stringData:
   google-api-key: "<GOOGLE_API_KEY_IF_USED>"
   agy-adc-auth: "<AGY_ADC_AUTH_IF_USED>"
   dsh-agy-local-key: "<DSH_AGY_LOCAL_KEY_IF_USED>"
+---
+# 授权态备份源（九江共享 MinIO，infra 命名空间现存实例）接入凭据
+# （add-identity-state-store）。AccessKey 由现场经 minio-console 为 jupiter
+# 专用申请（对齐 new-pms 等参考应用的「每应用独立凭据」模式），
+# 不使用 MinIO root 凭据；凭据明文不经手 Agent、不入仓库。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-credentials
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/name: seat-agent
+    app.kubernetes.io/part-of: jupiter
+type: Opaque
+stringData:
+  minio-access-key: "<MINIO_ACCESS_KEY>"
+  minio-secret-key: "<MINIO_SECRET_KEY>"
 ---
 # ClusterIP Service：seat-router 派发栈经它访问本服务（add-seat-dispatch tasks.md 3.1
 # 补齐——k8s-deployment 规格本就要求 Deployment 与 Service 模板成对，本文件此前缺失）。
@@ -75,7 +94,8 @@ spec:
   # 初值 1（试点单池节点）；扩池节点时每个节点一条同构 Deployment/改用
   # DaemonSet 归后续 change，README 遗留项有登记。
   replicas: 1
-  # hostPath 身份卷同一节点独占，滚动期不留双写窗口。
+  # 身份授权态工作集是 Pod 私有 emptyDir（单向同步到共享 MinIO），Recreate
+  # 避免滚动期双 Pod 同时回写同一 bucket 前缀（单属主边界，design D5）。
   strategy:
     type: Recreate
   selector:
@@ -132,6 +152,55 @@ spec:
             requests:
               cpu: 100m
               memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+        # 拉取授权态：等备份源就绪（有限重试）后整目录 rclone copy 到本地
+        # 工作集。备份源不可达即 init 失败、主容器不起动（spec fail-fast）；
+        # 空桶为无操作，等待初灌推入。
+        - name: seed-identities
+          image: <REGISTRY>/<PROJECT>/state-sync:<GIT_SHA>
+          command: ["pull"]
+          env:
+            # rclone remote 配置走环境变量（无配置文件落盘）；两处同步容器
+            # 与本 init 配置一致，改动须三处同步。
+            - name: RCLONE_CONFIG_S3_TYPE
+              value: s3
+            - name: RCLONE_CONFIG_S3_ENDPOINT
+              # 现场按 MINIO_SECURE 核对 scheme；参考值对齐 new-pms 接线：
+              # http://minio.infra.svc.cluster.local:9000
+              value: "<MINIO_ENDPOINT_URL>"
+            - name: RCLONE_CONFIG_S3_FORCE_PATH_STYLE
+              value: "true"
+            - name: RCLONE_CONFIG_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: minio-access-key
+            - name: RCLONE_CONFIG_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: minio-secret-key
+            - name: IDENTITY_BUCKET
+              value: jupiter-identities
+            - name: IDENTITY_LOCAL_DIR
+              value: /data/identities
+          volumeMounts:
+            - name: identities
+              mountPath: /data/identities
+            - name: tmp
+              mountPath: /tmp
+          # 安全基线与既有容器一致：只读镜像与根文件系统、写 emptyDir，无 capability。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
             limits:
               cpu: 500m
               memory: 256Mi
@@ -192,7 +261,7 @@ spec:
                   key: dsh-agy-local-key
                   optional: true
           # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
-          # agy 运行树（emptyDir）、身份目录（hostPath）本就可写；临时文件走
+          # agy 运行树与身份工作集（emptyDir）本就可写；临时文件走
           # emptyDir 挂载的 /tmp。⚠️ agy CLI 若在运行树与 /tmp 之外写盘（如
           # $HOME/.config），会被只读根文件系统挡住，属 E1/E8 真机验证项。
           securityContext:
@@ -239,15 +308,65 @@ spec:
               memory: 1Gi
           # 资源初值为保守估计；agy CLI 子进程与 agent 同 Pod cgroup，
           # limits 是 agent + 全部活跃 agy 子进程的合计上限，待压测校准。
+        # 回写 sidecar：每 SYNC_INTERVAL_SECONDS 把本地工作集 rclone copy 到
+        # 共享 MinIO（只新增/更新、不传播删除）；失败只记日志不退出（spec
+        # 「回写失败不致命」）。preStop 在 Pod 终止前补一次最终回写。
+        - name: sync-identities
+          image: <REGISTRY>/<PROJECT>/state-sync:<GIT_SHA>
+          command: ["push"]
+          env:
+            # 与 seed-identities init 的 rclone 配置一致，改动须三处同步。
+            - name: RCLONE_CONFIG_S3_TYPE
+              value: s3
+            - name: RCLONE_CONFIG_S3_ENDPOINT
+              value: "<MINIO_ENDPOINT_URL>"
+            - name: RCLONE_CONFIG_S3_FORCE_PATH_STYLE
+              value: "true"
+            - name: RCLONE_CONFIG_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: minio-access-key
+            - name: RCLONE_CONFIG_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: minio-secret-key
+            - name: IDENTITY_BUCKET
+              value: jupiter-identities
+            - name: IDENTITY_LOCAL_DIR
+              value: /data/identities
+            # 回写间隔即损失窗口下界（design D4）：默认 60s，现场可调。
+            - name: SYNC_INTERVAL_SECONDS
+              value: "60"
+          volumeMounts:
+            - name: identities
+              mountPath: /data/identities
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          lifecycle:
+            preStop:
+              exec:
+                command: ["state-sync", "push-final"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
       volumes:
         - name: agy-shell-runtime
           emptyDir: {}
         - name: tmp
           emptyDir: {}
         - name: identities
-          hostPath:
-            path: /data/identities
-            type: DirectoryOrCreate
+          emptyDir: {}
         - name: ge-credentials
           secret:
             secretName: seat-agent-secret

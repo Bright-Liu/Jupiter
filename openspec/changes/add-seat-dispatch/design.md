@@ -57,7 +57,7 @@ dispatch → `POST /v1/identities/:identityId/rounds`，体为 `{correlation_id,
 
 - Dockerfile 新增 `agy-install` 阶段：按 ARG 指定的 URL 下载 linux-x64 发布物，`sha256sum` 对 tar 包强校验，解包单文件 `antigravity` 到 `/opt/agy`，并对解包后二进制算摘要写收据 `/opt/agy/receipt.json`（与 version-pin `writeReceipt` 同构：`{version, sha256, installed_at}`）。收据摘要必须是解包后二进制的摘要——`verifyAgyBinary` 启动校验算的是磁盘文件本身，不是 tar 包。
 - 默认发布物取自知识库 paseo-agy-acp `ensure-managed-kernel.ts` 记录：版本 `1.6.2-5702762789470208`，sha256 `5d27b2b2…190736a`（知识库正文写的 1.5.29 已过时，以 OSS 仓库源码为准）。
-- `deploy/k8s/seat-agent.yaml` 删除 `agy-bin` hostPath 卷与挂载，`AGY_AGENT_AGY_BIN=/opt/agy/antigravity`、`AGY_AGENT_RECEIPT_PATH=/opt/agy/receipt.json` 直接用镜像内路径；身份授权态仍走 `/data/identities` hostPath（身份数据不进镜像）。
+- `deploy/k8s/seat-agent.yaml` 删除 `agy-bin` hostPath 卷与挂载，`AGY_AGENT_AGY_BIN=/opt/agy/antigravity`、`AGY_AGENT_RECEIPT_PATH=/opt/agy/receipt.json` 直接用镜像内路径；身份授权态后续由 add-identity-state-store 改为「emptyDir 工作集 + 共享 MinIO 备份恢复式」（同日用户拍板），`/data/identities` hostPath 一并废除。
 - 取舍：镜像变大（解包后约 670MB），换主机零预置与版本随镜像可追溯；出海下载只发生在构建机，集群侧零外网需求。
 
 ## Risks / Trade-offs

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 六镜像交叉构建发布脚本（add-k8s-deployment，assistant-adapter 于 2026-12-26 追加）。
+# 六镜像交叉构建发布脚本（add-k8s-deployment，assistant-adapter 于 2026-12-26 追加，
+# state-sync 于 add-identity-state-store 2026-12-28 追加）。
 #
 # 用途：从仓库根把六个服务镜像构建为 linux/amd64 并打 git-sha tag，
 # 供九江 k8s 现场拉取。构建机是 arm64 macOS，靠 buildx + QEMU/Rosetta
@@ -30,7 +31,7 @@
 set -euo pipefail
 
 usage() {
-  echo "用法: $0 <seat-router|seat-ledger|seat-agent|agy-shell|web-console|assistant-adapter> [--push]" >&2
+  echo "用法: $0 <seat-router|seat-ledger|seat-agent|agy-shell|web-console|assistant-adapter|state-sync> [--push]" >&2
   echo "必填环境变量: JUPITER_REGISTRY JUPITER_PROJECT（缺失即退出）" >&2
   exit 2
 }
@@ -51,6 +52,7 @@ case "$SERVICE" in
   agy-shell)    DOCKERFILE="services/agy-shell/Dockerfile" ;;
   web-console)  DOCKERFILE="deploy/docker/web-console.Dockerfile" ;;
   assistant-adapter) DOCKERFILE="services/assistant-adapter/Dockerfile" ;;
+  state-sync)   DOCKERFILE="deploy/docker/state-sync.Dockerfile" ;;
   *) echo "未知服务: $SERVICE（可选值见 usage）" >&2; usage ;;
 esac
 
