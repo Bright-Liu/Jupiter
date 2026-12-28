@@ -1,0 +1,242 @@
+{
+  "__inputs": [],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "通道二（seat-agent → agy）运行观测。当前全部为待埋点占位，承接 harden-agy-runtime 2.1。",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "看板口径",
+      "id": 1,
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "**本看板当前没有 ready 面板。** seat-agent 未部署（E1 凭证阻塞）且只有 `/healthz` 与 `/v1/*`，无 `/metrics` 端点；agy-shell 仅 127.0.0.1 回环监听，其进程内计数（JSON 快照）不能被集群直抓，须经 seat-agent `/metrics` 聚合。\n\n全部面板为待埋点占位，承接 harden-agy-runtime 2.1（指标端点与七信号）；指标上线后补曲线面板。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：agy 回合耗时",
+      "id": 2,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：通道二回合端到端耗时分布（对照通道一的 TTFT/端到端口径）。\n\n指标：无已登记指标（agy 进程内有回合计数，未暴露）。\n承接：harden-agy-runtime 2.1。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：回合取消数",
+      "id": 3,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：客户端中断/超时导致的回合取消计数（流式 Ctrl-C 抽验对应症状）。\n\n指标：无已登记指标。\n承接：harden-agy-runtime 2.1。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：MCP 超时数",
+      "id": 4,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：agy 会话内 MCP 调用超时计数。\n\n指标：无已登记指标。\n承接：harden-agy-runtime 2.1。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：身份健康失败数",
+      "id": 5,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：池身份健康检查失败计数（/healthz 的 healthy 计数之外的时序化）。\n\n指标：无已登记指标（当前仅 /healthz 快照，healthy:0 属刚启动正常态）。\n承接：harden-agy-runtime 2.1。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：agy 进程 RSS",
+      "id": 6,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：agy 进程内存驻留集曲线（对照 seat-agent 容器 limit）。\n\n指标：无已登记指标。\n承接：harden-agy-runtime 2.1。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：进程启动失败数",
+      "id": 7,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：agy 进程启动失败计数（运行树灌入失败、二进制收据校验失败等）。\n\n指标：无已登记指标（agy 进程内有启动失败计数，未暴露）。\n承接：harden-agy-runtime 2.1。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：agy 版本漂移",
+      "id": 8,
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：金丝雀版本与基线版本不一致的观测。\n\n指标（提案名）：`jupiter_agy_version_info{track,version}`（契约登记承接 harden-agy-runtime 追加，其任务 2.1 七信号未含版本指标）。\n\n过渡口径（告警侧已 ready）：过渡规则用 `kube_pod_container_info` 的 image 标签计数 >1 持续 30m 覆盖镜像分叉；看板侧不做替代曲线（镜像 tag ≠ agy 内嵌版本，画出来会误导）。\n\n关联告警：JupiterAgyVersionDrift（partial，处置见 runbook：暂停通道二并跑回归）。",
+        "mode": "markdown"
+      }
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "jupiter",
+    "observability"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m",
+      "15m",
+      "30m",
+      "1h",
+      "2h",
+      "1d"
+    ]
+  },
+  "timezone": "browser",
+  "title": "Jupiter 通道二 agy/seat-agent",
+  "uid": "jupiter-channel2-agy",
+  "version": 1,
+  "weekStart": ""
+}

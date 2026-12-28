@@ -27,6 +27,7 @@ import {
   createUpstreamFaultDisposition,
 } from './routes/chat-dispatch.js';
 import { createAnthropicMessagesHandler } from './routes/anthropic-messages.js';
+import { createResponsesDispatchHandler } from './routes/responses-dispatch.js';
 import { registerModelsRoutes } from './routes/models.js';
 import { CandidateSelector } from './scheduling/candidate-selector.js';
 import { DispatchService } from './scheduling/dispatch-service.js';
@@ -273,6 +274,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
         intervalMs: config.schedulingEventPruneIntervalMs,
         batchSize: config.schedulingEventPruneBatchSize,
       },
+      responsesCompatDropUnsupported: config.responsesCompatDropUnsupported,
     });
     dispatchHandler = stack;
     schedulingBackground = stack.background;
@@ -282,6 +284,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
     admission: createAdmissionHook({ callerAuth, rpmLimiter, concurrency, metrics }),
     dispatch: dispatchHandler?.chat,
     anthropicDispatch: dispatchHandler?.messages,
+    responses: dispatchHandler?.responses,
   });
   await app.listen({ port: config.port, host: '0.0.0.0' });
 
@@ -334,9 +337,12 @@ function assembleDispatchStack(deps: {
   lease: { ttlMs: number; renewEnabled: boolean; renewIntervalMs: number };
   stickyRenewEnabled: boolean;
   eventRetention: { enabled: boolean; days: number; intervalMs: number; batchSize: number };
+  /** Responses 兼容丢弃开关（add-openai-responses-api，默认 false 严格）。 */
+  responsesCompatDropUnsupported: boolean;
 }): {
   chat: InferenceRouteDeps['dispatch'];
   messages: InferenceRouteDeps['anthropicDispatch'];
+  responses: InferenceRouteDeps['responses'];
   background: SchedulingBackgroundComponents;
 } {
   const identityRepository = new IdentityRepository(deps.pool);
@@ -480,8 +486,8 @@ function assembleDispatchStack(deps: {
     redis: deps.reconcileRedis,
   };
 
-  // 同一 DispatchService 两个协议面（add-anthropic-messages-api D1）：chat 字节直通、
-  // messages 转换翻译；准入、租约、粘滞与取消链完全共享。
+  // 同一 DispatchService 三个协议面（add-anthropic-messages-api / add-openai-responses-api D1）：
+  // chat 字节直通、messages 转换翻译、responses 无状态子集翻译；准入、租约、粘滞与取消链完全共享。
   return {
     chat: createChatCompletionsHandler({
       dispatch: dispatchService,
@@ -490,6 +496,11 @@ function assembleDispatchStack(deps: {
     messages: createAnthropicMessagesHandler({
       dispatch: dispatchService,
       roundTimeoutMs: deps.roundTimeoutMs,
+    }),
+    responses: createResponsesDispatchHandler({
+      dispatch: dispatchService,
+      roundTimeoutMs: deps.roundTimeoutMs,
+      dropUnsupported: deps.responsesCompatDropUnsupported,
     }),
     background,
   };

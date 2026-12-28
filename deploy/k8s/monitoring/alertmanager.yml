@@ -1,0 +1,43 @@
+# Alertmanager 配置（add-observability-stack，design D9 逐字采用）。
+# raw 文件与 alertmanager-config.yaml（ConfigMap alertmanager-config 的
+# alertmanager.yml 键）内容逐字节相同；修改本文件后必须同步 ConfigMap。
+# 命名空间：<MONITORING_NAMESPACE>；挂载路径：/etc/alertmanager/config。
+# 凭证红线：本文件不出现任何真实或编造的 webhook URL、SMTP 参数、签名密钥，
+# 仓库只允许 <WEBHOOK_URL_PLACEHOLDER> 这类占位字样。
+route:
+  receiver: default-log-only
+  group_by: ["alertname", "severity", "namespace"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ["severity=critical"]
+      receiver: default-log-only  # 用户提供接收器后切到 critical-notify
+      group_wait: 10s
+      repeat_interval: 1h
+    - matchers: ["severity=info"]
+      receiver: default-log-only
+      repeat_interval: 12h
+receivers:
+  # 零 *_configs：无外部集成，告警仅 Alertmanager UI（port-forward 9093）、
+  # Prometheus Alerts 页与组件日志可见。
+  # 通知通道接入选型见 design D9 表：飞书/企微需轻量转接器（另立评审）；
+  # 邮件走原生 email_configs 且密码用 password_file 引用 Secret 挂载；
+  # webhook/SMTP 凭证只进 alertmanager-notification-secret，本仓库只留
+  # <WEBHOOK_URL_PLACEHOLDER> 占位字样。
+  - name: default-log-only
+inhibit_rules:
+  # 依赖探针失败（critical）抑制同命名空间的 warning，避免一次 PG 故障刷屏。
+  - source_matchers: ["alertname=JupiterDependencyProbeFailed", "severity=critical"]
+    target_matchers: ["severity=warning"]
+    equal: ["namespace"]  # equal 对齐规则真实携带的 namespace 标签
+  # 抓取目标 down 抑制同命名空间的 Pod 类告警（target down 多为抓取面问题，
+  # Pod 侧症状由 target down 一条代表）。
+  - source_matchers: ["alertname=JupiterScrapeTargetDown"]
+    target_matchers:
+      - 'alertname=~"JupiterPodReadyFailing|JupiterWorkloadUnavailable"'
+    equal: ["namespace"]  # equal 对齐规则真实携带的 namespace 标签
+# 抑制边界：条款 403（JupiterTermsClause403Frozen）是独立关键告警，不被任何
+# 依赖类告警抑制；禁止新增会吞掉它的抑制规则。
+# 静默一律走 Alertmanager UI 或 amtool silence add（PVC 持久化，到期自动解除），
+# 禁止改本文件做临时静默。

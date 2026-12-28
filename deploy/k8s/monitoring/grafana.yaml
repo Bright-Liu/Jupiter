@@ -1,0 +1,188 @@
+# grafana 部署模板（add-observability-stack，design D2/D4/D10/D12）。
+#
+# 组件职责：看板可视化，经 provisioning 自动装载数据源与看板，免手工导入。
+# 端口 3000；健康端点 GET /api/health。数据源指向集群内
+# http://prometheus:9090（uid 固定 prometheus，由 grafana-datasources
+# ConfigMap 交付）；看板 JSON 由 grafana-dashboards ConfigMap 交付，
+# provider 由 grafana-dashboard-provider ConfigMap 交付，本文件只按名挂载。
+#
+# 访问路径：不建 Ingress/TLS，仅 kubectl port-forward svc/grafana 3000
+# （design D2/D12）。匿名访问与自助注册双关，管理员凭据走下方 Secret。
+#
+# Deployment 不能用 volumeClaimTemplates（那是 StatefulSet 字段），所以
+# PVC 是独立资源 grafana-data，经 volumes.claimName 挂载。
+#
+# 镜像与地址占位符全部进 deploy/k8s/monitoring/README.md 的替换清单。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana-admin-secret
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: jupiter-observability
+type: Opaque
+stringData:
+  # 管理员账号与密码。密码 apply 时生成（如 openssl rand -hex 16）或由用户
+  # 提供；禁止提交真实值（README 占位符替换清单）。
+  admin-user: "<GRAFANA_ADMIN_USER>"
+  admin-password: "<GRAFANA_ADMIN_PASSWORD>"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-data
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  # 现场存储类未知；集群默认 StorageClass 可用则留空即可（不写该字段），
+  # 否则填 <STORAGE_CLASS_NAME>（对齐 postgres-redis-incluster.yaml 约定）。
+  # storageClassName: <STORAGE_CLASS_NAME>
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  replicas: 1
+  # Recreate 而非 RollingUpdate：单副本 + RWO PVC，滚动期新 Pod 抢不到卷
+  # （local-path 类 WaitForFirstConsumer 存储会卡 Pending）；先杀后起无窗口
+  # 要求（看板短暂不可用不影响业务，同 seat-ledger 的取舍）。
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: grafana
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: grafana
+        app.kubernetes.io/part-of: jupiter-observability
+    spec:
+      # 不访问 k8s API，不挂 ServiceAccount token。
+      automountServiceAccountToken: false
+      # 安全基线：官方 grafana 镜像以 grafana 用户（uid/gid 472）运行；
+      # fsGroup 让 PVC 归 gid 472，sqlite 与插件目录可写。
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+      containers:
+        - name: grafana
+          # 上游镜像 grafana/grafana:12.4.18（docker.io），digest 经
+          # docker buildx imagetools inspect 核实；经 Harbor 代理缓存项目获取。
+          image: <REGISTRY>/<PROJECT>/grafana/grafana@sha256:89a5cff883122647a8e6bedd628d747264cc657c0bdedc04e9e281388bff8dcc
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-admin-secret
+                  key: admin-user
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-admin-secret
+                  key: admin-password
+            # 关闭匿名访问与自助注册（design D12）：看板数据含 caller_id 等
+            # 运营口径，仅限管理员经 port-forward 查看。
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "false"
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # 需要写的目录全部用卷挂载：数据在 /var/lib/grafana（PVC），
+          # 日志与临时文件走 emptyDir。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: grafana-data
+              mountPath: /var/lib/grafana
+            # dashboards 卷嵌套挂载在 PVC 挂载点之上：ConfigMap 里的看板
+            # JSON 是只读消费物（Git 是唯一事实源），遮住 PVC 里的同名子目录
+            # 即可，PVC 其余路径（sqlite、插件）不受影响。
+            - name: dashboards
+              mountPath: /var/lib/grafana/dashboards
+              readOnly: true
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+              readOnly: true
+            - name: dashboard-provider
+              mountPath: /etc/grafana/provisioning/dashboards
+              readOnly: true
+            - name: logs
+              mountPath: /var/log/grafana
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          # 资源初值为保守估计（design D4），待真机 24h 实测与压测后校准。
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: grafana-data
+          persistentVolumeClaim:
+            claimName: grafana-data
+        - name: dashboards
+          configMap:
+            name: grafana-dashboards
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+        - name: dashboard-provider
+          configMap:
+            name: grafana-dashboard-provider
+        - name: logs
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: grafana
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http

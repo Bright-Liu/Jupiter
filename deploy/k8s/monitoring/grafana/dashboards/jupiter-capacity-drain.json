@@ -1,0 +1,219 @@
+{
+  "__inputs": [],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "容量四指标、dispatch_wait 与排空观测。当前全部为待埋点占位，承接 complete-capacity-runtime 第 3 组。",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "看板口径",
+      "id": 1,
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "**本看板当前没有 ready 面板。** 容量四指标属 `CapacityMetrics`（`src/metrics.ts` 有注册对象但非测试代码中无 `new` 点，`/metrics` 不输出）；`jupiter_dispatch_wait_ms` 已登记 catalog 但无构造点。全部承接 complete-capacity-runtime 第 3 组；指标上线后补曲线面板。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：slot_capacity 与 active_target",
+      "id": 2,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：各 Pod 物理槽位容量与当前目标活跃数。\n\n指标：`jupiter_slot_capacity{pod}`、`jupiter_active_target`（均已登记 catalog，零构造）。\n承接：complete-capacity-runtime 第 3 组。\n\n关联告警：JupiterActiveTargetNearIdentityLimit（blocked，90% 阈值为**初始值·待校准**）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：queue_depth",
+      "id": 3,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：派发排队深度。\n\n指标：`jupiter_queue_depth`（已登记 catalog，零构造）。\n阈值口径（§8.3）：连续 3 分钟 `queue_depth > 0` 触发扩容建议（**初始值·待校准**，来源 E4）。\n承接：complete-capacity-runtime 第 3 组与 add-seat-pool-scheduling 6.2。\n\n关联告警：JupiterCapacityShortage（blocked）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：slot_utilization",
+      "id": 4,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：槽位利用率（活跃占用 / slot_capacity）。\n\n指标：`jupiter_slot_utilization`（已登记 catalog，零构造）。\n承接：complete-capacity-runtime 第 3 组。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：dispatch_wait p95",
+      "id": 5,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：派发等待时长 p95 直方图。\n\n指标：`jupiter_dispatch_wait_ms`（已登记 catalog，无构造点）。\n阈值口径（§12.1/§8.3）：`dispatch_wait_p95 > 5s` 连续 3 分钟触发扩容建议（**初始值·待校准**，来源 E4）。\n承接：complete-capacity-runtime 第 3 组。\n\n关联告警：JupiterCapacityShortage 的 5000ms 分支（blocked）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：drain_excluded",
+      "id": 6,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：排空时被排除的槽位/身份数（粘滞绑定、活跃会话等原因）。\n\n指标：无已登记或已上线指标。\n承接：complete-capacity-runtime（排空观测组）。\n\n关联告警：JupiterScaleDownBlockedByStickyBindings（blocked，info 级；阈值 10 为**初始值·待校准**，来源长跑）。",
+        "mode": "markdown"
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "type": "text",
+      "title": "待埋点：排空任务态",
+      "id": 7,
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "options": {
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false
+        },
+        "content": "语义：排空任务的状态（进行中/完成/失败）与进度。\n\n指标：无已登记或已上线指标。\n承接：complete-capacity-runtime（排空任务态指标化，与 admin API 排空操作同源）。",
+        "mode": "markdown"
+      }
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "jupiter",
+    "observability"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m",
+      "15m",
+      "30m",
+      "1h",
+      "2h",
+      "1d"
+    ]
+  },
+  "timezone": "browser",
+  "title": "Jupiter 容量与排空",
+  "uid": "jupiter-capacity-drain",
+  "version": 1,
+  "weekStart": ""
+}

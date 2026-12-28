@@ -1,0 +1,262 @@
+---
+# jupiter-virgo-alerts.yml —— Virgo §12.3 十四条告警对照（add-observability-stack，design D6）
+#
+# 覆盖自检映射表（Virgo §12.3 十四行 ↔ 本文件 15 条，#8 拆两条，不得减条）：
+#   Virgo #1  条款类 403 冻结            -> JupiterTermsClause403Frozen            (blocked)
+#   Virgo #2  接入方鉴权失败             -> JupiterCallerAuthFailuresHigh          (ready)
+#   Virgo #3  接入方限流                 -> JupiterCallerRateLimitSustained        (partial，429 分支 ready，并发分支注释保留)
+#   Virgo #4  容量不足                   -> JupiterCapacityShortage                (blocked)
+#   Virgo #5  接近坐席号上限             -> JupiterActiveTargetNearIdentityLimit   (blocked)
+#   Virgo #6  使用不均衡                 -> JupiterIdentityUsageSkew               (blocked)
+#   Virgo #7  日池耗尽异常               -> JupiterDailyPoolExhaustionAnomaly      (blocked)
+#   Virgo #8  粘滞恶化                   -> JupiterStickinessBelowTarget           (blocked)
+#   Virgo #8  缓存恶化                   -> JupiterCacheHitRatioDrop               (blocked)
+#   Virgo #9  缩容被粘滞阻塞             -> JupiterScaleDownBlockedByStickyBindings (blocked)
+#   Virgo #10 单身份 429 两次             -> JupiterIdentity429TwiceIn10m           (blocked)
+#   Virgo #11 坐席额度核对偏差            -> JupiterEntitlementReconciliationDrift  (partial，事件分支 ready)
+#   Virgo #12 两侧请求量偏差              -> JupiterTwoSideVolumeDrift              (blocked)
+#   Virgo #13 agy 版本变化                -> JupiterAgyVersionDrift                 (partial，过渡规则 ready)
+#   Virgo #14 PAYG 开关                   -> JupiterPaygFallbackEnabled             (blocked)
+#
+# 约定（design D5/D8）：
+#   - blocked 规则与 ready 规则一起加载，不做注释隔离；序列缺失时表达式为空、告警不触发（惰性生效）。
+#   - 每条 blocked 规则在紧邻注释块写 blocked_by 与提案指标名；禁止用 absent() 把「指标还没做」变成告警噪声。
+#   - 凡 Virgo 未给数值的阈值均标注「初始值·待校准」。
+groups:
+  - name: jupiter-virgo
+    interval: 30s
+    rules:
+      # Virgo #1。blocked_by: add-seat-pool-scheduling（6.2 熔断指标组）
+      # 提案指标：jupiter_identity_rejections_total 的 error_class 分类标签（条款/配额/认证）为提案扩展，
+      # counter 本体在 SchedulingMetrics 中已写但零构造。序列不匹配时规则健康空转。
+      # 红线：严禁用裸 reason="403" 冒充条款类——配额 403 是预期行为，会造成持续误报。
+      # 处置动作由既有熔断执行（冻结通道），本告警只负责通知与留痕。
+      - alert: JupiterTermsClause403Frozen
+        expr: 'increase(jupiter_identity_rejections_total{reason="403",error_class="terms_clause"}[1m]) > 0'
+        for: 0m
+        labels:
+          severity: critical
+          virgo_level: highest
+          domain: identity
+          blocked: "true"
+        annotations:
+          summary: "身份触发条款类 403，熔断应已冻结通道，需人工确认"
+          description: "任一身份 1 分钟内出现 reason=403 且 error_class=terms_clause 的拒绝。error_class 为提案标签（add-seat-pool-scheduling），counter 零构造，指标上线前本规则空转。严禁用裸 reason=403 冒充条款类：配额 403 是预期行为会误报。处置：确认熔断已冻结，呼叫值班，保留身份现场，按 C7 停通道。"
+          runbook: runbooks/JupiterTermsClause403Frozen.md
+      # Virgo #2。ready：router 三指标已上线（jupiter_request_rejections_total，caller_id+reason 标签）。
+      # 阈值 20 为初始值·待校准（E4/长跑）；窗口 5m 已含 Virgo「5 分钟内超阈值」原文语义，故 for 取 0m。
+      # caller_id 保留 __anonymous__ 取值，覆盖未鉴权扫描流量。
+      - alert: JupiterCallerAuthFailuresHigh
+        expr: 'sum by(caller_id)(increase(jupiter_request_rejections_total{reason=~"401|403"}[5m])) > 20'
+        for: 0m
+        labels:
+          severity: critical
+          virgo_level: high
+          domain: caller
+        annotations:
+          summary: "接入方 5 分钟内鉴权失败（401/403）超过阈值，疑似密钥泄露或轮换遗漏"
+          description: "同一 caller_id 在 5 分钟窗口内 401 或 403 拒绝次数合计超过 20（初始值·待校准，E4/长跑），对应 Virgo §12.3「同一接入方 5 分钟内 401 或 403 超过阈值」原文语义。处置：排查密钥泄露、轮换遗漏、授权变更三项，必要时经 admin API 只停该 caller。"
+          runbook: runbooks/JupiterCallerAuthFailuresHigh.md
+      # Virgo #3。partial：429 分支 ready（router 已暴露 reason=429 计数）；并发上限分支 blocked-on caller 配额指标化。
+      # 并发分支注释模板（caller RPM/并发上限值无指标，提案指标登记前不得启用）：
+      #   max by(caller_id)(jupiter_caller_concurrent_rounds) / <caller 并发上限指标·提案名待登记> > 0.9
+      # 阈值 30 为初始值·待校准（E4）。
+      - alert: JupiterCallerRateLimitSustained
+        expr: 'sum by(caller_id)(increase(jupiter_request_rejections_total{reason="429"}[10m])) > 30'
+        for: 5m
+        labels:
+          severity: warning
+          virgo_level: medium
+          domain: caller
+        annotations:
+          summary: "接入方持续触发限流（429），需通知 New API 管理员或调配额"
+          description: "同一 caller_id 在 10 分钟窗口内 429 拒绝次数超过 30（初始值·待校准，E4），且持续 5 分钟。并发上限分支因 caller 配额指标未登记暂缺（见规则注释模板）。处置：通知 New API 管理员或调整配额。"
+          runbook: runbooks/JupiterCallerRateLimitSustained.md
+      # Virgo #4。blocked_by: complete-capacity-runtime（第 3 组）+ add-seat-pool-scheduling（6.2）
+      # 提案/缺口指标：jupiter_queue_depth 属零构造的 CapacityMetrics；jupiter_dispatch_wait_ms 已登记
+      # catalog 为直方图但无构造点，_bucket 后缀随直方图上线自动出现。
+      # 阈值 5000ms 出自 §12.1/§8.3，初始值·待校准（E4）。
+      - alert: JupiterCapacityShortage
+        expr: 'max(jupiter_queue_depth) > 0 or histogram_quantile(0.95, sum(rate(jupiter_dispatch_wait_ms_bucket[5m])) by (le)) > 5000'
+        for: 3m
+        labels:
+          severity: critical
+          virgo_level: high
+          domain: capacity
+          blocked: "true"
+        annotations:
+          summary: "调度排队或派发等待超阈值，容量不足，按扩容顺序处置"
+          description: "排队深度大于 0，或派发等待 P95 超过 5000ms（初始值·待校准，E4，出自 §12.1/§8.3），持续 3 分钟。两序列均未构造（complete-capacity-runtime 与 add-seat-pool-scheduling），指标上线前空转。处置按 §8.3 扩容顺序：先确认并发余量，再提 active_target，最后扩 Pod；出现无储备或登入失败时停止扩容并查登入。"
+          runbook: runbooks/JupiterCapacityShortage.md
+      # Virgo #5。blocked_by: complete-capacity-runtime（上限配置与 admin API 同源）
+      # 提案指标：分母 jupiter_max_active_identities（配置 gauge，提案名）；分子 jupiter_active_target 已登记但零构造。
+      - alert: JupiterActiveTargetNearIdentityLimit
+        expr: 'max(jupiter_active_target) / max(jupiter_max_active_identities) > 0.90'
+        for: 5m
+        labels:
+          severity: warning
+          virgo_level: medium
+          domain: capacity
+          blocked: "true"
+        annotations:
+          summary: "激活身份数接近坐席号上限的 90%，需评估上限与单身份并发"
+          description: "max(jupiter_active_target) / max(jupiter_max_active_identities) 超过 0.90 持续 5 分钟。分母为提案名（complete-capacity-runtime 登记并暴露），指标上线前空转。处置：评估坐席号上限与单身份并发，禁止自动突破上限。"
+          runbook: runbooks/JupiterActiveTargetNearIdentityLimit.md
+      # Virgo #6。blocked_by: add-seat-pool-scheduling（policy 组，E3/E8）+ complete-ledger-pipeline（台账聚合）
+      # 提案指标：jupiter_identity_usage_tokens（per-identity 用量，提案名）。正式实现优先由台账聚合
+      # recording rule 产生，不做端上散点暴露；阈值（比值 3、零使用 50 个）初始值·待校准（E8）。
+      - alert: JupiterIdentityUsageSkew
+        expr: 'quantile(0.90, jupiter_identity_usage_tokens) / quantile(0.50, jupiter_identity_usage_tokens) > 3 or count((max_over_time(jupiter_identity_usage_tokens[7d]) or vector(0)) == 0) > 50'
+        for: 15m
+        labels:
+          severity: warning
+          virgo_level: medium
+          domain: identity
+          blocked: "true"
+        annotations:
+          summary: "身份用量不均衡：P90/P50 比值超阈值，或近 7 天零使用身份数过多"
+          description: "意图 A：身份用量 P90/P50 比值超过 3（初始值·待校准，E8）；意图 B：近 7 天零使用身份数超过 50 个（初始值·待校准，E8）。用量序列为提案名，优先由台账聚合 recording rule 产生（complete-ledger-pipeline），指标上线前空转。处置：查出票顺序与储备分组，必要时人工调权重。"
+          runbook: runbooks/JupiterIdentityUsageSkew.md
+      # Virgo #7。blocked_by: add-seat-pool-scheduling（policy 组，E8）
+      # 提案指标：jupiter_identity_rejections_total 的 pool 提案标签；日池状态与 daily_cap 口径归该 change。
+      # 身份 429 counter 同时依赖 Virgo #10 的 SchedulingMetrics 构造。
+      # 意图 A（基线偏差分支，待 E8 后以 recording rule 实现，先留模板不启用）：
+      #   当日 daily_exhausted_ratio 对比 7 日同时段基线偏差 > 0.20（20pp 初始·待 E8）
+      - alert: JupiterDailyPoolExhaustionAnomaly
+        expr: 'sum(increase(jupiter_identity_rejections_total{reason="429",pool="daily"}[15m])) > 10'
+        for: 10m
+        labels:
+          severity: warning
+          virgo_level: medium
+          domain: identity
+          blocked: "true"
+        annotations:
+          summary: "通道一日池持续 429，耗尽形态异常，需核对口径"
+          description: "15 分钟窗口内 pool=daily 的身份 429 拒绝合计超过 10（初始值·待校准，E8），持续 10 分钟。pool 为提案标签（add-seat-pool-scheduling），指标上线前空转；基线偏差分支（当日耗尽占比对比 7 日同时段）待 E8 以 recording rule 落地。处置：核对 daily_cap 口径，区分均衡闸与上游硬限。"
+          runbook: runbooks/JupiterDailyPoolExhaustionAnomaly.md
+      # Virgo #8 之一（粘滞）。blocked_by: add-seat-pool-scheduling（6.2 与 E7 验收）
+      # 提案指标：jupiter_stickiness_ratio（粘滞保持率，提案名）。
+      # 0.995（99.5%）为 Virgo 原值，基线待 E7 校准；与 JupiterCacheHitRatioDrop 共用 runbook。
+      - alert: JupiterStickinessBelowTarget
+        expr: 'min(jupiter_stickiness_ratio) < 0.995'
+        for: 15m
+        labels:
+          severity: critical
+          virgo_level: high
+          domain: identity
+          blocked: "true"
+        annotations:
+          summary: "粘滞保持率低于 99.5% 目标，会话保持恶化"
+          description: "min(jupiter_stickiness_ratio) 低于 0.995（99.5% 为 Virgo 原值，基线待 E7 校准）持续 15 分钟。序列为提案名（add-seat-pool-scheduling），指标上线前空转。处置：立即停止缩容，排查会话键、重绑定与身份回收。"
+          runbook: runbooks/JupiterStickinessBelowTarget.md
+      # Virgo #8 之二（缓存）。blocked_by: add-seat-pool-scheduling（6.2）+ complete-ledger-pipeline（缓存 token 聚合）+ E7 基线
+      # 提案指标：jupiter_cache_hit_ratio（缓存占比）、jupiter_cache_hit_ratio_baseline_e7（E7 实测基线，
+      # 以 recording rule 或配置常量落地）。E7 基线建立前规则空转，不设拍脑袋绝对命中率。
+      # 0.05（5pp）为 Virgo 原值。
+      - alert: JupiterCacheHitRatioDrop
+        expr: 'min(jupiter_cache_hit_ratio) < max(jupiter_cache_hit_ratio_baseline_e7) - 0.05'
+        for: 15m
+        labels:
+          severity: critical
+          virgo_level: high
+          domain: identity
+          blocked: "true"
+        annotations:
+          summary: "缓存占比较 E7 基线下降超过 5 个百分点"
+          description: "min(jupiter_cache_hit_ratio) 低于 max(jupiter_cache_hit_ratio_baseline_e7) 减 0.05（5pp 为 Virgo 原值）持续 15 分钟。两个序列均为提案名，E7 基线建立前空转，不设拍脑袋绝对命中率。处置同粘滞恶化：停止缩容，排查会话键、重绑定、身份回收。"
+          runbook: runbooks/JupiterStickinessBelowTarget.md
+      # Virgo #9。blocked_by: add-seat-pool-scheduling（6.2）+ complete-capacity-runtime（排空/缩容观测）
+      # 提案指标：jupiter_scale_down_blocked_candidates（被绑定阻塞的缩容候选数）、
+      # jupiter_active_target_desired（缩容目标，提案名）。阈值 10 初始值·待校准（长跑）。
+      # 完整意图（叠加目标差值条件，两个 gauge 登记后替换本表达式）：
+      #   max(jupiter_scale_down_blocked_candidates) > 10 and max(jupiter_active_target) > max(jupiter_active_target_desired)
+      - alert: JupiterScaleDownBlockedByStickyBindings
+        expr: 'max(jupiter_scale_down_blocked_candidates) > 10'
+        for: 15m
+        labels:
+          severity: info
+          virgo_level: low
+          domain: capacity
+          blocked: "true"
+        annotations:
+          summary: "大量候选身份因未过期绑定无法缩容"
+          description: "max(jupiter_scale_down_blocked_candidates) 超过 10（初始值·待校准，长跑）持续 15 分钟；desired 差值条件见规则注释模板，两个 gauge 均为提案名，登记前空转。处置：延长等待或调会话 TTL，禁止强制迁移活跃会话。"
+          runbook: runbooks/JupiterScaleDownBlockedByStickyBindings.md
+      # Virgo #10。blocked_by: add-seat-pool-scheduling（6.2，SchedulingMetrics counter 零构造）
+      # 冷却动作由调度熔断执行，本告警负责通知与人工确认。
+      - alert: JupiterIdentity429TwiceIn10m
+        expr: 'sum by(identity_id)(increase(jupiter_identity_rejections_total{reason="429"}[10m])) >= 2'
+        for: 0m
+        labels:
+          severity: critical
+          virgo_level: high
+          domain: identity
+          blocked: "true"
+        annotations:
+          summary: "单身份 10 分钟内出现两次 429，应已进入冷却，需人工确认"
+          description: "同一 identity_id 在 10 分钟窗口内 429 次数达到 2 次。counter 在 SchedulingMetrics 中零构造（add-seat-pool-scheduling），指标上线前空转。处置：确认该身份已走既有熔断路径进入冷却，人工核对后放行。"
+          runbook: runbooks/JupiterIdentity429TwiceIn10m.md
+      # Virgo #11。partial：事件分支 ready——jupiter_ledger_reconciliation_diffs_total 由 seat-ledger
+      # /metrics 真实输出（Bearer 抓取），未登记 METRIC_CATALOG（complete-ledger-pipeline 契约债）。
+      # 当前口径：24h 内出现对账差异事件即报，待长跑改为偏差率/偏差量阈值。
+      # 偏差量分支注释模板（blocked-on /usage 自动核对与 E8，jupiter_entitlement_usage_diff 为提案名）：
+      #   abs(jupiter_entitlement_usage_diff) > <阈值·待 E8>
+      - alert: JupiterEntitlementReconciliationDrift
+        expr: 'increase(jupiter_ledger_reconciliation_diffs_total[24h]) > 0'
+        for: 0m
+        labels:
+          severity: warning
+          virgo_level: medium
+          domain: entitlement
+        annotations:
+          summary: "台账对账出现差异事件，需人工核对用量口径"
+          description: "24 小时窗口内 jupiter_ledger_reconciliation_diffs_total 增量大于 0，即出现对账差异事件即报（初始口径，待长跑改为偏差率/偏差量阈值）。偏差量分支（abs(jupiter_entitlement_usage_diff)）blocked-on /usage 自动核对与 E8，见注释模板。处置：人工核对 /usage、推理日志与折算系数（§12.2 第 2 层）。"
+          runbook: runbooks/JupiterEntitlementReconciliationDrift.md
+      # Virgo #12。blocked_by: New API 只读源接入（需用户批准；New API 不在运维边界 C8）
+      # 提案指标：newapi_channel_requests_total。本仓不部署任何抓取 New API 的 job，
+      # 规则先加载、序列缺失空转；初期经 runbook 固化 E6 8.3 人工核对步骤。
+      - alert: JupiterTwoSideVolumeDrift
+        expr: 'abs(sum(increase(newapi_channel_requests_total[1h])) - sum(increase(jupiter_model_requests_total[1h]))) / sum(increase(newapi_channel_requests_total[1h])) > 0.05'
+        for: 15m
+        labels:
+          severity: warning
+          virgo_level: medium
+          domain: entitlement
+          blocked: "true"
+        annotations:
+          summary: "New API 渠道侧与本项目接收侧请求量偏差超过 5%"
+          description: "同 1 小时窗口两侧请求量相对偏差超过 0.05（5% 初始值·待校准，E6 8.3 与长跑）。newapi_channel_requests_total 为提案名，New API 不在运维边界，指标上线前空转，不做员工账单调整。处置：按 runbook 人工核对，关联标识优先，取不到只做聚合核对（E6 8.3）。"
+          runbook: runbooks/JupiterTwoSideVolumeDrift.md
+      # Virgo #13。partial：过渡规则 ready（kube-state-metrics 的 kube_pod_container_info）。
+      # 过渡表达式按容器镜像分组，30m for 覆盖正常滚动窗口，仅金丝雀长跑分叉时触发；
+      # 镜像 tag 不等于 agy 内嵌版本，精确版本一致性比较 blocked-by harden-agy-runtime
+      # （追加 jupiter_agy_version_info 版本指标并登记契约），主表达式草案注释保留如下：
+      # - alert: JupiterAgyVersionDriftCanary   # 草案，harden-agy-runtime 登记版本指标后启用
+      #   expr: 'count by(version)(jupiter_agy_version_info{track="canary"}) != on() count by(version)(jupiter_agy_version_info{track="baseline"})'
+      #   for: 10m
+      - alert: JupiterAgyVersionDrift
+        expr: 'count by(image)(kube_pod_container_info{namespace="<NAMESPACE>",container="seat-agent"}) > 1'
+        for: 30m
+        labels:
+          severity: warning
+          virgo_level: medium
+          domain: channel2
+        annotations:
+          summary: "seat-agent 出现多个镜像版本，agy 金丝雀可能已分叉"
+          description: "namespace 为 <NAMESPACE> 的 seat-agent 容器按 image 分组后计数大于 1，持续 30 分钟（覆盖正常滚动窗口，仅金丝雀长跑分叉时触发）。精确版本 gauge jupiter_agy_version_info 归 harden-agy-runtime，主表达式草案见注释。处置：暂停通道二，跑 48h 回归（§13.2）。"
+          runbook: runbooks/JupiterAgyVersionDrift.md
+      # Virgo #14。blocked_by: add-payg-fallback-guard（当前仅脚手架，无 proposal/tasks/代码）
+      # 提案指标：jupiter_payg_fallback_enabled（gauge，1=开启）。指标名与开关实现以该 change 为准，
+      # 落地时 rebase 校正本规则。
+      - alert: JupiterPaygFallbackEnabled
+        expr: 'max(jupiter_payg_fallback_enabled) == 1'
+        for: 1m
+        labels:
+          severity: critical
+          virgo_level: high
+          domain: channel1
+          blocked: "true"
+        annotations:
+          summary: "PAYG 兜底开关被打开，超额按量付费已生效"
+          description: "max(jupiter_payg_fallback_enabled) 等于 1 持续 1 分钟，gauge 1 表示超额按量付费被打开。序列为提案名（add-payg-fallback-guard 仅脚手架），指标上线前空转。处置：立即关闭 PAYG 兜底并排查超额来源。"
+          runbook: runbooks/JupiterPaygFallbackEnabled.md

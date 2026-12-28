@@ -1,0 +1,3095 @@
+# Grafana 看板 ConfigMap（add-observability-stack，design D10）。
+# data 的六个 *.json 键与 grafana/dashboards/ 目录下同名 JSON 文件逐字节相同；
+# 修改任何一侧都必须同步另一侧（用 python3 对比校验，见 README 自检）。
+# 挂载到 Grafana 的 /var/lib/grafana/dashboards，由 grafana-dashboard-provider
+# ConfigMap 指向该目录；看板 uid 与文件名同名 slug 一致。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: jupiter-observability
+data:
+  jupiter-overview.json: |
+    {
+      "__inputs": [],
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          }
+        ]
+      },
+      "description": "Jupiter 平台总览：接入方请求速率、拒绝分类、在途并发与 adapter 延迟。口径与告警表一致，缺指标处用文本面板标注待埋点，不用其他指标顶替。",
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "links": [],
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 3,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "id": 1,
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "数据来源：seat-router 与 assistant-adapter 的 /metrics（Prometheus 抓取，30s 周期）。\n\n- `jupiter_model_requests_total`：准入通过后的模型请求计数（router 与 adapter 都输出，本看板聚合不区分来源）。\n- `jupiter_request_rejections_total`：router 拒绝计数，reason 取 401/403/429/503。\n\n初始阈值处均标注「初始值·待校准」，校准来源见告警 runbook。",
+            "mode": "markdown"
+          },
+          "pluginVersion": "10.0.0",
+          "title": "看板口径",
+          "type": "text"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 3
+          },
+          "id": 2,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (caller_id) (rate(jupiter_model_requests_total[5m]))",
+              "legendFormat": "{{caller_id}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "各接入方请求速率（5m rate）",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 3
+          },
+          "id": 3,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (reason) (rate(jupiter_request_rejections_total[5m]))",
+              "legendFormat": "{{reason}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "拒绝速率（按 reason：401/403/429/503）",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "max": 1,
+              "min": 0,
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 11
+          },
+          "id": 4,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (reason) (rate(jupiter_request_rejections_total[5m])) / sum(rate(jupiter_request_rejections_total[5m]))",
+              "legendFormat": "{{reason}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "拒绝占比（各 reason 占全部拒绝的比例）",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 11
+          },
+          "id": 5,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "jupiter_caller_concurrent_rounds",
+              "legendFormat": "{{caller_id}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "接入方在途并发（回合数）",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "description": "adapter 端到端延迟。无校准阈值线：§8.3 的 5s 属 dispatch_wait 口径，不套用在 adapter 端到端上。",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "ms"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 19
+          },
+          "id": 6,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.50, sum by (le, channel) (rate(jupiter_request_duration_ms_bucket[5m])))",
+              "legendFormat": "p50-{{channel}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (le, channel) (rate(jupiter_request_duration_ms_bucket[5m])))",
+              "legendFormat": "p95-{{channel}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "adapter 端到端延迟 p50/p95（按 channel）",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "ms"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 19
+          },
+          "id": 7,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.50, sum by (le, channel) (rate(jupiter_request_first_chunk_ms_bucket[5m])))",
+              "legendFormat": "p50-{{channel}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (le, channel) (rate(jupiter_request_first_chunk_ms_bucket[5m])))",
+              "legendFormat": "p95-{{channel}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "adapter 首分片延迟 p50/p95（按 channel）",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 24,
+            "x": 0,
+            "y": 27
+          },
+          "id": 8,
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "**待埋点：router 侧延迟直方图。** METRIC_CATALOG 已登记 `jupiter_request_duration_ms`，但目前仅 assistant-adapter 构造该直方图；router 侧（准入、派发全链路）的延迟直方图埋点承接后续 router 埋点 change。指标上线前本看板不提供替代曲线、不放 mock 数据。",
+            "mode": "markdown"
+          },
+          "pluginVersion": "10.0.0",
+          "title": "待埋点：router 侧延迟直方图（承接后续 router 埋点 change）",
+          "type": "text"
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "jupiter",
+        "observability"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timepicker": {
+        "refresh_intervals": [
+          "5s",
+          "10s",
+          "30s",
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "1d"
+        ]
+      },
+      "timezone": "browser",
+      "title": "Jupiter 平台总览",
+      "uid": "jupiter-overview",
+      "version": 1,
+      "weekStart": ""
+    }
+  jupiter-pool-scheduling.json: |
+    {
+      "__inputs": [],
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          }
+        ]
+      },
+      "description": "坐席池七态、粘滞、冷却与调度观测。当前全部为待埋点占位（指标零构造），承接 add-seat-pool-scheduling 与 complete-capacity-runtime。",
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "links": [],
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "看板口径",
+          "id": 1,
+          "gridPos": {
+            "h": 4,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "**本看板当前没有 ready 面板。** 坐席池与调度指标（七态身份数、身份级 403/429、粘滞率、冷却、租约）属 `SchedulingMetrics` / 调度侧，代码中 counter/gauge 已写但零构造，且 seat-agent 尚无 `/metrics` 端点。全部位置为文本面板「待埋点」，承接 change 见各面板；指标上线后此处补曲线面板，不用其他指标顶替、不放 mock 数据。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：七态身份数",
+          "id": 2,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 4
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：按七态枚举统计的身份数曲线（ready / busy / cooldown / disabled 等）。\n\n指标：`jupiter_identity_state_count{state}`（已登记 catalog，labels=[state]）。\n承接：add-seat-pool-scheduling 6.2（SchedulingMetrics 构造与 /metrics 暴露）。\n\n当前 `/metrics` 不输出该序列，本面板待指标上线后补曲线。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：身份 403/429 次数",
+          "id": 3,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 4
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：按身份统计的 403（认证/条款）与 429（限流）拒绝次数。\n\n指标：`jupiter_identity_rejections_total{identity_id,reason}`（已登记 catalog）。\n承接：add-seat-pool-scheduling 6.2（同上，counter 零构造）。\n\n关联告警：JupiterIdentity429TwiceIn10m、JupiterTermsClause403Frozen（均 blocked，随指标上线自动生效）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：粘滞率",
+          "id": 4,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 10
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：会话粘滞保持率（绑定会话未被重绑定的比例），目标 ≥99.5%（Virgo §12.3 原值，**初始值·待校准**，校准来源 E7）。\n\n指标：`jupiter_stickiness_ratio`（提案名，未登记，不得私造曲线）。\n承接：add-seat-pool-scheduling 6.2 与 E7 验收。\n\n关联告警：JupiterStickinessBelowTarget（blocked）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：重绑定与会话重建",
+          "id": 5,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 10
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：会话重绑定次数与会话重建次数（粘滞失效的直接症状）。\n\n指标：无已登记或已上线指标（提案名未定）。\n承接：add-seat-pool-scheduling E3/E8（重绑定语义与会话重建口径）。\n\n关联 runbook：JupiterStickinessBelowTarget.md、JupiterCacheHitRatioDrop.md。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：冷却身份数",
+          "id": 6,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 16
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：处于冷却态（429 触发熔断）的身份数随时间曲线。\n\n指标：无已登记指标；冷却动作由调度熔断执行（告警 JupiterIdentity429TwiceIn10m 只负责通知）。\n承接：add-seat-pool-scheduling 6.2（与七态计数一并暴露，或以 state=cooldown 序列覆盖）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：租约与活跃会话",
+          "id": 7,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：并发租约数量（DEFAULT_LEASE_TTL_MS=120000）与活跃会话数。\n\n指标：无已登记指标（提案 `jupiter_dispatch_active_leases` 归调度/capacity change）。\n承接：complete-capacity-runtime（租约指标化）。\n\n关联告警：JupiterOverload503Surge（对外症状已 ready，租约本身无指标）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：日池耗尽",
+          "id": 8,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 22
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：日池（daily_cap）耗尽占比与持续 429 情况，对比 7 日同时段基线。\n\n指标：`daily_cap`/日池状态无指标；身份 429 counter （`jupiter_identity_rejections_total`）本身零构造；`pool` 标签为提案。\n承接：add-seat-pool-scheduling policy 组（E8）。\n\n关联告警：JupiterDailyPoolExhaustionAnomaly（blocked，阈值偏差 20pp 为**初始值·待校准**，来源 E8）。",
+            "mode": "markdown"
+          }
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "jupiter",
+        "observability"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timepicker": {
+        "refresh_intervals": [
+          "5s",
+          "10s",
+          "30s",
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "1d"
+        ]
+      },
+      "timezone": "browser",
+      "title": "Jupiter 坐席池与调度",
+      "uid": "jupiter-pool-scheduling",
+      "version": 1,
+      "weekStart": ""
+    }
+  jupiter-capacity-drain.json: |
+    {
+      "__inputs": [],
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          }
+        ]
+      },
+      "description": "容量四指标、dispatch_wait 与排空观测。当前全部为待埋点占位，承接 complete-capacity-runtime 第 3 组。",
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "links": [],
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "看板口径",
+          "id": 1,
+          "gridPos": {
+            "h": 4,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "**本看板当前没有 ready 面板。** 容量四指标属 `CapacityMetrics`（`src/metrics.ts` 有注册对象但非测试代码中无 `new` 点，`/metrics` 不输出）；`jupiter_dispatch_wait_ms` 已登记 catalog 但无构造点。全部承接 complete-capacity-runtime 第 3 组；指标上线后补曲线面板。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：slot_capacity 与 active_target",
+          "id": 2,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 4
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：各 Pod 物理槽位容量与当前目标活跃数。\n\n指标：`jupiter_slot_capacity{pod}`、`jupiter_active_target`（均已登记 catalog，零构造）。\n承接：complete-capacity-runtime 第 3 组。\n\n关联告警：JupiterActiveTargetNearIdentityLimit（blocked，90% 阈值为**初始值·待校准**）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：queue_depth",
+          "id": 3,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 4
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：派发排队深度。\n\n指标：`jupiter_queue_depth`（已登记 catalog，零构造）。\n阈值口径（§8.3）：连续 3 分钟 `queue_depth > 0` 触发扩容建议（**初始值·待校准**，来源 E4）。\n承接：complete-capacity-runtime 第 3 组与 add-seat-pool-scheduling 6.2。\n\n关联告警：JupiterCapacityShortage（blocked）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：slot_utilization",
+          "id": 4,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 10
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：槽位利用率（活跃占用 / slot_capacity）。\n\n指标：`jupiter_slot_utilization`（已登记 catalog，零构造）。\n承接：complete-capacity-runtime 第 3 组。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：dispatch_wait p95",
+          "id": 5,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 10
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：派发等待时长 p95 直方图。\n\n指标：`jupiter_dispatch_wait_ms`（已登记 catalog，无构造点）。\n阈值口径（§12.1/§8.3）：`dispatch_wait_p95 > 5s` 连续 3 分钟触发扩容建议（**初始值·待校准**，来源 E4）。\n承接：complete-capacity-runtime 第 3 组。\n\n关联告警：JupiterCapacityShortage 的 5000ms 分支（blocked）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：drain_excluded",
+          "id": 6,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 16
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：排空时被排除的槽位/身份数（粘滞绑定、活跃会话等原因）。\n\n指标：无已登记或已上线指标。\n承接：complete-capacity-runtime（排空观测组）。\n\n关联告警：JupiterScaleDownBlockedByStickyBindings（blocked，info 级；阈值 10 为**初始值·待校准**，来源长跑）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：排空任务态",
+          "id": 7,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：排空任务的状态（进行中/完成/失败）与进度。\n\n指标：无已登记或已上线指标。\n承接：complete-capacity-runtime（排空任务态指标化，与 admin API 排空操作同源）。",
+            "mode": "markdown"
+          }
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "jupiter",
+        "observability"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timepicker": {
+        "refresh_intervals": [
+          "5s",
+          "10s",
+          "30s",
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "1d"
+        ]
+      },
+      "timezone": "browser",
+      "title": "Jupiter 容量与排空",
+      "uid": "jupiter-capacity-drain",
+      "version": 1,
+      "weekStart": ""
+    }
+  jupiter-channel1-ge.json: |
+    {
+      "__inputs": [],
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          }
+        ]
+      },
+      "description": "通道一（assistant-adapter → GE streamAssist）请求量、错误率与延迟。",
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "links": [],
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "看板口径",
+          "id": 1,
+          "gridPos": {
+            "h": 4,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "数据来源：assistant-adapter `/metrics`（匿名抓取，NetworkPolicy 限 monitoring 命名空间来源）。\n\n- 请求量口径：`jupiter_model_requests_total{channel=\"channel1\"}`，status 为 HTTP 状态码字符串。\n- GE streamAssist 不返回 token 用量，台账按次记 `query_count: 1`（按次计费口径，见 deploy/k8s/README.md 试点限制）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "adapter 请求量（按 status × channel）",
+          "id": 2,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 4
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (status, channel) (rate(jupiter_model_requests_total{channel=\"channel1\"}[5m]))",
+              "legendFormat": "{{channel}}-{{status}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "reqps",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "通道一 5xx 错误率",
+          "id": 3,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 4
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(jupiter_model_requests_total{channel=\"channel1\",status=~\"5..\"}[5m])) / sum(rate(jupiter_model_requests_total{channel=\"channel1\"}[5m]))",
+              "legendFormat": "5xx 比例",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "line"
+                }
+              },
+              "mappings": [],
+              "unit": "percentunit",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 0.05
+                  }
+                ]
+              },
+              "min": 0
+            },
+            "overrides": []
+          },
+          "description": "阈值线 5% 为初始值·待校准（E6/长跑）；无流量时表达式为空、不显示。对应告警 JupiterChannel1ErrorRateHigh。"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "首分片延迟 TTFT p50/p95（按 channel）",
+          "id": 4,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 12
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.50, sum by (le, channel) (rate(jupiter_request_first_chunk_ms_bucket{channel=\"channel1\"}[5m])))",
+              "legendFormat": "p50-{{channel}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (le, channel) (rate(jupiter_request_first_chunk_ms_bucket{channel=\"channel1\"}[5m])))",
+              "legendFormat": "p95-{{channel}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "ms",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "端到端延迟 p50/p95（按 channel）",
+          "id": 5,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 12
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.50, sum by (le, channel) (rate(jupiter_request_duration_ms_bucket{channel=\"channel1\"}[5m])))",
+              "legendFormat": "p50-{{channel}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (le, channel) (rate(jupiter_request_duration_ms_bucket{channel=\"channel1\"}[5m])))",
+              "legendFormat": "p95-{{channel}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "ms",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "description": "试点实测端到端约 7.2s（非流式），无校准阈值线；5s 口径属 dispatch_wait，不套用在本面板。"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "按 model 下钻",
+          "id": 6,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 20
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (model) (rate(jupiter_model_requests_total{channel=\"channel1\"}[5m]))",
+              "legendFormat": "{{model}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "reqps",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "按 caller_id 下钻",
+          "id": 7,
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 20
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (caller_id) (rate(jupiter_model_requests_total{channel=\"channel1\"}[5m]))",
+              "legendFormat": "{{caller_id}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "reqps",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：GE 令牌剩余有效期 / 刷新失败",
+          "id": 8,
+          "gridPos": {
+            "h": 5,
+            "w": 12,
+            "x": 0,
+            "y": 28
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：GE access token 剩余有效期（约 1h 有效、50 分钟刷新点）与刷新失败计数。\n\n指标（提案名，以 add-ge-credential-refresh 契约登记为准）：`jupiter_ge_token_expires_in_seconds`、`jupiter_ge_token_refresh_failures_total`。\n承接：add-ge-credential-refresh。\n\n关联告警：JupiterGeTokenRefreshFailing（blocked，剩余 <600s 为**初始值·待校准**）。令牌过期时对话请求返回 502，台账 error_class 为 upstream_status_401。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：Squid 出口成功率",
+          "id": 9,
+          "gridPos": {
+            "h": 5,
+            "w": 12,
+            "x": 12,
+            "y": 28
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：经公司海外 Squid 的 CONNECT 成功率（TCP_TUNNEL/200 占比）。\n\n指标：无（代理侧无 exporter 指标端点；harden-egress-network 落地后再议是否采集）。\n\n当前核查入口（日志，非指标）：Squid 访问日志按代理账号筛 CONNECT 记录，看 `TCP_TUNNEL/200` 占比与 `*.googleapis.com:443` 目标分布；adapter 侧用日志 `attempt finished` 行的失败尝试对照（request_id 即日志 correlationId，见 deploy/k8s/README.md 排障口径）。",
+            "mode": "markdown"
+          }
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "jupiter",
+        "observability"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timepicker": {
+        "refresh_intervals": [
+          "5s",
+          "10s",
+          "30s",
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "1d"
+        ]
+      },
+      "timezone": "browser",
+      "title": "Jupiter 通道一 adapter/GE",
+      "uid": "jupiter-channel1-ge",
+      "version": 1,
+      "weekStart": ""
+    }
+  jupiter-channel2-agy.json: |
+    {
+      "__inputs": [],
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          }
+        ]
+      },
+      "description": "通道二（seat-agent → agy）运行观测。当前全部为待埋点占位，承接 harden-agy-runtime 2.1。",
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "links": [],
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "看板口径",
+          "id": 1,
+          "gridPos": {
+            "h": 4,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "**本看板当前没有 ready 面板。** seat-agent 未部署（E1 凭证阻塞）且只有 `/healthz` 与 `/v1/*`，无 `/metrics` 端点；agy-shell 仅 127.0.0.1 回环监听，其进程内计数（JSON 快照）不能被集群直抓，须经 seat-agent `/metrics` 聚合。\n\n全部面板为待埋点占位，承接 harden-agy-runtime 2.1（指标端点与七信号）；指标上线后补曲线面板。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：agy 回合耗时",
+          "id": 2,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 4
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：通道二回合端到端耗时分布（对照通道一的 TTFT/端到端口径）。\n\n指标：无已登记指标（agy 进程内有回合计数，未暴露）。\n承接：harden-agy-runtime 2.1。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：回合取消数",
+          "id": 3,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 4
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：客户端中断/超时导致的回合取消计数（流式 Ctrl-C 抽验对应症状）。\n\n指标：无已登记指标。\n承接：harden-agy-runtime 2.1。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：MCP 超时数",
+          "id": 4,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 10
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：agy 会话内 MCP 调用超时计数。\n\n指标：无已登记指标。\n承接：harden-agy-runtime 2.1。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：身份健康失败数",
+          "id": 5,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 10
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：池身份健康检查失败计数（/healthz 的 healthy 计数之外的时序化）。\n\n指标：无已登记指标（当前仅 /healthz 快照，healthy:0 属刚启动正常态）。\n承接：harden-agy-runtime 2.1。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：agy 进程 RSS",
+          "id": 6,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 16
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：agy 进程内存驻留集曲线（对照 seat-agent 容器 limit）。\n\n指标：无已登记指标。\n承接：harden-agy-runtime 2.1。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：进程启动失败数",
+          "id": 7,
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：agy 进程启动失败计数（运行树灌入失败、二进制收据校验失败等）。\n\n指标：无已登记指标（agy 进程内有启动失败计数，未暴露）。\n承接：harden-agy-runtime 2.1。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：agy 版本漂移",
+          "id": 8,
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 22
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：金丝雀版本与基线版本不一致的观测。\n\n指标（提案名）：`jupiter_agy_version_info{track,version}`（契约登记承接 harden-agy-runtime 追加，其任务 2.1 七信号未含版本指标）。\n\n过渡口径（告警侧已 ready）：过渡规则用 `kube_pod_container_info` 的 image 标签计数 >1 持续 30m 覆盖镜像分叉；看板侧不做替代曲线（镜像 tag ≠ agy 内嵌版本，画出来会误导）。\n\n关联告警：JupiterAgyVersionDrift（partial，处置见 runbook：暂停通道二并跑回归）。",
+            "mode": "markdown"
+          }
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "jupiter",
+        "observability"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timepicker": {
+        "refresh_intervals": [
+          "5s",
+          "10s",
+          "30s",
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "1d"
+        ]
+      },
+      "timezone": "browser",
+      "title": "Jupiter 通道二 agy/seat-agent",
+      "uid": "jupiter-channel2-agy",
+      "version": 1,
+      "weekStart": ""
+    }
+  jupiter-infra.json: |
+    {
+      "__inputs": [],
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": {
+              "type": "grafana",
+              "uid": "-- Grafana --"
+            },
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          }
+        ]
+      },
+      "description": "blackbox 探针、节点资源、工作负载状态与 Prometheus 自监控；PG/Redis 深度观测待 exporter。",
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "links": [],
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "看板口径",
+          "id": 1,
+          "gridPos": {
+            "h": 3,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "数据来源：blackbox-exporter（TCP/HTTP 探针）、node-exporter（节点）、kube-state-metrics（工作负载）、Prometheus 自监控。\n\n探针口径：TCP 探针只证网络可达，不验证密码与查询能力；blackbox-router-ready 打 seat-router `/health/ready`（含 PG/Redis 依赖检查），503 时 probe_success=0。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "blackbox 探针成功（1=通 0=断）",
+          "id": 2,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 3
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "probe_success{job=~\"blackbox-pg-tcp|blackbox-redis-tcp|blackbox-router-ready\"}",
+              "legendFormat": "{{job}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "min": 0,
+              "max": 1
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "blackbox 探针耗时",
+          "id": 3,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 3
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "probe_duration_seconds{job=~\"blackbox-pg-tcp|blackbox-redis-tcp|blackbox-router-ready\"}",
+              "legendFormat": "{{job}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "s",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "节点 CPU 使用率",
+          "id": 4,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 10
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "(1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))) * 100",
+              "legendFormat": "{{instance}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "percent",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "min": 0,
+              "max": 100
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "节点内存可用率",
+          "id": 5,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 10
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes * 100",
+              "legendFormat": "{{instance}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "percent",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "min": 0,
+              "max": 100
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "节点磁盘可用率（/ 与 /data）",
+          "id": 6,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 17
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "node_filesystem_avail_bytes{mountpoint=~\"/|/data\"} / node_filesystem_size_bytes{mountpoint=~\"/|/data\"} * 100",
+              "legendFormat": "{{instance}} {{mountpoint}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "line"
+                }
+              },
+              "mappings": [],
+              "unit": "percent",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 15
+                  }
+                ]
+              },
+              "min": 0,
+              "max": 100
+            },
+            "overrides": []
+          },
+          "description": "阈值线 15% 为初始值·待校准（S11/压测）；对应告警 JupiterMonitoringStorageNearFull。"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "Pod 重启（15 分钟增量）",
+          "id": 7,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 17
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{namespace=\"<NAMESPACE>\"}[15m]))",
+              "legendFormat": "{{pod}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "description": "对应告警 JupiterPodRestartSpike（阈值 3 次/15m 为初始值·待校准）。"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "Deployment 副本：available vs spec",
+          "id": 8,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 24
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "kube_deployment_status_replicas_available{namespace=\"<NAMESPACE>\"}",
+              "legendFormat": "available-{{deployment}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "kube_deployment_spec_replicas{namespace=\"<NAMESPACE>\"}",
+              "legendFormat": "spec-{{deployment}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "description": "available < spec 持续 5m 触发告警 JupiterWorkloadUnavailable。"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "table",
+          "title": "各抓取 job up 状态",
+          "id": 9,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 24
+          },
+          "options": {
+            "cellHeight": "sm",
+            "footer": {
+              "countRows": false,
+              "fields": "",
+              "reducer": [
+                "sum"
+              ],
+              "show": false
+            },
+            "showHeader": true
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "up",
+              "legendFormat": "{{job}}",
+              "range": false,
+              "refId": "A",
+              "instant": true,
+              "format": "table"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "__name__": true
+                },
+                "includeByName": {},
+                "indexByName": {},
+                "renameByName": {
+                  "Value": "up"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "1": {
+                      "color": "green",
+                      "index": 0,
+                      "text": "up"
+                    },
+                    "0": {
+                      "color": "red",
+                      "index": 1,
+                      "text": "DOWN"
+                    }
+                  }
+                }
+              ],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "Prometheus TSDB head series",
+          "id": 10,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 31
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "prometheus_tsdb_head_series",
+              "legendFormat": "{{instance}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "description": "活跃序列基数；24h 后记录基线（验收 5.6），超出预期按 D3 抓取纪律排查。"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "timeseries",
+          "title": "抓取耗时（按 job）",
+          "id": 11,
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 31
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "editorMode": "code",
+              "expr": "scrape_duration_seconds",
+              "legendFormat": "{{job}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "unit": "s",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：PG 连接数 / 慢查询",
+          "id": 12,
+          "gridPos": {
+            "h": 5,
+            "w": 8,
+            "x": 0,
+            "y": 38
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：PG 连接数（pg_stat_activity）与慢查询。\n\n需要 postgres exporter；本期不部署 exporter，不部署就不造假序列。\n\n临时核查入口：集群内 `kubectl -n <NAMESPACE> exec` 进 postgres-incluster 用 `psql -c 'select count(*) from pg_stat_activity'` 人工查看。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：Redis 内存 / 命中率",
+          "id": 13,
+          "gridPos": {
+            "h": 5,
+            "w": 8,
+            "x": 8,
+            "y": 38
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：Redis 内存占用（redis_memory_used_bytes 口径）与 keyspace hit/miss 命中率。\n\n需要 redis exporter；本期不部署。\n\n口径备注：in-cluster Redis 为 maxmemory 200mb + noeviction（限流/租约键禁止淘汰），内存写满时写入报错、服务侧 fail closed，属预期语义（见 deploy/k8s/README.md）。",
+            "mode": "markdown"
+          }
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "type": "text",
+          "title": "待埋点：备份状态",
+          "id": 14,
+          "gridPos": {
+            "h": 5,
+            "w": 8,
+            "x": 16,
+            "y": 38
+          },
+          "options": {
+            "code": {
+              "language": "plaintext",
+              "showLineNumbers": false
+            },
+            "content": "语义：PG/Redis 备份成功时间与 RPO 观测。\n\n**当前无备份指标也无备份机制**（S13）：试点 in-cluster PG/Redis 无备份（README 明示），`JupiterPgBackupMissing` 只是风险登记 runbook，不是活动告警、不写无指标规则。\n\n生产前必须由部署 change 引入备份机制与备份指标，本面板届时补曲线。",
+            "mode": "markdown"
+          }
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "jupiter",
+        "observability"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timepicker": {
+        "refresh_intervals": [
+          "5s",
+          "10s",
+          "30s",
+          "1m",
+          "5m",
+          "15m",
+          "30m",
+          "1h",
+          "2h",
+          "1d"
+        ]
+      },
+      "timezone": "browser",
+      "title": "Jupiter 基础设施（PG/Redis 与集群）",
+      "uid": "jupiter-infra",
+      "version": 1,
+      "weekStart": ""
+    }

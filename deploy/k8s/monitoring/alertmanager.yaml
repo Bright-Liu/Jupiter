@@ -1,0 +1,144 @@
+# alertmanager 部署模板（add-observability-stack，design D2/D4/D9）。
+#
+# 组件职责：接收 Prometheus 告警，按 severity/alertname/namespace 分组路由、
+# 抑制与静默。端口 9093；健康端点 GET /-/healthy（存活）、GET /-/ready（就绪）。
+# 路由配置来自 ConfigMap alertmanager-config（data 内容由该清单交付，本文件
+# 只按名挂载）。当前 default-log-only 接收器：告警只进 Alertmanager UI 与日志，
+# 外部通知通道 BLOCKED-ON-用户提供（README 通知接收器节）。
+#
+# 单副本理由（design D2）：静默状态有 1Gi PVC 持久化，重启不丢；双副本集群
+# 模式（--cluster.*）属试点后演进，本 change 不展开。
+#
+# 镜像与地址占位符全部进 deploy/k8s/monitoring/README.md 的替换清单。
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: alertmanager
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: alertmanager
+  ports:
+    - name: http
+      port: 9093
+      targetPort: http
+---
+# headless Service：StatefulSet 治理要求 spec.serviceName 指向 clusterIP: None
+# 的 Service，为 Pod 提供稳定 DNS（alertmanager-0.alertmanager-headless...）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager-headless
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: alertmanager
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: alertmanager
+  ports:
+    - name: http
+      port: 9093
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: alertmanager
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: alertmanager
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  serviceName: alertmanager-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: alertmanager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: alertmanager
+        app.kubernetes.io/part-of: jupiter-observability
+    spec:
+      # 不访问 k8s API，不挂 ServiceAccount token。
+      automountServiceAccountToken: false
+      # 安全基线：官方 prom 镜像以 nobody（uid/gid 65534）运行，非 root 直跑；
+      # ⚠️ uid 按官方镜像缺省设定，现场按实际镜像 uid 校正。
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        # fsGroup 让静默 PVC 数据卷归 gid 65534，nobody 可写。
+        fsGroup: 65534
+      containers:
+        - name: alertmanager
+          # 上游镜像 prom/alertmanager:v0.35.1（docker.io），digest 经
+          # docker buildx imagetools inspect 核实；经 Harbor 代理缓存项目获取。
+          image: <REGISTRY>/<PROJECT>/prom/alertmanager@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+          args:
+            # 配置与挂载点为跨文件命名契约：alertmanager-config 的
+            # alertmanager.yml 键挂到 /etc/alertmanager/config。
+            - --config.file=/etc/alertmanager/config/alertmanager.yml
+            # 静默（silences）与通知日志（nflog）落 /alertmanager。
+            - --storage.path=/alertmanager
+          ports:
+            - name: http
+              containerPort: 9093
+          # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
+          # 需要写的目录全部用卷挂载：状态在 /alertmanager（PVC）。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager/config
+              readOnly: true
+            - name: data
+              mountPath: /alertmanager
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          # 资源初值为保守估计（design D4），待真机 24h 实测与压测后校准。
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        # 持久化 silences/nflog：重启不丢静默（design D2）；变更/维护窗口的
+        # 静默操作见 README 静默与告警操作节。
+        # 现场存储类未知；集群默认 StorageClass 可用则留空即可（不写该字段），
+        # 否则填 <STORAGE_CLASS_NAME>（对齐 postgres-redis-incluster.yaml 约定）。
+        # storageClassName: <STORAGE_CLASS_NAME>
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

@@ -1,0 +1,407 @@
+# 监控抓取方向的网络策略增量（add-observability-stack，design D11）。
+#
+# 为什么是独立文件：harden-egress-network change 将编辑 deploy/k8s/network-policies.yaml
+# （成套 egress 隔离），本文件与其物理错开，两个 change 不在同一文件上冲突；
+# 合并后两份清单一起 apply。NetworkPolicy 是加法式白名单，跨文件叠加不冲突。
+#
+# 与既有 default-deny 的关系：network-policies.yaml 已在业务命名空间铺
+# default-deny-ingress（空 podSelector，ingress 全拒）+ 业务调用方逐条放行。
+# 本文件不改那份清单，只补三类监控放行——
+#   第一部分（ns <NAMESPACE>，4 条）：Prometheus → 业务四个 /metrics 端口；
+#   第二部分（ns <NAMESPACE>，3 条）：blackbox-exporter 与 Prometheus 对
+#     PG/Redis/seat-router 的探针入站；
+#   第三部分（ns <MONITORING_NAMESPACE>，7 条）：监控命名空间自己的
+#     default-deny-ingress + 栈内互抓放行（含 Grafana 查询 Prometheus）。
+# CNI 执行前提与 network-policies.yaml 相同（flannel 裸装不执行策略）。
+#
+# 写法约定对齐 network-policies.yaml：全部只做 ingress；跨命名空间来源用
+# namespaceSelector + podSelector 同条目 AND；同命名空间来源也带
+# namespaceSelector（匹配本 namespace 名），与既有文件「来源限同命名空间」
+# 口径一致。
+#
+# harden-egress-network 交接（design D11 egress 协调节）：本栈 egress 事实
+# 清单为 Prometheus 出站 = 同 ns 9090/9100/8080/9115、<NAMESPACE> ns
+# 3000/3100/8790、PG 5432、Redis 6379、节点 kubelet 10250；Alertmanager 出站
+# = 通知端点（飞书/企业微信/SMTP，可能经 Squid proxy_url）。该 change 做
+# egress 白名单时按此放行，后合并方 rebase 网络策略文件。
+# ---------------------------------------------------------------------
+# 第一部分（ns <NAMESPACE>）：monitoring 的 Prometheus 连业务 Pod 指标端口。
+# 目标 podSelector 与既有 Deployment 模板标签逐字一致；目标未部署时选不到
+# Pod，apply 无副作用（对齐 network-policies.yaml 口径）。源同条目内
+# namespaceSelector + podSelector 是 AND：monitoring 命名空间且带
+# app.kubernetes.io/name=prometheus 标签的 Pod。
+# ---------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-prometheus-to-seat-router-metrics
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-router
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 3000
+          protocol: TCP
+---
+# assistant-adapter 的指标端口（清单在 assistant-adapter.yaml，标签
+# app.kubernetes.io/name: assistant-adapter）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-prometheus-to-assistant-adapter-metrics
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: assistant-adapter
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 3000
+          protocol: TCP
+---
+# seat-ledger 的指标端口（3100）；/metrics 自带 Bearer 鉴权，网络层再限源。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-prometheus-to-seat-ledger-metrics
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-ledger
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 3100
+          protocol: TCP
+---
+# seat-agent 的指标端口（8790）。⚠️ /metrics 端点归 harden-agy-runtime 任务
+# 2.1 落地，目标未部署时本策略空转无副作用；端点上线后无需再改本文件。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-prometheus-to-seat-agent-metrics
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-agent
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 8790
+          protocol: TCP
+---
+# ---------------------------------------------------------------------
+# 第二部分（ns <NAMESPACE>）：黑盒探针入站放行，覆盖 prometheus.yml 的三个
+# 探针 job（blackbox-pg-tcp、blackbox-redis-tcp、blackbox-router-ready）。
+# ⚠️ 缺这三条时，探针目标只被既有 default-deny 与业务调用方放行规则覆盖，
+# blackbox-exporter 会被 default-deny 拦截：probe_success 恒 0、
+# JupiterDependencyProbeFailed 永久误报，与验收 5.3 矛盾（评审 P1 修复项）。
+# 每条 from 并列两个源条目：blackbox-exporter（真实发起探测的 Pod）与
+# Prometheus（并列放行，直连探测/诊断场景免改策略），均叠加 monitoring
+# namespaceSelector；两源是 OR，源内 ns+标签仍是 AND。
+# ---------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-probes-to-postgres-incluster
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-incluster
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: blackbox-exporter
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+# Redis 的 6379：blackbox-redis-tcp 只做 TCP 握手，不触碰 requirepass。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-probes-to-redis-incluster
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis-incluster
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: blackbox-exporter
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 6379
+          protocol: TCP
+---
+# seat-router 的 3000：blackbox-router-ready 走 GET /health/ready（探针面），
+# 与业务调用方（web-console、moldex-maas-new）的放行互不影响。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-probes-to-seat-router
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-router
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: blackbox-exporter
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 3000
+          protocol: TCP
+---
+# ---------------------------------------------------------------------
+# 第三部分（ns <MONITORING_NAMESPACE>）：监控命名空间闭环（design D11，
+# spec MUST，评审 P1 修复项）。default-deny-ingress 为底，栈内互抓逐条放行；
+# 缺 default-deny 会留下「监控命名空间无 ingress 管控」的缺口，漏放行则对应
+# target up=0 或 Grafana 数据源不健康。同 ns 来源同样带 namespaceSelector
+# （匹配本 namespace 名），口径与 network-policies.yaml 一致。
+# ---------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  # 空 podSelector = 监控命名空间内全部 Pod ingress 全拒；放行项见下方。
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  # ingress 节缺省即全拒；允许项由下方逐条策略叠加。
+---
+# Prometheus → Alertmanager 9093：规则求值后的告警投递路径。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-to-alertmanager
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: alertmanager
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9093
+          protocol: TCP
+---
+# Prometheus → Grafana 3000：抓 Grafana 自身 /metrics。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-to-grafana
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: grafana
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 3000
+          protocol: TCP
+---
+# Prometheus → kube-state-metrics 8080：集群对象状态指标。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-to-kube-state-metrics
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kube-state-metrics
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# Prometheus → node-exporter 9100：DaemonSet 每节点一份，按 Pod 标签放行。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-to-node-exporter
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: node-exporter
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9100
+          protocol: TCP
+---
+# Prometheus → blackbox-exporter 9115：三个探针 job 的实际抓取地址。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-to-blackbox-exporter
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: blackbox-exporter
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9115
+          protocol: TCP
+---
+# Grafana → Prometheus 9090：D2 拓扑中 Grafana 查询 Prometheus 的路径；
+# default-deny 下必须显式放行，否则数据源不健康、全部看板无数据。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-grafana-to-prometheus
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <MONITORING_NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: grafana
+      ports:
+        - port: 9090
+          protocol: TCP

@@ -1,0 +1,315 @@
+# Prometheus 配置与抓取凭据清单（add-observability-stack，design D3/D12）。
+#
+# 结构：一个文件两个文档，--- 分隔——
+#   1) ConfigMap prometheus-config：data.prometheus.yml 与 raw 文件
+#      deploy/k8s/monitoring/prometheus.yml 逐字节相同（块标量缩进后语义
+#      等价），挂载为 Prometheus 容器的 /etc/prometheus/config/prometheus.yml；
+#      规则目录挂载在 /etc/prometheus/rules/（规则清单并行交付）。
+#   2) Secret prometheus-scrape-secret：ledger 抓取 Bearer 令牌，将来由
+#      Prometheus 清单挂载为 /etc/prometheus/secrets/ledger-ops-token。
+#
+# 同步纪律：改抓取配置先改 raw 文件，再把内容原样同步进本文件（块标量整体
+# 缩进），并用 python3 -I 比对两处语义一致；raw 文件同时承担 promtool
+# check config 的离线自检职责。
+#
+# 占位符：<MONITORING_NAMESPACE> 与 <LEDGER_OPS_TOKEN>，替换清单见
+# deploy/k8s/README.md；令牌禁止真实值入库（见 Secret 文档注释）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: jupiter-observability
+data:
+  prometheus.yml: |
+    # Prometheus 抓取配置（add-observability-stack，design D3 表逐 job 落地）。
+    #
+    # 全局节奏：抓取与规则求值均 30s，单目标抓取超时 10s；这是试点指标量下
+    # 新鲜度与 TSDB 占用的折中，与 design D4 的保留期 15d 配套。
+    #
+    # 占位符：本文件含 <MONITORING_NAMESPACE>、<NAMESPACE>、<PG_HOST>、
+    # <REDIS_HOST>，替换清单位于 deploy/k8s/README.md；占位符禁止替换为
+    # 真实 URL/令牌/IP，本文件不入任何真实凭据（见文末「抓取纪律」）。
+    #
+    # 挂载路径：本文件被原样嵌入 prometheus-config.yaml 的 ConfigMap
+    # prometheus-config（key prometheus.yml），挂载为 Prometheus 容器的
+    # /etc/prometheus/config/prometheus.yml；rule_files 指向的规则文件挂载在
+    # /etc/prometheus/rules/（规则清单并行交付）。本文件同时是 promtool check
+    # config 的离线自检对象，改动两个副本须同步。
+    global:
+      scrape_interval: 30s
+      evaluation_interval: 30s
+      scrape_timeout: 10s
+
+    rule_files:
+      - /etc/prometheus/rules/jupiter-virgo-alerts.yml
+      - /etc/prometheus/rules/jupiter-infra-alerts.yml
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ["alertmanager:9093"]
+
+    scrape_configs:
+      # 自抓取：本机 9090，供 watchdog 与 prometheus_* 自观测序列使用。
+      - job_name: prometheus
+        static_configs:
+          - targets: ["localhost:9090"]
+
+      # 监控栈互抓（同 <MONITORING_NAMESPACE>，kubernetes_sd endpoints 按
+      # 「命名空间;Service 名」保留）。入站放行见 networkpolicy-scrape.yaml。
+      # alertmanager：9093，Service 端口名 http。
+      - job_name: alertmanager
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <MONITORING_NAMESPACE>;alertmanager
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # grafana：3000，Service 端口名 http。
+      - job_name: grafana
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <MONITORING_NAMESPACE>;grafana
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # kube-state-metrics：8080，Service 端口名 http；鉴权靠其 ServiceAccount
+      # 的只读 RBAC，抓取侧无需凭据。
+      - job_name: kube-state-metrics
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <MONITORING_NAMESPACE>;kube-state-metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # node-exporter：DaemonSet 每节点一份（含 control-plane），role pod 发现
+      # （不依赖 Service，按 Pod 标签与容器端口名过滤）。
+      - job_name: node-exporter
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace]
+            regex: <MONITORING_NAMESPACE>
+            action: keep
+          # keep Pod 标签 app.kubernetes.io/name=node-exporter（meta 标签里点与
+          # 斜杠转成下划线）。
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            regex: node-exporter
+            action: keep
+          # keep 容器端口名 http（9100）：pod 角色会把每个容器端口展开成目标，
+          # 这是 endpoints 角色端口过滤在本 job 的等价写法。
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: http
+            action: keep
+          # node 取目标所在节点名，pod 取 Pod 名，namespace 取命名空间。
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # blackbox-exporter：9115，Service 端口名 http；三个黑盒探针 job 的实际
+      # 抓取地址都指向它（见文末三段式 relabel）。
+      - job_name: blackbox-exporter
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <MONITORING_NAMESPACE>;blackbox-exporter
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # 以下四个业务 job 跨命名空间抓取（<NAMESPACE>），入站放行见
+      # networkpolicy-scrape.yaml 第一部分；副本扩缩由 endpoints 发现自动覆盖。
+      # seat-router：3000，Service 端口名 http，/metrics 匿名可读。
+      - job_name: seat-router
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <NAMESPACE>;seat-router
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # seat-ledger：3100，Service 端口名 http；/metrics 要求 Bearer。
+      # credentials_file 读 Secret 卷挂载的 /etc/prometheus/secrets/ledger-ops-token
+      # （prometheus-scrape-secret，见 prometheus-config.yaml）；令牌禁入本文件与
+      # ConfigMap，轮换步骤见 deploy/k8s/README.md。
+      - job_name: seat-ledger
+        kubernetes_sd_configs:
+          - role: endpoints
+        authorization:
+          type: Bearer
+          credentials_file: /etc/prometheus/secrets/ledger-ops-token
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <NAMESPACE>;seat-ledger
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # assistant-adapter：3000，Service 端口名 http，/metrics 匿名可读。
+      - job_name: assistant-adapter
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <NAMESPACE>;assistant-adapter
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # seat-agent：8790，Service 端口名 http。
+      # ⚠️ /metrics 端点归 harden-agy-runtime 任务 2.1 落地（聚合 agy-shell 回环）；
+      # 在那之前 Service 无 endpoints，本 job 无 active target、不产生 down 告警，
+      # 属预期空转（design D3 表 blocked-on 行）。
+      - job_name: seat-agent
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+            separator: ;
+            regex: <NAMESPACE>;seat-agent
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+
+      # 黑盒探针一：PG TCP 可达。tcp_connect 只做 TCP 握手，不需要数据库口令；
+      # 入站放行见 networkpolicy-scrape.yaml 的 allow-monitoring-probes-to-postgres-incluster。
+      - job_name: blackbox-pg-tcp
+        metrics_path: /probe
+        params:
+          module: [tcp_connect]
+        static_configs:
+          - targets: ["<PG_HOST>:5432"]
+        relabel_configs:
+          # 黑盒三段式：原 __address__ 转存 __param_target 作探针参数；instance
+          # 标签记录真实目标；本 job 实际抓取地址改指 blackbox-exporter:9115。
+          - source_labels: [__address__]
+            target_label: __param_target
+          - source_labels: [__param_target]
+            target_label: instance
+          - target_label: __address__
+            replacement: blackbox-exporter:9115
+
+      # 黑盒探针二：Redis TCP 可达。TCP 握手不需要 Redis 密码，只证进程与网络
+      # 可达；入站放行见 allow-monitoring-probes-to-redis-incluster。
+      - job_name: blackbox-redis-tcp
+        metrics_path: /probe
+        params:
+          module: [tcp_connect]
+        static_configs:
+          - targets: ["<REDIS_HOST>:6379"]
+        relabel_configs:
+          - source_labels: [__address__]
+            target_label: __param_target
+          - source_labels: [__param_target]
+            target_label: instance
+          - target_label: __address__
+            replacement: blackbox-exporter:9115
+
+      # 黑盒探针三：seat-router /health/ready HTTP 探测（http_2xx）。ready 503 时
+      # probe_success=0，间接覆盖 PG/Redis 依赖故障（design D3）；入站放行见
+      # allow-monitoring-probes-to-seat-router。
+      - job_name: blackbox-router-ready
+        metrics_path: /probe
+        params:
+          module: [http_2xx]
+        static_configs:
+          - targets: ["http://seat-router.<NAMESPACE>.svc.cluster.local:3000/health/ready"]
+        relabel_configs:
+          - source_labels: [__address__]
+            target_label: __param_target
+          - source_labels: [__param_target]
+            target_label: instance
+          - target_label: __address__
+            replacement: blackbox-exporter:9115
+
+    # 抓取纪律（design D3，与规则文件、看板共同约束）：
+    # 1. 任何 job 禁止在本文件内联令牌；ledger token 只走 Secret 卷挂载的
+    #    credentials_file，本文件保持可入 Git。
+    # 2. 标签保持服务端既有低基数口径（caller_id 为登记 ID、model 为授权
+    #    pattern、identity_id 有上界）；Prometheus 侧不做 label 扩张，不加改写
+    #    业务标签的 relabel。
+    # 3. 不抓 New API 命名空间（跨 ns 抓取与 New API 运维边界 C8 冲突，请求量
+    #    核对走人工/未来只读源）；不抓 agy-shell 回环指标与 web-console（nginx
+    #    无指标端点），agy-shell 经 seat-agent /metrics 聚合。
+---
+# Secret prometheus-scrape-secret：Prometheus 抓 seat-ledger /metrics 用的
+# Bearer 令牌（design D12）。现场建专用 OPS token：同一令牌登记进
+# seat-ledger-secret 的 OPS_TOKENS（或复用既有 OPS token），两处一致性由
+# 部署时人工核对。禁止把真实值提交进仓库；令牌轮换步骤见
+# deploy/k8s/README.md（改两处 Secret 后 rollout restart prometheus）。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: prometheus-scrape-secret
+  namespace: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: jupiter-observability
+type: Opaque
+stringData:
+  ledger-ops-token: "<LEDGER_OPS_TOKEN>"

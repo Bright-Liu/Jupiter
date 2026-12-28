@@ -1,0 +1,23 @@
+# 监控栈命名空间（add-observability-stack，design D2）。
+#
+# 组件职责：独立承载 Prometheus（TSDB 与规则求值）、Alertmanager（告警路由与
+# 静默）、Grafana（看板）与三个 exporter（kube-state-metrics/node-exporter/
+# blackbox-exporter）。端口与拓扑见本目录 README 组件拓扑节。
+#
+# 独立命名空间的理由（design D2）：
+# - Secret 隔离：Grafana 管理密码、ledger 抓取令牌、未来通知 webhook 与业务
+#   Secret 分开管理，卸载监控栈不碰业务凭据；
+# - 集群级 RBAC 隔离：kube-state-metrics 与 Prometheus 需要 ClusterRole，其
+#   生命周期与业务负载解耦；
+# - PVC 生命周期隔离：回滚删除本命名空间即移除全部栈组件与数据卷，业务
+#   命名空间零改动、零重启。
+#
+# 占位符 <MONITORING_NAMESPACE> 缺省值 monitoring，替换清单见本目录 README。
+# 命名空间的 kubernetes.io/metadata.name 标签由 APIServer 自动补齐，网络策略
+# 的 namespaceSelector 直接引用即可。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: <MONITORING_NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter-observability
