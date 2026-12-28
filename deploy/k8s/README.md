@@ -80,7 +80,12 @@ alpine:3.20 digest（`docker buildx imagetools inspect alpine:3.20`）。构建�
 5. 服务间令牌一致性：seat-router Secret 的 `SEAT_AGENT_SERVICE_TOKEN` 与
    seat-agent Secret 的 `agent-service-token` 必须同值；不一致时通道二派发
    被 seat-agent 401 拒绝（对外表现为 502 model_dispatch_upstream_error）。
-6. `kubectl apply -f network-policies.yaml`（放行关系与 New API/adapter 的
+6. 台账写令牌一致性（complete-ledger-pipeline）：seat-ledger Secret 的
+   `LEDGER_WRITER_TOKENS`（逗号分隔列表）必须包含 assistant-adapter Secret
+   `LEDGER_WRITER_TOKEN` 与 seat-agent Secret `LEDGER_WRITER_TOKEN` 的值
+   （`openssl rand -hex 24` 生成一项，三处填同一个值）。不匹配时生产端上报
+   被 401 拒绝（writer 侧 send_failures 计数增长、模型链路不受影响）。
+7. `kubectl apply -f network-policies.yaml`（放行关系与 New API/adapter 的
    待补规则见文件头注释；seat-router → seat-agent:8790 的放行规则已在模板内）。
    ⚠️ harden-egress-network 起文件含 egress 段（default-deny-egress + 10 条
    allow）：任一带 egress 规则的策略选中某 Pod，该 Pod 出站立即转白名单制——
@@ -148,6 +153,22 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/health/ready
 kubectl -n <NAMESPACE> port-forward svc/seat-ledger 3100:3100 &
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3100/health/ready
 # 期望 200
+
+# ledger ingest 写入面（complete-ledger-pipeline）：writer 令牌批量上报一合法事件。
+# 期望 200 且 accepted 计数增长；401/403 = 令牌缺失或不匹配（LEDGER_WRITER_TOKENS）；
+# 批条数超 LEDGER_INGEST_MAX_BATCH 得 400 invalid_parameter（路由层），
+# 请求体超 LEDGER_BODY_LIMIT_BYTES 得框架 413（两者语义区分见下方台账生产端节）。
+curl -s http://127.0.0.1:3100/ledger/v1/attempts/events \
+  -H "Authorization: Bearer <LEDGER_WRITER_TOKENS 中任一令牌>" \
+  -H 'content-type: application/json' \
+  -d '{"events":[{"event_kind":"attempt_start","channel":"channel1","correlation_id":"req_ledgersmoke01","caller_id":"smoke-caller","model":"ge-streamassist","identity_id":"smoke-identity","scope":"smoke","pod":"smoke-pod","slot":null,"internal_session_id":"smoke-sess-1","switched_identity":false,"attempt_no":1,"received_at":"2026-12-28T08:00:00Z"}]}'
+# 期望 {"accepted":1,"rejected":[]}
+
+# ledger 查询面（identities 分页与 429/403 计数列；tasks 3.3/3.1）
+curl -s 'http://127.0.0.1:3100/aggregate/identities?from=2026-12-27T00:00:00Z&until=2026-12-29T00:00:00Z' \
+  -H "Authorization: Bearer <ADMIN_TOKENS 中任一令牌>"
+# 期望 {"items":[...],"total":N,"page":1,"page_size":...}；models 端点响应含
+# status_429_count / status_403_count 列（桶口径，complete-ledger-pipeline tasks 3.1）
 
 # console 页面（SPA 回落 + 反代）
 kubectl -n <NAMESPACE> port-forward svc/web-console 8080:8080 &
@@ -411,6 +432,51 @@ rclone lsf s3:jupiter-identities/
 - state-sync 镜像：alpine 3.22 基线，rclone v1.69.3（alpine 包版本，构建日志可查）；
   升级 = 改 Dockerfile 基线 tag 重建推送。
 
+## 台账生产端部署与回滚（complete-ledger-pipeline）
+
+通道一（assistant-adapter）与通道二（seat-agent 内 agy-shell）把尝试事件经
+`POST /ledger/v1/attempts/events` 上报 seat-ledger（writer Bearer 令牌鉴权）。
+本节说明这套链路的部署插位、语义边界与回滚开关。
+
+### 部署顺序插位
+
+1. 先上 seat-ledger：Secret 的 `LEDGER_WRITER_TOKENS` 与 ConfigMap 的
+   ingest/保留期配置就位，Deployment 启动时自动跑迁移（无 migrate Job），
+   `/health/ready` 200 即可接生产端。
+2. 再滚动两个 producer（`assistant-adapter`、`seat-agent`）：清单 env 已带
+   `LEDGER_URL` / `LEDGER_ENABLED` / `LEDGER_WRITER_TOKEN`，滚动后按第 5 步
+   冒烟块的 ingest curl 验证 `accepted` 计数增长。
+3. 保留期清理（`LEDGER_RETENTION_DAYS`/`LEDGER_AGGREGATE_RETENTION_DAYS`）
+   首轮启用建议先 `LEDGER_RETENTION_DRY_RUN: "true"` 跑一个观察窗口，从
+   `/metrics`（admin 令牌可读）的 `jupiter_ledger_retention_deleted_total`——
+   注意 dry-run 只进日志不进该指标——与日志逐表计数确认删除量可接受，
+   再改 `false` 并 `rollout restart deploy/seat-ledger`。
+
+### ingest 错误语义边界
+
+- 批条数超过 `LEDGER_INGEST_MAX_BATCH`（缺省 200）：路由层判
+  **400 `invalid_parameter`**（统一错误体 `{error:{message,code,request_id}}`）。
+- 请求体超过 `LEDGER_BODY_LIMIT_BYTES`（缺省 1 MiB）：Fastify bodyLimit 的
+  **框架 413**，错误体保留框架文案与形态（`statusCode/code/message/request_id`），
+  不收敛为 `invalid_parameter`（design D1：条数超限与请求体超限是两层语义）。
+- 批内部分条目非法不是请求级错误：仍是 200，非法条目进 `rejected[]`
+  （只含 index/attempt_id/field_paths），合法条目照常落库。
+
+### 回滚
+
+1. 生产端降级（不回镜像）：把对应 Deployment 的 `LEDGER_ENABLED` 置
+   `false` 后 `rollout restart`——adapter 与 agy-shell 都退化为纯关联日志
+   （writer 空实现，不触网）；`LEDGER_WRITER_TOKEN` 与 `LEDGER_URL` 保留不删，
+   重新打开即恢复上报。
+2. 保留期停止清理：`LEDGER_RETENTION_DAYS` 与 `LEDGER_AGGREGATE_RETENTION_DAYS`
+   都置 `0` 后 `rollout restart`（0=关闭该侧 DELETE）。
+3. 网络层：`allow-producers-to-seat-ledger` 删除即收回两个 producer 的
+   3100 入站放行（web-console 查询反代由独立策略承担，不受影响）。
+4. egress 边界归 harden-egress-network：本波只在 ingress 侧放行 producer →
+   seat-ledger:3100；在执行 NetworkPolicy 的 CNI 上，若其 egress 白名单已收口，
+   需在那边补同名放行（network-policies.yaml 策略注释与该 change 台账均已注记；
+   flannel 不执行策略的现场不受影响）。
+
 ## 占位符替换清单
 
 替换方式任意（`sed -i`、编辑器全局替换均可）；每个占位符都要清零，
@@ -425,6 +491,8 @@ rclone lsf s3:jupiter-identities/
 | `<REDIS_HOST>` / `<REDIS_PORT>` | seat-router.yaml、assistant-adapter.yaml | 现场 Redis 地址 |
 | `<REDIS_PASSWORD>` | postgres-redis-incluster.yaml、seat-router.yaml | Redis 口令；in-cluster 试点时两处必须同值（redis-incluster-secret 与 REDIS_URL 密码段），见第 1 步第 4 项 |
 | `<ADMIN_TOKENS_COMMA_SEPARATED>` / `<OPS_TOKENS_COMMA_SEPARATED>` | seat-router.yaml、seat-ledger.yaml | 管理/运维令牌，逗号分隔，至少一组；生成方式现场定（如 `openssl rand -hex 24`） |
+| `<LEDGER_WRITER_TOKENS_COMMA_SEPARATED>` | seat-ledger.yaml | 台账服务间写令牌列表（complete-ledger-pipeline），逗号分隔；必须包含两个生产端 `<LEDGER_WRITER_TOKEN>` 的值（生成一项三处填，见第 1 步第 6 项） |
+| `<LEDGER_WRITER_TOKEN>` | assistant-adapter.yaml、seat-agent.yaml | 台账生产端写令牌（complete-ledger-pipeline），两处取值相同且都在 seat-ledger 的 `LEDGER_WRITER_TOKENS` 列表内；不匹配时上报被 401 拒绝（模型链路不受影响） |
 | `<PROXY_CIDRS_E_G_10_42_0_0_16>` | seat-router.yaml | 信任的代理网段（nginx/ingress 侧）；无代理链路时留空字符串 |
 | `<AGENT_SERVICE_TOKEN>` | seat-agent.yaml | router → agent 服务间令牌；不设则 agent 强制 127.0.0.1 监听、探针全挂。必须与 seat-router.yaml 的 `<SEAT_AGENT_SERVICE_TOKEN>` 同值 |
 | `<SEAT_AGENT_SERVICE_TOKEN>` | seat-router.yaml | router 侧服务间 Bearer 令牌，取值与 seat-agent.yaml 的 `<AGENT_SERVICE_TOKEN>` 完全一致；不一致时通道二派发被 401 拒绝（对外 502）。生成方式同管理令牌 |

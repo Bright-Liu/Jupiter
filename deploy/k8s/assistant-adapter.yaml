@@ -49,8 +49,17 @@ data:
   # 丢弃并照常处理，被丢弃的参数名列在响应头 x-jupiter-dropped-params 与访问日志里。
   # 代价：这类客户端在该模型上用不了工具调用。取值只有 true / false，缺省 false。
   ADAPTER_DROP_UNSUPPORTED_PARAMS: "true"
+  # 台账生产端（complete-ledger-pipeline tasks 2.4/5.2）：通道一尝试经 HTTP writer
+  # 上报 seat-ledger ingest（POST /ledger/v1/attempts/events）。回滚开关：置 false
+  # 并 rollout restart 即降级为纯关联日志（LEDGER_WRITER_TOKEN 保留不删，见 Secret 注释）。
+  LEDGER_URL: "http://seat-ledger.<NAMESPACE>.svc.cluster.local:3100"
+  LEDGER_ENABLED: "true"
   # 需要改模型映射时再加（JSON 对象，取值全为字符串；缺省 {"ge-streamassist": ""}）：
   # GE_MODEL_MAP: '{"ge-streamassist": "<MODEL_NAME>"}'
+  # 入站超时（tasks 4.3）：有代码缺省（10000/120000），现场按需覆盖。
+  # requestTimeout 只覆盖收请求，SSE 不受影响；建议 ≥ GE_UPSTREAM_TIMEOUT_MS + 缓冲。
+  # ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: "10000"
+  # ADAPTER_HTTP_REQUEST_TIMEOUT_MS: "120000"
 ---
 apiVersion: v1
 kind: Secret
@@ -73,6 +82,10 @@ stringData:
   ADAPTER_REDIS_URL: "redis://<REDIS_HOST>:<REDIS_PORT>/0"
   # GE 上游 Bearer 令牌（StaticTokenCredentialProvider 每次上游请求携带）。
   GE_BEARER_TOKEN: "<GE_BEARER_TOKEN>"
+  # 台账服务间写令牌（complete-ledger-pipeline tasks 2.4/5.2）：值必须与
+  # seat-ledger-secret 的 LEDGER_WRITER_TOKENS 中某一项完全一致（openssl rand
+  # -hex 24 生成一处两边填）。回滚时 LEDGER_ENABLED=false 降级为纯日志，本键保留。
+  LEDGER_WRITER_TOKEN: "<LEDGER_WRITER_TOKEN>"
   # 回滚保留，勿删（harden-egress-network）：adapter 日常已切换到集群内
   # egress-proxy 隧道代理（见 ConfigMap HTTPS_PROXY 与 Deployment env 来源
   # configMapKeyRef）。本键只在回滚时使用（env 来源改回 secretKeyRef 即恢复
@@ -165,6 +178,24 @@ spec:
                 configMapKeyRef:
                   name: assistant-adapter-config
                   key: ADAPTER_DROP_UNSUPPORTED_PARAMS
+            # 台账生产端（complete-ledger-pipeline tasks 2.4/5.2）：URL/开关来自
+            # ConfigMap，写令牌来自 Secret（与 seat-ledger LEDGER_WRITER_TOKENS
+            # 某项同值）。回滚：LEDGER_ENABLED=false + rollout restart。
+            - name: LEDGER_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: LEDGER_URL
+            - name: LEDGER_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: LEDGER_ENABLED
+            - name: LEDGER_WRITER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: assistant-adapter-secret
+                  key: LEDGER_WRITER_TOKEN
             - name: ADAPTER_DATABASE_URL
               valueFrom:
                 secretKeyRef:

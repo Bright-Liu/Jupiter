@@ -24,6 +24,20 @@ data:
   HUNG_SCAN_INTERVAL_MS: "60000"
   # 对账差异告警阈值（百分比）。
   RECONCILIATION_DIFF_THRESHOLD_PCT: "1"
+  # 台账 ingest 批量上限（complete-ledger-pipeline tasks 1.4/5.1）。批条数超限
+  # 由路由层判 400 invalid_parameter；与生产端 writer 的 batchSize 缺省 200 对齐。
+  LEDGER_INGEST_MAX_BATCH: "200"
+  # 查询时间窗上限（天）：全部列表/聚合/对账窗口的有界上限（tasks 3.4/5.1）。
+  LEDGER_QUERY_MAX_RANGE_DAYS: "31"
+  # 保留期（tasks 3.6/5.1）：attempts 行与聚合侧行分别按天清理，0=关闭该侧清理。
+  # 首轮启用建议先 LEDGER_RETENTION_DRY_RUN=true 观察一个窗口的删除量统计。
+  LEDGER_RETENTION_DAYS: "180"
+  LEDGER_AGGREGATE_RETENTION_DAYS: "400"
+  # dry-run 只统计不删除（指标与日志可见逐表计数，jupiter_ledger_retention_deleted_total
+  # 不累计 dry-run）。确认删除量可接受后改 false 并 rollout restart。
+  LEDGER_RETENTION_DRY_RUN: "false"
+  # 结构化日志级别（tasks 4.1）：debug/info/warn/error，缺省 info。
+  LOG_LEVEL: "info"
 ---
 apiVersion: v1
 kind: Secret
@@ -39,6 +53,12 @@ stringData:
   DATABASE_URL: "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>?schema=seat_ledger"
   ADMIN_TOKENS: "<ADMIN_TOKENS_COMMA_SEPARATED>"
   OPS_TOKENS: "<OPS_TOKENS_COMMA_SEPARATED>"
+  # 服务间写令牌（complete-ledger-pipeline tasks 1.4/5.1）：writer 身份
+  # （requireWriter 守卫）专用，逗号分隔；与 assistant-adapter-secret 的
+  # LEDGER_WRITER_TOKEN、seat-agent-secret 的 LEDGER_WRITER_TOKEN 同值（各生成
+  # 一项，openssl rand -hex 24，一处生成两边填）。admin/ops 令牌也保有写权限，
+  # 但生产端禁止复用 admin/ops 值（审计混淆）。
+  LEDGER_WRITER_TOKENS: "<LEDGER_WRITER_TOKENS_COMMA_SEPARATED>"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -95,6 +115,13 @@ spec:
                 secretKeyRef:
                   name: seat-ledger-secret
                   key: OPS_TOKENS
+            # 服务间写令牌（complete-ledger-pipeline tasks 1.4/5.1）：ingest 路由
+            # requireWriter 守卫消费；三组令牌至少一组非空（config 跨字段校验）。
+            - name: LEDGER_WRITER_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: seat-ledger-secret
+                  key: LEDGER_WRITER_TOKENS
             - name: HUNG_TIMEOUT_MS
               valueFrom:
                 configMapKeyRef:
@@ -110,6 +137,39 @@ spec:
                 configMapKeyRef:
                   name: seat-ledger-config
                   key: RECONCILIATION_DIFF_THRESHOLD_PCT
+            # ingest 批量/查询窗口/保留期/日志级别（complete-ledger-pipeline
+            # tasks 1.4/3.4/3.6/4.1/5.1）。回滚：LEDGER_RETENTION_DAYS 与
+            # LEDGER_AGGREGATE_RETENTION_DAYS 置 0 即停清理。
+            - name: LEDGER_INGEST_MAX_BATCH
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: LEDGER_INGEST_MAX_BATCH
+            - name: LEDGER_QUERY_MAX_RANGE_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: LEDGER_QUERY_MAX_RANGE_DAYS
+            - name: LEDGER_RETENTION_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: LEDGER_RETENTION_DAYS
+            - name: LEDGER_AGGREGATE_RETENTION_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: LEDGER_AGGREGATE_RETENTION_DAYS
+            - name: LEDGER_RETENTION_DRY_RUN
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: LEDGER_RETENTION_DRY_RUN
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-ledger-config
+                  key: LOG_LEVEL
           # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
           # Node 进程的临时文件写 emptyDir 挂载的 /tmp（emptyDir 目录对非 root uid 可写）。
           securityContext:

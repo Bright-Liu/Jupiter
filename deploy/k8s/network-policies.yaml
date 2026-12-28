@@ -15,6 +15,7 @@
 #   seat-router → postgres:5432、seat-router → redis:6379、seat-router → seat-agent:8790
 #   seat-ledger → postgres:5432
 #   assistant-adapter → postgres:5432（adapter 用同一套 control-plane 数据自准入）
+#   assistant-adapter / seat-agent → seat-ledger:3100（台账 ingest，complete-ledger-pipeline）
 #   seat-router-migrate Job → postgres:5432（迁移）
 #   moldex-maas-new(moldex-api/moldex-channel) → assistant-adapter:3000（通道一入口）
 #   moldex-maas-new(moldex-api/moldex-channel) → seat-router:3000（E6 外部验收路径）
@@ -119,6 +120,45 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: web-console
+      ports:
+        - port: 3100
+          protocol: TCP
+---
+# 台账生产端 ingest 放行（complete-ledger-pipeline tasks 5.4）：只放行两个
+# producer（assistant-adapter 通道一、seat-agent/agy-shell 通道二）到 3100；
+# web-console 的查询反代由上一条单独放行。writer 令牌鉴权由 requireWriter
+# 守卫承担（网络层只做来源收口）。
+# ⚠️ egress 边界归 harden-egress-network：本文件不添加/修改任何 egress 段。
+# 在执行 NetworkPolicy 的 CNI 上，若 harden-egress-network 的 egress 规则已收口
+# （adapter → PG/Redis/egress-tunnel、seat-agent → egress-tunnel），还需要在
+# 那边补「producer → seat-ledger:3100」的 egress 放行，否则 ingest 上报会被
+# 默认拒绝拦下（flannel 不执行策略的现场不受影响，README 已有警告）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-producers-to-seat-ledger
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seat-ledger
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: assistant-adapter
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-agent
       ports:
         - port: 3100
           protocol: TCP

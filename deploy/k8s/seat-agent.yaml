@@ -43,6 +43,12 @@ stringData:
   google-api-key: "<GOOGLE_API_KEY_IF_USED>"
   agy-adc-auth: "<AGY_ADC_AUTH_IF_USED>"
   dsh-agy-local-key: "<DSH_AGY_LOCAL_KEY_IF_USED>"
+  # 台账服务间写令牌（complete-ledger-pipeline tasks 2.5/5.3）：agy-shell 子进程
+  # 经 env 透传消费（sanitizeShellEnv 整体透传，spawn-guard 测试锁定）。值必须与
+  # seat-ledger-secret 的 LEDGER_WRITER_TOKENS 中某一项完全一致（openssl rand
+  # -hex 24 生成一处两边填）；与 assistant-adapter-secret 的 LEDGER_WRITER_TOKEN
+  # 是同一个值。回滚：LEDGER_ENABLED=false 降级为纯日志，本键保留不删。
+  LEDGER_WRITER_TOKEN: "<LEDGER_WRITER_TOKEN>"
 ---
 # 授权态备份源（九江共享 MinIO，infra 命名空间现存实例）接入凭据
 # （add-identity-state-store）。AccessKey 由现场经 minio-console 为 jupiter
@@ -283,6 +289,20 @@ spec:
                   name: seat-agent-secret
                   key: dsh-agy-local-key
                   optional: true
+            # 台账生产端（complete-ledger-pipeline tasks 2.5/5.3）：通道二回合经
+            # agy-shell HTTP sink 上报 seat-ledger ingest。三键经 sanitizeShellEnv
+            # 整体透传到 agy-shell 子进程 env（services/seat-agent spawn-guard
+            # 单测锁定），agy-shell 按 LEDGER_ENABLED 且 URL 非空装配 HTTP sink。
+            # 回滚：LEDGER_ENABLED=false + rollout restart 即降级为纯日志。
+            - name: LEDGER_URL
+              value: http://seat-ledger.<NAMESPACE>.svc.cluster.local:3100
+            - name: LEDGER_ENABLED
+              value: "true"
+            - name: LEDGER_WRITER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: LEDGER_WRITER_TOKEN
           # 安全基线：禁止提权、丢弃全部 capabilities、根文件系统只读。
           # agy 运行树与身份工作集（emptyDir）本就可写；临时文件走
           # emptyDir 挂载的 /tmp。⚠️ agy CLI 若在运行树与 /tmp 之外写盘（如
