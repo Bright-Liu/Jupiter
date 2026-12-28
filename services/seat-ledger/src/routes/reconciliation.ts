@@ -31,7 +31,8 @@ import {
   type ReconciliationReportRow,
   runQuotaDiff,
 } from '../reconciliation/quota-diff.js';
-import { optionalString, parseTimestamp } from './attempts.js';
+import { optionalString } from './attempts.js';
+import { assertWindowSpan, resolveTimeRange } from '../time-range.js';
 
 /** ISO 8601 时间串，允许非 UTC 偏移（与快照路由同一形态）。 */
 const isoDatetime = z.iso.datetime({ offset: true });
@@ -128,7 +129,8 @@ interface ReportFilters {
   to?: Date;
 }
 
-/** 解析 GET 过滤参数：report_type/status 非法值 400 invalid_parameter。 */
+/** 解析 GET 过滤参数：report_type/status 非法值 400 invalid_parameter。
+ *  from/to 不在此解析——tasks 3.4 起由 resolveTimeRange 统一收敛（路由层）。 */
 function parseReportFilters(query: Record<string, unknown>): ReportFilters {
   const filters: ReportFilters = {
     reportType: optionalString(query, 'report_type'),
@@ -146,10 +148,6 @@ function parseReportFilters(query: Record<string, unknown>): ReportFilters {
       code: 'invalid_parameter',
     });
   }
-  const from = optionalString(query, 'from');
-  if (from !== undefined) filters.from = parseTimestamp(from, 'from');
-  const to = optionalString(query, 'to');
-  if (to !== undefined) filters.to = parseTimestamp(to, 'to');
   return filters;
 }
 
@@ -191,6 +189,8 @@ export function registerReconciliationRoutes(
         'window_start',
         'window_end'
       );
+      // 窗口跨度上限（tasks 3.4）：导入的声明窗口与 run 同规约束
+      assertWindowSpan(windowStart, windowEnd, deps.config.queryMaxRangeDays);
 
       const inserted = await deps.pool.query<ReconciliationReportRow>(
         `INSERT INTO reconciliation_reports
@@ -226,6 +226,8 @@ export function registerReconciliationRoutes(
         'window_start',
         'window_end'
       );
+      // 窗口跨度上限（tasks 3.4 / design.md D10）：run 的对账窗口有界
+      assertWindowSpan(windowStart, windowEnd, deps.config.queryMaxRangeDays);
       const reportRows = await runQuotaDiff(deps.pool, {
         windowStart,
         windowEnd,
@@ -243,6 +245,7 @@ export function registerReconciliationRoutes(
       'window_start',
       'window_end'
     );
+    assertWindowSpan(windowStart, windowEnd, deps.config.queryMaxRangeDays);
     const reportRows = await runAggregateCheck(deps.pool, {
       windowStart,
       windowEnd,
@@ -259,6 +262,10 @@ export function registerReconciliationRoutes(
     const query = request.query as Record<string, unknown>;
     const pagination = parsePagination(query);
     const filters = parseReportFilters(query);
+    // 时间窗口统一收敛（tasks 3.4）：缺省近 7 天，跨度 ≤ queryMaxRangeDays
+    const range = resolveTimeRange(query, { defaultDays: 7, maxDays: deps.config.queryMaxRangeDays });
+    filters.from = range.from;
+    filters.to = range.to;
     const where = buildReportWhere(filters);
 
     const rowsResult = await deps.pool.query<ReconciliationReportRow>(

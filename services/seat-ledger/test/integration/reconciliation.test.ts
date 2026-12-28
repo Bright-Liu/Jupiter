@@ -482,22 +482,25 @@ describe('GET /ledger/v1/reconciliation pagination and filters', () => {
     });
     expect(aggregateRun.statusCode).toBe(200);
 
-    const all = await get('/ledger/v1/reconciliation');
+    // 缺省窗口收敛（tasks 3.4）后 GET 只有近 7 天；夹具窗口固定在 12-21/12-22，
+    // 过滤类断言显式给窗口保持确定性（不随执行时钟漂移）。
+    const FIXTURE_WINDOW = 'from=2026-12-20T00:00:00Z&to=2026-12-23T00:00:00Z';
+    const all = await get(`/ledger/v1/reconciliation?${FIXTURE_WINDOW}`);
     expect(all.statusCode).toBe(200);
     expect(all.json().total).toBe(3);
 
-    const byType = await get('/ledger/v1/reconciliation?report_type=quota_diff');
+    const byType = await get(`/ledger/v1/reconciliation?report_type=quota_diff&${FIXTURE_WINDOW}`);
     expect(byType.json().total).toBe(2);
     for (const item of byType.json().items as ReportRow[]) {
       expect(item.report_type).toBe('quota_diff');
     }
 
-    const byStatus = await get('/ledger/v1/reconciliation?status=flagged');
+    const byStatus = await get(`/ledger/v1/reconciliation?status=flagged&${FIXTURE_WINDOW}`);
     expect(byStatus.json().total).toBe(1);
     expect((byStatus.json().items[0] as ReportRow).status).toBe('flagged');
     expect((byStatus.json().items[0] as ReportRow).report_type).toBe('quota_diff');
 
-    const byChannel = await get('/ledger/v1/reconciliation?channel=channel1');
+    const byChannel = await get(`/ledger/v1/reconciliation?channel=channel1&${FIXTURE_WINDOW}`);
     expect(byChannel.json().total).toBe(1);
     expect((byChannel.json().items[0] as ReportRow).report_type).toBe('aggregate_check');
 
@@ -505,12 +508,12 @@ describe('GET /ledger/v1/reconciliation pagination and filters', () => {
     const byWindow = await get(`/ledger/v1/reconciliation?from=${WS_DAILY}&to=2026-12-22T12:00:00Z`);
     expect(byWindow.json().total).toBe(2);
 
-    const page1 = await get('/ledger/v1/reconciliation?page_size=1&page=1');
+    const page1 = await get(`/ledger/v1/reconciliation?page_size=1&page=1&${FIXTURE_WINDOW}`);
     expect(page1.json().total).toBe(3);
     expect(page1.json().page).toBe(1);
     expect(page1.json().page_size).toBe(1);
     expect(page1.json().items).toHaveLength(1);
-    const page2 = await get('/ledger/v1/reconciliation?page_size=1&page=2');
+    const page2 = await get(`/ledger/v1/reconciliation?page_size=1&page=2&${FIXTURE_WINDOW}`);
     expect(page2.json().items).toHaveLength(1);
     expect((page2.json().items[0] as ReportRow).report_id).not.toBe(
       (page1.json().items[0] as ReportRow).report_id

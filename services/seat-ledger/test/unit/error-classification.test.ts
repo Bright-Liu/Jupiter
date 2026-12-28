@@ -67,18 +67,20 @@ describe('GET /ledger/v1/aggregate/models 的分类桶 SQL 装配', () => {
     return { response, recording };
   }
 
-  it('无过滤时桶数组占位 $1/$2，limit/offset 顺延 $3/$4', async () => {
+  it('无过滤时桶数组占位 $3/$4（$1/$2 是统一时间窗口），limit/offset 顺延', async () => {
     const { response, recording } = await injectModels();
 
     expect(response.statusCode).toBe(200);
     expect(recording.queries.length).toBeGreaterThan(0);
     const first = recording.queries[0]!;
-    expect(first.sql).toContain('= ANY($1::text[])');
-    expect(first.sql).toContain('= ANY($2::text[])');
+    expect(first.sql).toContain('= ANY($3::text[])');
+    expect(first.sql).toContain('= ANY($4::text[])');
     expect(first.sql).not.toContain("= '429'");
     expect(first.sql).not.toContain("= '403'");
-    expect(first.params?.[0]).toEqual([...RATE_LIMITED_ERROR_CLASSES]);
-    expect(first.params?.[1]).toEqual([...FORBIDDEN_ERROR_CLASSES]);
+    // $1/$2 是 resolveTimeRange 的缺省时间窗口（tasks 3.4），桶数组随后
+    expect(first.params?.[0]).toBeInstanceOf(Date);
+    expect(first.params?.[2]).toEqual([...RATE_LIMITED_ERROR_CLASSES]);
+    expect(first.params?.[3]).toEqual([...FORBIDDEN_ERROR_CLASSES]);
   });
 
   it('带过滤条件时桶数组占位在 where 参数之后顺延', async () => {
@@ -86,11 +88,11 @@ describe('GET /ledger/v1/aggregate/models 的分类桶 SQL 装配', () => {
 
     expect(response.statusCode).toBe(200);
     const first = recording.queries[0]!;
-    expect(first.sql).toContain('= ANY($2::text[])');
-    expect(first.sql).toContain('= ANY($3::text[])');
+    expect(first.sql).toContain('= ANY($4::text[])');
+    expect(first.sql).toContain('= ANY($5::text[])');
     expect(first.params?.[0]).toBe('agy-pool-001');
-    expect(first.params?.[1]).toEqual([...RATE_LIMITED_ERROR_CLASSES]);
-    expect(first.params?.[2]).toEqual([...FORBIDDEN_ERROR_CLASSES]);
+    expect(first.params?.[3]).toEqual([...RATE_LIMITED_ERROR_CLASSES]);
+    expect(first.params?.[4]).toEqual([...FORBIDDEN_ERROR_CLASSES]);
   });
 
   it('响应仍为分页壳，行映射字段名不变（IdentityUsageRow 兼容）', async () => {

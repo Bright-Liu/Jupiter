@@ -105,11 +105,11 @@ describe('GET /ledger/v1/aggregate/identities 分页', () => {
     expect(body.page_size).toBe(20);
 
     // 两次查询：total 计数（无分页参数）+ 数据页（LIMIT/OFFSET 接在过滤参数后；
-    // 缺省 since 占 $1，LIMIT/OFFSET 顺延 $2/$3）
+    // 缺省 since/until 占 $1/$2，LIMIT/OFFSET 顺延 $3/$4）
     const rowsQuery = recording.queries.find((call) => call.sql.includes('LIMIT'));
-    expect(rowsQuery?.sql).toContain('LIMIT $2 OFFSET $3');
-    expect(rowsQuery?.params?.[1]).toBe(20);
-    expect(rowsQuery?.params?.[2]).toBe(0);
+    expect(rowsQuery?.sql).toContain('LIMIT $3 OFFSET $4');
+    expect(rowsQuery?.params?.[2]).toBe(20);
+    expect(rowsQuery?.params?.[3]).toBe(0);
   });
 
   it('page=2&page_size=1 → LIMIT 1 OFFSET 1，total 不受分页影响', async () => {
@@ -120,8 +120,8 @@ describe('GET /ledger/v1/aggregate/identities 分页', () => {
     expect(body.page).toBe(2);
     expect(body.page_size).toBe(1);
     const rowsQuery = recording.queries.find((call) => call.sql.includes('LIMIT'));
-    expect(rowsQuery?.params?.[1]).toBe(1);
     expect(rowsQuery?.params?.[2]).toBe(1);
+    expect(rowsQuery?.params?.[3]).toBe(1);
   });
 
   it('page_size 超上限 → 400 invalid_page_size 且不触库', async () => {

@@ -27,8 +27,8 @@ import {
   buildAttemptWhere,
   optionalString,
   parseAttemptFilters,
-  parseTimestamp,
 } from './attempts.js';
+import { resolveTimeRange } from '../time-range.js';
 
 /** token 列的聚合输出（COALESCE 成 0，bigint 经 ::text 保持字符串形态）。 */
 const TOKEN_SUMS_SQL =
@@ -70,6 +70,10 @@ export function registerAggregateRoutes(
     const query = request.query as Record<string, unknown>;
     const pagination = parsePagination(query);
     const filters = parseAttemptFilters(query);
+    // 时间窗口统一收敛（tasks 3.4）：缺省近 7 天，跨度 ≤ queryMaxRangeDays
+    const range = resolveTimeRange(query, { defaultDays: 7, maxDays: deps.config.queryMaxRangeDays });
+    filters.from = range.from;
+    filters.to = range.to;
     const where = buildAttemptWhere(filters);
 
     // 计数列用 ::bigint 避免 int4 溢出；pg 驱动把 bigint 以字符串返回，
@@ -138,23 +142,20 @@ export function registerAggregateRoutes(
     const pagination = parsePagination(query);
     const identityId = optionalString(query, 'identity_id');
     const kinds = parseKinds(query);
-    const sinceRaw = optionalString(query, 'since');
-    const untilRaw = optionalString(query, 'until');
-    // 缺省查近 7 天的窗口；调用方显式给定 until 时不再套默认 since，
-    // 否则历史回看（until 早于 7 天前）会被默认下界静默清空。
-    // （tasks 3.4 起由 resolveTimeRange 统一接管并加 maxDays 上限。）
-    const since =
-      sinceRaw !== undefined
-        ? parseTimestamp(sinceRaw, 'since')
-        : untilRaw !== undefined
-          ? undefined
-          : new Date(Date.now() - 7 * 24 * 3600 * 1000);
+    // 时间窗口统一收敛（tasks 3.4，取代旧的「显式 until 不加默认 since」分支）：
+    // 缺省近 7 天、单端按 maxDays 补齐、跨度超限 400——历史回看同样被上限截断。
+    const range = resolveTimeRange(query, {
+      defaultDays: 7,
+      maxDays: deps.config.queryMaxRangeDays,
+      fromName: 'since',
+      toName: 'until',
+    });
 
     const { rows, total } = await queryIdentityUsage(deps.pool, {
       identity_id: identityId,
       kinds,
-      since: since !== undefined ? since.toISOString() : undefined,
-      until: untilRaw !== undefined ? parseTimestamp(untilRaw, 'until').toISOString() : undefined,
+      since: range.from.toISOString(),
+      until: range.to.toISOString(),
       limit: pagination.limit,
       offset: pagination.offset,
     });

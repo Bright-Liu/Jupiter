@@ -13,6 +13,7 @@ import { requireAnyAdmin } from '../auth.js';
 import type { LedgerConfig } from '../config.js';
 import { AppError } from '../errors.js';
 import { parsePagination } from '../pagination.js';
+import { resolveTimeRange } from '../time-range.js';
 
 /** 单行白名单投影：五组字段（correlation/seat/result/usage/time），显式列出。 */
 export const ATTEMPT_PROJECTION = [
@@ -89,7 +90,10 @@ export function parseTimestamp(value: string, name: string): Date {
 
 /**
  * 解析明细/聚合共用的过滤参数。channel/status 是枚举列，非法值 400 invalid_parameter；
- * from/to 按 EFFECTIVE_TIME_SQL（结束优先的时间线）比较，与 Task 7 聚合的窗口规则一致。
+ * from/to 不在此解析——tasks 3.4 起由 routes/time-range.ts 的 resolveTimeRange
+ * 统一收敛（缺省 7 天、跨度上限 LEDGER_QUERY_MAX_RANGE_DAYS），路由层把收敛
+ * 结果填回 filters.from/to，再经 buildAttemptWhere 按 EFFECTIVE_TIME_SQL（结束
+ * 优先的时间线）比较，与聚合的窗口规则一致。
  */
 export function parseAttemptFilters(query: Record<string, unknown>): AttemptFilters {
   const filters: AttemptFilters = {
@@ -108,10 +112,6 @@ export function parseAttemptFilters(query: Record<string, unknown>): AttemptFilt
       code: 'invalid_parameter',
     });
   }
-  const from = optionalString(query, 'from');
-  if (from !== undefined) filters.from = parseTimestamp(from, 'from');
-  const to = optionalString(query, 'to');
-  if (to !== undefined) filters.to = parseTimestamp(to, 'to');
   return filters;
 }
 
@@ -150,6 +150,10 @@ export function registerAttemptRoutes(
     const query = request.query as Record<string, unknown>;
     const pagination = parsePagination(query);
     const filters = parseAttemptFilters(query);
+    // 时间窗口统一收敛（tasks 3.4）：缺省近 7 天，跨度 ≤ queryMaxRangeDays
+    const range = resolveTimeRange(query, { defaultDays: 7, maxDays: deps.config.queryMaxRangeDays });
+    filters.from = range.from;
+    filters.to = range.to;
     const where = buildAttemptWhere(filters);
 
     // count 用 ::bigint 避免 int4 溢出；JS 侧转 number，保持响应计数类型

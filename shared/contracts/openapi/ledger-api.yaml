@@ -210,8 +210,9 @@ paths:
         （tasks 3.3），响应壳 {items, total, page, page_size}，total 为满足过滤
         条件的行数、不受分页影响。
         kinds 缺省查两表；since/until 按窗口起点 window_start 比较（均含）；
-        since 与 until 都未提供时 since 取调用时刻减 7 天，仅提供 until 时不再套
-        默认下界（避免历史回看被默认窗口静默清空）。admin 与 ops 均可调用。
+        时间窗口统一收敛（tasks 3.4，取代旧的「显式 until 不加默认 since」分支）：
+        缺省近 7 天、单端按 LEDGER_QUERY_MAX_RANGE_DAYS 补齐、跨度超限 400，
+        历史回看同样被上限截断。admin 与 ops 均可调用。
       operationId: aggregateIdentities
       security: [{ ledgerBearerAuth: [] }]
       x-allowed-roles: [admin, ops]
@@ -233,12 +234,14 @@ paths:
           required: false
           description: |
             窗口起点下界（含），按 window_start 比较。无法解析为时间返回 400
-            invalid_parameter。缺省语义见操作 description。
+            invalid_parameter。缺省近 7 天；since/until 跨度超过
+            LEDGER_QUERY_MAX_RANGE_DAYS（缺省 31 天）返回 400 invalid_parameter；
+            只给一端时另一端按上限补齐。
           schema: { type: string, format: date-time }
         - name: until
           in: query
           required: false
-          description: 窗口起点上界（含），按 window_start 比较；无法解析返回 400 invalid_parameter
+          description: 窗口起点上界（含），按 window_start 比较；无法解析返回 400 invalid_parameter；窗口跨度上限见 since 说明
           schema: { type: string, format: date-time }
       responses:
         '200':
@@ -356,12 +359,15 @@ paths:
         - name: from
           in: query
           required: false
-          description: 窗口起点下界（含），按 window_start 比较；无法解析返回 400 invalid_parameter
+          description: |
+            窗口起点下界（含），按 window_start 比较；无法解析返回 400
+            invalid_parameter。缺省近 7 天；from/to 窗口跨度超过
+            LEDGER_QUERY_MAX_RANGE_DAYS（缺省 31 天）返回 400 invalid_parameter。
           schema: { type: string, format: date-time }
         - name: to
           in: query
           required: false
-          description: 窗口起点上界（含），按 window_start 比较；无法解析返回 400 invalid_parameter
+          description: 窗口起点上界（含），按 window_start 比较；无法解析返回 400 invalid_parameter；窗口跨度上限见 from 说明
           schema: { type: string, format: date-time }
       responses:
         '200':
@@ -379,18 +385,21 @@ paths:
       summary: 触发对账
       description: |
         仅 admin。按请求体 kind 分派：
-        - kind=quota_diff 走额度差异对账：对窗口内每个 (identity_id, ledger_kind,
-          model) 分组，比较 attempts 平台聚合与 usage_snapshots 同窗口最新官方快照，
-          差额超阈值产 flagged 行，否则 ok；ledger_kind=daily 只统计通道一并比
-          query_count，weekly 只统计通道二并比 total_tokens，functional 两通道都参与、
-          两口径各产一行。
+        - kind=quota_diff 走额度差异对账：平台侧先按 (identity_id, model) 取明细、
+          收敛为身份级总量（tasks 3.2），对窗口内每个 (identity_id, ledger_kind,
+          metric) 产一行报告（model 列为 NULL，多模型明细进 note），比较平台聚合
+          与 usage_snapshots 同窗口最新官方快照，差额超阈值产 flagged 行，否则 ok；
+          ledger_kind=daily 只统计通道一并比 query_count，weekly 只统计通道二并比
+          total_tokens，functional 两通道都参与、两口径各产一行。
         - kind=aggregate_check 对窗口内（及可选 channel/model）已导入的
           aggregate_only 候选行就地回填平台侧计数，行 status 恒为 aggregate_only，
           不产生 flagged 判定。
         flagged 行数累加 Prometheus 指标 jupiter_ledger_reconciliation_diffs_total
         （label report_type）。threshold_pct 缺省用服务端配置阈值
         （RECONCILIATION_DIFF_THRESHOLD_PCT，默认 5）。
-        窗口起点晚于终点返回 400 invalid_parameter。
+        窗口起点晚于终点返回 400 invalid_parameter；窗口跨度超过
+        LEDGER_QUERY_MAX_RANGE_DAYS（缺省 31 天）同样返回 400 invalid_parameter
+        （tasks 3.4，run 与 newapi-import 同规约束）。
         官方数值只来自显式导入的数据库行，本操作不建立任何到 New API 的连接。
       operationId: runReconciliation
       security: [{ ledgerBearerAuth: [] }]
@@ -506,13 +515,17 @@ components:
       name: from
       in: query
       required: false
-      description: 时间下界（含），按 coalesce(finished_at, started_at, received_at) 比较；无法解析为时间返回 400 invalid_parameter
+      description: |
+        时间下界（含），按 coalesce(finished_at, started_at, received_at) 比较；
+        无法解析为时间返回 400 invalid_parameter。缺省近 7 天；from/to 窗口跨度
+        超过 LEDGER_QUERY_MAX_RANGE_DAYS（缺省 31 天）返回 400 invalid_parameter
+        （tasks 3.4，所有列表/聚合端点统一收敛）。
       schema: { type: string, format: date-time }
     EffectiveTimeToFilter:
       name: to
       in: query
       required: false
-      description: 时间上界（含），按 coalesce(finished_at, started_at, received_at) 比较；无法解析为时间返回 400 invalid_parameter
+      description: 时间上界（含），按 coalesce(finished_at, started_at, received_at) 比较；无法解析返回 400 invalid_parameter；窗口跨度上限见 from 说明
       schema: { type: string, format: date-time }
   responses:
     AdminAuthRequired:
