@@ -16,3 +16,4 @@ export * from './ledger-event.js';
 export * from './identity-state.js';
 export * from './session-keys.js';
 export * from './metrics.js';
+export * from './multimodal-input.js';

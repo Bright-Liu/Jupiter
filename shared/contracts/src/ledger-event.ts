@@ -16,6 +16,7 @@
 import { z } from 'zod';
 
 import { correlationIdSchema, attemptIdSchema, newApiRequestIdSchema } from './correlation.js';
+import { modalityCountsSchema } from './multimodal-input.js';
 
 /**
  * 通道归属：channel1/channel2 与错误码目录同义（§6.3 两套调度形态）；
@@ -100,6 +101,12 @@ const resultGroup = z.object({
   attempt_no: z.number().int().positive(),
   first_chunk_ms: z.number().nonnegative().nullable(),
   total_ms: z.number().nonnegative().nullable(),
+  /**
+   * 多模态输入计量（add-multimodal-image-input design D7，optional 保持旧事件兼容）：
+   * 只存图片数与格式/大小计数桶，绝不存单图精确值、URL、host 或图像内容。
+   * 通道三（官方 API 兜底）不携带本字段，沿用自有结果组。
+   */
+  modality_counts: modalityCountsSchema.optional(),
 }).strict();
 
 /** 通道二用量组（完整形态）：六个 token 字段加 quotatype（官方配额类型，arjuna 实测 schema）。 */

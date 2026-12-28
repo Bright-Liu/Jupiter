@@ -146,3 +146,50 @@ describe('统一 schema 与禁存字段', () => {
     ).toBe(false);
   });
 });
+
+describe('modality_counts（add-multimodal-image-input design D7）', () => {
+  const COUNTS = {
+    images: 2,
+    image_format_buckets: { png: 2 },
+    image_size_buckets: { lt_100k: 2 },
+  };
+
+  it('带 modality_counts 的事件通过', () => {
+    const withCounts = {
+      ...CHANNEL2_EVENT,
+      result: { ...CHANNEL2_EVENT.result, modality_counts: COUNTS },
+    };
+    const parsed = channel2LedgerEventSchema.parse(withCounts);
+    expect(parsed.result.modality_counts).toEqual(COUNTS);
+  });
+
+  it('缺省 modality_counts 的事件照常通过（旧事件兼容）', () => {
+    const parsed = channel2LedgerEventSchema.parse(CHANNEL2_EVENT);
+    expect(parsed.result.modality_counts).toBeUndefined();
+    expect(channel1LedgerEventSchema.parse(CHANNEL1_EVENT).result.modality_counts).toBeUndefined();
+  });
+
+  it.each(['image_base64', 'url', 'host'])('modality_counts 未知键 %s 被 strict 拒绝', (key) => {
+    const broken = {
+      ...CHANNEL2_EVENT,
+      result: { ...CHANNEL2_EVENT.result, modality_counts: { ...COUNTS, [key]: 'leak' } },
+    };
+    expect(channel2LedgerEventSchema.safeParse(broken).success).toBe(false);
+  });
+
+  it('modality_counts 非法桶名与负数被拒绝', () => {
+    const badBucket = {
+      ...CHANNEL2_EVENT,
+      result: {
+        ...CHANNEL2_EVENT.result,
+        modality_counts: { images: 1, image_format_buckets: { bmp: 1 }, image_size_buckets: {} },
+      },
+    };
+    expect(channel2LedgerEventSchema.safeParse(badBucket).success).toBe(false);
+    const negative = {
+      ...CHANNEL2_EVENT,
+      result: { ...CHANNEL2_EVENT.result, modality_counts: { ...COUNTS, images: -1 } },
+    };
+    expect(channel2LedgerEventSchema.safeParse(negative).success).toBe(false);
+  });
+});

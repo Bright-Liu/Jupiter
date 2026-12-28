@@ -318,6 +318,19 @@
       "type": "counter"
     },
     {
+      "description": "多模态输入图片计数（按图逐张）：channel=channel1/channel2，format=五格式桶，size_bucket=四大小桶，result=accepted/rejected，reason=拒绝原因枚举或 none",
+      "labels": [
+        "channel",
+        "format",
+        "size_bucket",
+        "result",
+        "reason"
+      ],
+      "name": "jupiter_multimodal_images_total",
+      "source": "add-multimodal-image-input design D7/tasks 1.5",
+      "type": "counter"
+    },
+    {
       "description": "PAYG 兜底尝试计数，result 白名单 success/budget_denied/kill_switch/unauthorized/provider_auth_error/provider_rate_limited/provider_error/provider_timeout/invalid_request",
       "labels": [
         "caller_id",

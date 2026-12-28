@@ -205,6 +205,44 @@
                       }
                     ]
                   },
+                  "modality_counts": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "image_format_buckets": {
+                        "additionalProperties": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      "image_size_buckets": {
+                        "additionalProperties": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      "images": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "images",
+                      "image_format_buckets",
+                      "image_size_buckets"
+                    ],
+                    "type": "object"
+                  },
                   "status": {
                     "enum": [
                       "success",
@@ -428,6 +466,44 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "modality_counts": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "image_format_buckets": {
+                        "additionalProperties": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      "image_size_buckets": {
+                        "additionalProperties": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      "images": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "images",
+                      "image_format_buckets",
+                      "image_size_buckets"
+                    ],
+                    "type": "object"
                   },
                   "status": {
                     "enum": [

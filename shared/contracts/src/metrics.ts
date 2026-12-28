@@ -350,6 +350,17 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     description: '入库终态事件 error_class 非空但未登记分类词表的计数（词表漂移信号）',
     source: 'complete-ledger-pipeline tasks 1.1/4.4',
   },
+  // 多模态输入指标（add-multimodal-image-input design D7）：按图逐张计数，
+  // label 值全部来自有界枚举（格式/大小桶、accept/reject、拒绝 reason），
+  // 禁止 caller 自定义值、URL 或字节数。
+  {
+    name: 'jupiter_multimodal_images_total',
+    type: 'counter',
+    labels: ['channel', 'format', 'size_bucket', 'result', 'reason'],
+    description:
+      '多模态输入图片计数（按图逐张）：channel=channel1/channel2，format=五格式桶，size_bucket=四大小桶，result=accepted/rejected，reason=拒绝原因枚举或 none',
+    source: 'add-multimodal-image-input design D7/tasks 1.5',
+  },
   // PAYG 付费兜底指标（add-payg-fallback-guard design 7.2）：官方 API 兜底的
   // 尝试/耗时/预算/开关与告警信号。标签值纪律：只用 caller_id、policy_id、
   // 授权 model pattern（非客户端原始模型串）与有界枚举；绝不含密钥、项目

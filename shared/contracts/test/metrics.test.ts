@@ -65,3 +65,15 @@ describe('指标注册表', () => {
     }
   });
 });
+
+describe('jupiter_multimodal_images_total（add-multimodal-image-input）', () => {
+  it('已登记且标签集合正确', () => {
+    const metric = findMetricDefinition('jupiter_multimodal_images_total');
+    expect(metric).toBeDefined();
+    expect(metric?.type).toBe('counter');
+    expect(metric?.labels).toEqual(['channel', 'format', 'size_bucket', 'result', 'reason']);
+    expect(metricNameSchema.parse('jupiter_multimodal_images_total')).toBe(
+      'jupiter_multimodal_images_total',
+    );
+  });
+});
