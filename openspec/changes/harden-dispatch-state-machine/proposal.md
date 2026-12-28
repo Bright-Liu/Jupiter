@@ -1,6 +1,6 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -42,6 +42,7 @@
 ## Dependencies / 合并纪律
 
 - 与活跃 change `add-seat-dispatch` 同改 `services/seat-router/src/server.ts`、`src/routes/chat-dispatch.ts` 与 `src/scheduling/dispatch-service.ts`；与 `add-seat-pool-scheduling` 同占 `src/scheduling/` 目录。三者 MUST 串行合并：建议 `add-seat-dispatch` 合并到 main 后，本 change 再 rebase 建 worktree 实施；若顺序变化，后合并者负责 rebase 与冲突消解。
+- 与活跃 change `complete-capacity-runtime` 互相串行：本 change 先合并，capacity-runtime rebase 后合；`shared/contracts` 的 `METRIC_CATALOG` 等契约注册表同名条目以先合者为准。
 - 迁移编号：立项时仓内最大迁移为 `services/seat-router/migrations/20261224000002_capacity_runtime.js`，计划新迁移编号 `20261224000003`。apply 时 MUST 先重新 `ls migrations/` 核对；若兄弟 change 已占用该号，按当前最大号续编，禁止修改已应用迁移文件。
 - 契约依赖：`shared/contracts` 的指标目录、会话键正本与 JSON 工件必须先扩展并通过契约包测试，seat-router 再消费；`shared/contracts/dist` 不入库，验证前按 `scripts/verify-all.sh` 顺序先构建。
 - 验证环境约定：本机不起 docker，本地只跑 unit 套件与 fastify inject；真实 Redis/PG 集成（含迁移、双副本、故障演练）统一在九江现场或显式提供 `DATABASE_URL`/`REDIS_URL` 的环境运行。

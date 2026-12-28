@@ -1,8 +1,8 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
-> 执行约定（用户批准 apply 后生效）：按全局 worktree 纪律建 `.worktrees/complete-capacity-runtime` 与任务分支；与 add-seat-dispatch 串行，先 rebase 到含其代码的最新 master。本地验证命令：`services/seat-router` 下 `npx vitest run` 与 `node_modules/.bin/tsc --noEmit`；仓库根 `npx openspec validate complete-capacity-runtime --strict`（勿用 `--all`）；`shared/contracts` 下 `pnpm test` 与 `pnpm gen:artifacts`。真实 PG/Redis 集成与迁移沿用 DEFERRED 九江真机约定，本地不启容器。
+> 执行约定（立项评审通过后生效）：按全局 worktree 纪律建 `.worktrees/complete-capacity-runtime` 与任务分支；与 add-seat-dispatch 串行，先 rebase 到含其代码的最新 master。本地验证命令：`services/seat-router` 下 `npx vitest run` 与 `node_modules/.bin/tsc --noEmit`；仓库根 `npx openspec validate complete-capacity-runtime --strict`（勿用 `--all`）；`shared/contracts` 下 `npm test` 与 `npm run gen:artifacts`。真实 PG/Redis 集成与迁移沿用 DEFERRED 九江真机约定，本地不启容器。
 
 ## 1. 正确性与并发：配置更新行锁（#30）
 
@@ -27,7 +27,7 @@
 - [ ] 2.2 仓库层扩展 `CapacityDrainRepository`：`DrainStatus` 与记录联合类型加 `'cancelled'`；新增 `findActiveByTarget(scope, targetId)`（`status='draining' ORDER BY drain_id LIMIT 1`）；新增 `cancel(drainId, finishedAt)`（条件 `WHERE drain_id=$1 AND status='draining'` 更新 cancelled 并写 finished_at，RETURNING 全列，输家返回 null）。
   - 预期：全部 SQL 参数化；`cancel` 不覆盖 completed/timeout 行（条件 UPDATE 匹配 0 行）。
   - 验证：tsc 通过；仓库单测/集成覆盖条件更新与行映射（cancelled 行 `finishedAt` 为 Date）。
-- [ ] 2.3 排空提交活跃去重：`CapacityDrainService.requestIdentityDrain` 与 `requestPodDrain` 在身份/参数校验后、`create` 前调 `findActiveByTarget`，命中抛 409 `drain_conflict`（reason 含 scope/target 与 active drain id，错误体可带 `active_drain_id`）；`create` 捕获 pg `23505` 且约束为 `capacity_drains_active_target_uidx` 时在事务回调内转同一 `drain_conflict`，外层 ROLLBACK。
+- [ ] 2.3 排空提交活跃去重：`CapacityDrainService.requestIdentityDrain` 与 `requestPodDrain` 在身份/参数校验后、`create` 前调 `findActiveByTarget`，命中抛 409 `drain_conflict`（reason 含 scope/target 与 active drain id，错误体必带 `active_drain_id`）；`create` 捕获 pg `23505` 且约束为 `capacity_drains_active_target_uidx` 时在事务回调内转同一 `drain_conflict`，外层 ROLLBACK。
   - 预期：同一 target 已有 draining 任务时重复 POST `/admin/v1/capacity/drain` 返回 409，不产生第二任务行、审计行或 drain_requested 事件；并发双提交在索引兜底时恰有一行成功。
   - 验证：扩展 `test/unit/capacity-drain.test.ts` 覆盖预检命中与 23505 转换（fake tx 可注入 unique violation）；真机集成用例统一在任务 5.2 执行。
 - [ ] 2.4 实现取消域方法 `CapacityDrainService.cancelDrain(actor, drainId, input, ctx)`：404 `drain_not_found`；cancelled 幂等返回原记录且零写入；completed/timeout 抛 409 `drain_conflict`（reason 含当前终态）；draining 在事务内 `cancel()` + 审计（action `capacity.drain`，afterData 含 drainId/scope/targetId/status/reason）+ `drain_cancelled` 事件（beforeState draining、afterState cancelled）；条件 UPDATE 落败时重读取行按终态分支处理。
@@ -51,9 +51,9 @@
 
 ## 3. 容量指标装配与周期上报（#33）
 
-- [ ] 3.1 契约先行：`shared/contracts/src/metrics.ts` 的 `METRIC_CATALOG` 追加 `jupiter_drain_excluded_total`（type `counter`、labels `[]`、description 说明为 DrainExclusionSelector 移除候选累计、source 标 `complete-capacity-runtime #32`）；在 `shared/contracts` 执行 `pnpm gen:artifacts` 重新生成 `data/metrics.json` 与相关 JSON Schema 工件。
+- [ ] 3.1 契约先行：`shared/contracts/src/metrics.ts` 的 `METRIC_CATALOG` 追加 `jupiter_drain_excluded_total`（type `counter`、labels `[]`、description 说明为 DrainExclusionSelector 移除候选累计、source 标 `complete-capacity-runtime #32`）；在 `shared/contracts` 执行 `npm run gen:artifacts` 重新生成 `data/metrics.json` 与相关 JSON Schema 工件。
   - 预期：`git status`（apply 分支）显示正本与生成工件同步变更；metricNameSchema 接受新名、拒绝私造名的既有测试仍绿。
-  - 验证：`cd shared/contracts && pnpm test` 全绿（含工件漂移检查）；`pnpm typecheck` 通过。
+  - 验证：`cd shared/contracts && npm test` 全绿（含工件漂移检查）；`npm run typecheck` 通过。
 - [ ] 3.2 `CapacityMetrics` 增加第五个指标：构造 counter `jupiter_drain_excluded_total`（无标签，注册到注入 Registry，构造期契约校验扩到五个名字），新增 `recordExcluded(count: number): void`（count>0 时 `inc(count)`，0/负数不写）；`DrainExclusionSelectorDeps` 增加可选最小 sink `{ recordExcluded(count: number): void }`，过滤后实际移除数 >0 时调用。
   - 预期：未注入 sink 的既有构造与 `capacity-metrics.test.ts` 四 gauge 用例零改动通过；新 counter 有独立单测断言累计值与「零移除不 inc」。
   - 验证：`npx vitest run test/unit/capacity-metrics.test.ts test/unit/capacity-drain.test.ts` 通过。
@@ -75,6 +75,7 @@
 - [ ] 4.0 【先行裁决，apply 第一步】按 design D6 冻结四条上限裁决，并在用户批准后修订 add-capacity-control 未归档工件：替换 `openspec/changes/add-capacity-control/specs/capacity-control/spec.md` Requirement「硬上限与登入速率」正文为 design D6.1 建议文本（≤500 字符，含 SHALL/MUST），把 Scenario「登入速率达到上限」改写为「登入管道未接线时返回诚实桩与 dataQuality 标记」；更新 `openspec/changes/add-capacity-control/tasks.md` 1.3 注记（active/slot 已执行、turnover 估算判定、login 桩待管道）与 2.4 的 DEFERRED 指向（由已归档 add-admin-console 改为 complete-console-operations）。
   - 预期：规格不再声称 login budget 已被强制；本 change 的 `capacity-runtime` spec 第 6 条成为运行时验收；两处 openspec strict 校验均通过。
   - 验证：`npx openspec validate add-capacity-control --strict` 与 `npx openspec validate complete-capacity-runtime --strict` 均输出 valid；人工核对 Requirement 正文字符数 ≤500。
+  - 纪律：实施期间独占 `openspec/changes/add-capacity-control/` 目录，串行纪律照 proposal 合并顺序条目。
 - [ ] 4.1 `max_total_slots` 配置收紧守卫：`CapacityControlService` 注入槽位总和读取面（复用 `StaticSlotCapacitySource` 或最小 `() => Promise<number>`，由 `SLOT_CAPACITY_PODS` map 求和）；事务内 `getForUpdate` 后，当 patch 触及 `maxTotalSlots`（或与 active 检查同批）用 merged 终态配置跑 `checkSlotCapacity(currentDeclaredTotal, limits)`，越界抛 400 `invalid_capacity_params`（reason 含 `max_total_slots` 与观测/上限值）；下调或未触及该字段不拦。
   - 预期：把 maxTotalSlots 收紧到低于当前 `SLOT_CAPACITY_PODS` 声明总和时被拒；提高或等值放行；不影响 active_target 既有检查。
   - 验证：新增单元测试覆盖等号放行、低于观测拒绝、未触及不检查；`npx vitest run` 相关套件通过。
@@ -93,15 +94,15 @@
 
 ## 5. 测试、契约扩展与控制台接口核对
 
-- [ ] 5.1 本地全量回归：`services/seat-router` 下 `npx vitest run`（预期文件/用例数只增不减，全绿）与 `node_modules/.bin/tsc --noEmit`（退出码 0 无输出）；`shared/contracts` 下 `pnpm test` 与 `pnpm typecheck` 全绿。
+- [ ] 5.1 本地全量回归：`services/seat-router` 下 `npx vitest run`（预期文件/用例数只增不减，全绿）与 `node_modules/.bin/tsc --noEmit`（退出码 0 无输出）；`shared/contracts` 下 `npm test` 与 `npm run typecheck` 全绿。
   - 预期：无新增 type 错误、无 prom-client 重复注册、无契约工件漂移。
   - 验证：保存命令输出摘要（通过数/退出码）供 apply 收尾的验证报告引用；不伪造未执行的集成结果。
 - [ ] 5.2 真机集成（DEFERRED 九江，用户批准且现场可用后）：`DATABASE_URL/REDIS_URL npm run test:integration` 至少覆盖 capacity-admin-api（配置并发 PATCH、重复 drain 409、cancel 全流程、ops 403、turnover 字段、pod-scale slots 400、/metrics 容量序列）、capacity-repositories（迁移建表/CHECK/partial index/新仓库方法往返）、migrations（幂等记账）；按 add-capacity-control verification-report 第 7 节顺序先迁移后测试。
   - 预期：全绿或失败项有新登记的已知限制；不把 DEFERRED 项在 tasks 上勾选为通过。
   - 验证：真机输出与 `\dt seat_control.capacity_*`、`\d capacity_drains` 结构核对记录。
 - [ ] 5.3 新增容量 OpenAPI 契约 `shared/contracts/openapi/capacity-api.yaml` 与一致性测试：覆盖八端点（原七端点 + `POST /admin/v1/capacity/drain/{drainId}/cancel`），逐操作声明路径参数、请求体（camelCase）、200/201/202/400/401/403/404/409/422/500 响应与 `x-error-codes`、`x-allowed-roles`；错误码集合含 `drain_conflict`、`drain_not_found`、`identity_not_found`、`invalid_capacity_params`、`invalid_capacity_query`、`admin_unauthorized`、`admin_forbidden`、`invalid_request_body`、`internal_error`；头部说明管理面带外码不进 ERROR_CODE_CATALOG（同 admin-api.yaml 先例）。新增测试文本解析 `capacity-routes.ts` 注册与 YAML 双向比对（参照 `admin-api-routes.test.ts`，不要求覆盖 scheduling-routes）。
-  - 预期：路由↔文档无遗漏/无幽灵路径，x-error-codes 与源码 `code:` 字面量双向一致；`pnpm test` 全绿。
-  - 验证：故意删一条 YAML 路径确认测试变红后恢复（或经代码评审确认测试有效）；`pnpm gen:artifacts` 后无未预期 diff。
+  - 预期：路由↔文档无遗漏/无幽灵路径，x-error-codes 与源码 `code:` 字面量双向一致；`npm test` 全绿。
+  - 验证：故意删一条 YAML 路径确认测试变红后恢复（或经代码评审确认测试有效）；`npm run gen:artifacts` 后无未预期 diff。
 - [ ] 5.4 与 complete-console-operations 的接口契约核对（只核对，不改 `web/`）：以 OpenAPI 与 `web/console/src/api/types.ts`（`CapacityData` 约 187 行）、`web/console/src/pages/capacity/data.ts` mock 字段为输入，逐块核对总览关键数字、容量与弹性页、储备消耗预测、drain 列表/取消动作、`data_quality` 估算标识、`cancelled` 状态、`turnover` 与 `limit_warnings` 加法字段、409 `drain_conflict` 错误形状；产出字段差异与控制台待办清单（记录在本 change tasks 勾选注记或 apply 期验证报告，不写入 web 代码）。
   - 预期：complete-console-operations 的任务可直接依据 capacity-api.yaml 排期；后端七端点路径与既有 DTO 无破坏性变更，所有差异均为加法。
   - 验证：核对清单经用户或控制台 change 负责人确认；本 change 工作树中 `web/` 零 diff（可用 `git status -- web` 核对，该命令仅在批准后的 apply 分支使用）。

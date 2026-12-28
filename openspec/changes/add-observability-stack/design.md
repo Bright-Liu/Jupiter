@@ -86,9 +86,9 @@
 | `seat-ledger` | endpoints 保 Service `seat-ledger` | `:3100/metrics` | `authorization.credentials_file: /etc/prometheus/secrets/ledger-ops-token`（Secret 挂载，禁写进 ConfigMap） | ready（需建 Secret） |
 | `assistant-adapter` | endpoints 保 Service `assistant-adapter` | `:3000/metrics` | 无，NetworkPolicy 限源 | ready |
 | `seat-agent` | endpoints 保 Service `seat-agent` | `:8790/metrics` | 按 harden-agy-runtime 2.1 与 `/healthz` 同级无 Bearer；若实施时改为有鉴权，同步改 credentials_file | blocked-on harden-agy-runtime 2.1；Service 无 endpoints 时无序列，不产生 down 告警 |
-| `blackbox-pg-tcp` | static module `tcp_connect` | `<PG_HOST>:5432` | 无（只做 TCP 可达） | ready（占位符替换后） |
-| `blackbox-redis-tcp` | static module `tcp_connect` | `<REDIS_HOST>:6379` | 无（TCP 握手不需要 Redis 密码；只证进程/网络可达） | ready |
-| `blackbox-router-ready` | static module `http_2xx` | `http://seat-router.<NAMESPACE>.svc.cluster.local:3000/health/ready` | 无 | ready；503 时 `probe_success=0`，间接覆盖 PG/Redis 依赖故障 |
+| `blackbox-pg-tcp` | static module `tcp_connect` | `<PG_HOST>:5432` | 无（只做 TCP 可达） | ready（占位符替换后；入站依赖 tasks 2.3/D11 的 blackbox → postgres-incluster 5432 放行） |
+| `blackbox-redis-tcp` | static module `tcp_connect` | `<REDIS_HOST>:6379` | 无（TCP 握手不需要 Redis 密码；只证进程/网络可达） | ready（入站依赖 tasks 2.3/D11 的 blackbox → redis-incluster 6379 放行） |
+| `blackbox-router-ready` | static module `http_2xx` | `http://seat-router.<NAMESPACE>.svc.cluster.local:3000/health/ready` | 无 | ready（入站依赖 tasks 2.3/D11 的 blackbox → seat-router 3000 放行）；503 时 `probe_success=0`，间接覆盖 PG/Redis 依赖故障 |
 | `kubelet-cadvisor`（可选） | role node，`https://<node>:10250/metrics/cadvisor`、`/metrics` | SA token + CA | 实施时按 kubelet 认证实测；不通则只保留 node-exporter 节点级指标，不阻塞主验收 |
 | `web-console` | 不抓 | nginx 无指标端点 | — | 未来需要时由 web 变更加 `stub_status` 与 `/metrics` |
 | `agy-shell` | 不直接抓 | 仅 `127.0.0.1` 回环 | — | 经 seat-agent `/metrics` 聚合，边界归 harden-agy-runtime |
@@ -117,7 +117,7 @@
 - Alert 名采用 PascalCase：`Jupiter<域><条件>`，例如 `JupiterIdentity429TwiceIn10m`；不改写 Prometheus 告警名 snake 惯例的可接受性——本 change 统一 PascalCase，与 Alertmanager/看板展示解耦。
 - 必带标签：`severity` 取值 `critical`（对应 Virgo 最高/高，通知并呼叫）、`warning`（中）、`info`（低/看门狗）；附加 `virgo_level: highest|high|medium|low` 保留原文级别；`domain` 取 `caller|capacity|continuity|identity|channel1|channel2|infra|entitlement`。
 - 每条规则必带注解：`summary`（中文一句话）、`description`（中文写清条件、阈值、「初始值·待校准」标记与 blocked-by 承接 change）、`runbook`（`runbooks/<AlertName>.md` 相对路径，apply 时随清单建占位文件，写处置步骤与 Virgo §12.3 对应行）。
-- 规则表达式中的指标名 MUST 来自 METRIC_CATALOG 或 Prometheus 栈原生指标（`up`、`kube_*`、`node_*`、`probe_*`、`prometheus_*`、`alertmanager_*`）。引用未登记提案名的规则按 D8 标 blocked，不改名冒充已存在指标。
+- 规则表达式中的指标名 MUST 来自 METRIC_CATALOG、Prometheus 栈原生指标（`up`、`kube_*`、`node_*`、`probe_*`、`prometheus_*`、`alertmanager_*`）或已上线端点指标。已上线端点指标指服务 `/metrics` 真实输出但尚未登记 METRIC_CATALOG 的名字：已知一例是 seat-ledger 的 6 个 `jupiter_ledger_*`（`services/seat-ledger/src/metrics.ts`），未在 `shared/contracts/src/metrics.ts` 登记，属 `complete-ledger-pipeline` 的契约债，由该 change 补登记；本 change 规则（如 Virgo #11）直接引用现网真实序列，不等待登记。引用既未登记也未上线的提案名仍按 D8 标 blocked，不改名冒充已存在指标。
 
 ### D6. Virgo §12.3 十四条规则对照表（权威覆盖，不得减条）
 
@@ -273,7 +273,9 @@ spec:
           protocol: TCP
 ```
 
-同构策略共四条：seat-router 3000、assistant-adapter 3000、seat-ledger 3100、seat-agent 8790（目标缺失时策略空转无副作用）。监控栈自身命名空间本期不设 default-deny（组件少且全由本 change 交付）；如安全评审要求，apply 时补 monitoring 命名空间 default-deny + 栈内放行。
+同构策略共七条：前四条是 Prometheus（源标签 `app.kubernetes.io/name: prometheus`）→ seat-router 3000、assistant-adapter 3000、seat-ledger 3100、seat-agent 8790（目标缺失时策略空转无副作用）；后三条是 blackbox 探针放行，源为 monitoring 命名空间的 blackbox-exporter（`app.kubernetes.io/name: blackbox-exporter`）与 Prometheus 两类 podSelector 并列，目标为 jupiter 命名空间 postgres-incluster 5432、redis-incluster 6379、seat-router 3000，覆盖 `blackbox-pg-tcp`、`blackbox-redis-tcp`、`blackbox-router-ready` 三个探针 job 的入站。缺这三条时，既有 `allow-apps-to-postgres`、`allow-seat-router-to-redis`、`allow-web-console-to-seat-router` 只放行业务调用方，blackbox 探针会被 default-deny-ingress 拦截，`probe_success` 恒 0、`JupiterDependencyProbeFailed` 永久误报，与验收 5.3 矛盾。
+
+监控命名空间本 change MUST 同时交付闭环：`default-deny-ingress`（空 podSelector）加栈内互抓放行（Prometheus → Alertmanager 9093、Grafana 3000、kube-state-metrics 8080、node-exporter 9100、blackbox-exporter 9115）。全栈组件由本 change 交付，策略随清单一并 apply，不留「监控命名空间无 ingress 管控」的缺口；spec「抓取网络最小权限与 egress 协调」按此口径写成 MUST。
 
 egress 协调：现有网络策略只有 ingress，业务命名空间无 egress 限制；Prometheus 跨节点抓 kubelet/node-exporter、blackbox 连 PG/Redis 与未来 Alertmanager 出公网 webhook 在 egress 成套设计（`harden-egress-network`）落地前不受阻。该 change 开工时，本 change 提供的事实清单为：Prometheus egress 目标 = 同 ns 9090/9100/8080/9115、jupiter ns 3000/3100/8790、PG 5432、Redis 6379、节点 kubelet 10250；Alertmanager egress = 飞书/企微/SMTP 端点（可能经 Squid `proxy_url`）。两份清单合并串行，后合并方 rebase `network-policies.yaml`。
 

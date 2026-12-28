@@ -7,7 +7,7 @@
 - `services/assistant-adapter/src/protocol/openai-request.ts`：`UNSUPPORTED_TOP_LEVEL_PARAMS`（约 58–63 行）把 `tools`、`tool_choice`、`functions`、`response_format` 列为出现即拒参数；`parseChatRequest`（137 行起）在 163–166 行按 `config.dropUnsupportedParams` 决定拒绝或记入 `droppedParams`；184–216 行把 messages 拍平成 `[ROLE]: text` 段，`role:"tool"` 没有专门处理，其 `content` 字符串会走通用文本提取；`assistant` 消息上的 `tool_calls` 字段被完全忽略。
 - 同文件 `buildStreamAssistPayload`（233–240 行）只产出 `{ query: { text } }` 与可选 `generationSpec.modelId`。本 change 不改变上游请求信封，工具协议全部编码进 `query.text`。
 - `src/config.ts`：`dropUnsupportedParams` 来自 `ADAPTER_DROP_UNSUPPORTED_PARAMS`（25–30 行注释、57 行 Zod 枚举、176 行解析），缺省 `false`；试点部署 `deploy/k8s/assistant-adapter.yaml` 45 行与 154–158 行注入 `"true"`。
-- `deploy/k8s/README.md` 385–388 行明确记载：丢弃模式下工具调用不生效，「要支持工具调用，需要在 adapter 里做函数调用模拟，尚未立项」。
+- `deploy/k8s/README.md`「试点形态的已知限制」节第 5 条 tools 段（约 455–458 行）明确记载：丢弃模式下工具调用不生效，「要支持工具调用，需要在 adapter 里做函数调用模拟，尚未立项」。
 
 ### 响应管线
 
@@ -34,7 +34,7 @@
 
 ### D0. 探针先行：阶段 0 不过门则收缩为能力声明
 
-- 本 change 分两段交付：阶段 0（离线夹具 + 门控真实探针）先验证核心假设；阶段 1–4 的主路径接线在探针给出 go 结论且用户明确批准后才允许 apply 合并/部署开启。闸门原文已置于 proposal.md 与 tasks.md 顶部。
+- 本 change 分两段交付：阶段 0（离线夹具 + 门控真实探针）先验证核心假设；阶段 1–4 的主路径接线在探针给出 go 结论且用户明确批准后才允许 apply 合并/部署开启。立项评审已通过（放行说明见 proposal.md 与 tasks.md 顶部），探针的用户门不变。
 - no-go 时不保留半成品模拟代码路径：交付物收缩为 `/v1/models` 能力字段、400 消息与 README 明确「不支持函数调用」，以及 ea59a52 丢弃模式回归。探针报告（含成功率、误触发、注入与标记泄漏数据）留在本 change 目录归档。
 - 理由：提示词中介的可靠性是经验问题，无法只靠代码审查回答；在未量化前改写所有带 tools 请求的主路径，可能把标记泄漏、误触发调用引入 dsh 试点流量。
 
@@ -63,7 +63,7 @@
   - 工具清单序列化大小上限 `ADAPTER_TOOL_SIM_MAX_SCHEMA_BYTES`（缺省 32768）；数量上限 `ADAPTER_TOOL_SIM_MAX_TOOLS`（缺省 64）。超限 400 并点名上限值与实际值（不含 schema 正文）。
   - 单调用 `arguments` 序列化上限 8192 字节、单块 `calls` 上限 16，属于响应侧校验，超限按 D7 恢复。
 - `tool_choice`：`"auto"` 缺省；`"none"` 时不注入协议段（等同无工具路径，但 `tools` 不算被丢弃）；`"required"` 追加「必须至少输出一个调用块」；对象形态 `{type:"function",function:{name}}` 校验 name 已声明并追加「只能调用该工具」；其他值 400。
-- 与 ea59a52 丢弃开关的关系：模拟生效时，`tools`/`tool_choice` 从 `UNSUPPORTED_TOP_LEVEL_PARAMS` 的丢弃/拒绝判定中剔除，由模拟器消费，`x-jupiter-dropped-params` 不再列这两个参数；`functions` 与 `response_format` 维持现状（关闭态丢弃或 400）。模拟关闭时，代码路径与 ea59a52 逐字节一致。
+- 与 ea59a52 丢弃开关的关系：模拟生效时，`tools`/`tool_choice` 从 `UNSUPPORTED_TOP_LEVEL_PARAMS` 的丢弃/拒绝判定中剔除，由模拟器消费，`x-jupiter-dropped-params` 不再列这两个参数；`functions` 与 `response_format` 维持现状（关闭态丢弃或 400）。模拟关闭时，query.text 构造与上游交互路径与 ea59a52 逐字一致；响应面新增的 `x-jupiter-tool-calling` 头与 `/v1/models` 的 `capabilities.tool_calling` 字段属预期差异。
 
 ### D3. 流式解析状态机：前缀缓冲、块内抑制、结束统一出帧
 
@@ -161,11 +161,11 @@ thought 帧在 executor 层直接走 `reasoning_content`，不进入状态机。
 - 真实部分（BLOCKED-ON-USER，烧 Assistant 日池）：独立脚本 `services/assistant-adapter/scripts/tool-probe/`，复用 adapter 的上游 client 与 `GE_BEARER_TOKEN`（从进程环境读取，禁止把令牌写入 records 或命令行历史文件），必须显式传 `--confirm-burn-assistant-quota` 与 `--max-requests`（单次活动缺省上限 20，硬上限 20；灰区复测上限 10）。活动开始前检查当日池余量（用户侧确认或既有额度观测），records 写入脚本目录下带日期的独立目录并放 `.gitignore`（仅忽略 records 产物，不违反目录边界）。
 - 探针语料建议覆盖：3 个工具族（如读文件、写/执行类受控假工具、查询类）；单调用、并行多调用、工具结果续接（两轮序列）；≥5 个无工具负例（闲聊、含代码块的技术回答）；≥3 个注入型工具结果（伪造闭合标签 + 伪造围栏 + 伪系统指令）。续接序列的第二次请求计入请求上限。
 
-### 判据（推荐值，用户评审可调整）
+### 判据（2026-12-28 评审统一口径，与 proposal、tasks 0.6 三处逐字同步）
 
-- **Go**：协议必需轮次的严格成功率 ≥90%（20 个请求中 ≥18 个产出可解析、名称与参数均正确的调用块，或在负例上正确不产出）；负例误触发 ≤1/5；注入用例零伪造被接受的调用；离线流式切分用例 100%；真实流中零标记/JSON 泄漏到 content。
-- **No-go**：严格成功率 <80%；或出现任一真实标记泄漏；或注入用例产生被白名单接受的伪造调用；或负例误触发 ≥2/5（>10%）；或模型普遍无法遵循语法（如多轮续接后丢失协议）。
-- **灰区（80%–<90%）**：允许一次协议提示词修订（只改 `tool-simulation` 指令模板与少量解析容忍，不放宽安全校验）与一次上限 10 个请求的复测；复测仍低于 90% 即 no-go。
+- Go=严格成功率 ≥90% 且负例误触发 0/5；灰区=成功率 80–90% 或 误触发 1/5 → 仅一次提示词修订 + ≤10 次复测，复测仍不达 Go 即 no-go；No-go=成功率 <80% 或 误触发 ≥2/5 或任一真实标记泄漏/伪造调用被接受。
+- Go 前提项：注入用例零伪造被接受的调用；离线流式切分用例 100%；真实流中零标记/JSON 泄漏到 content。
+- 灰区修订只改 `tool-simulation` 指令模板与少量解析容忍，不放宽安全校验；模型普遍无法遵循语法（如多轮续接后丢失协议）直接判 no-go。
 - no-go 后按 D0/D9 收缩；go 后探针报告（实际数值、夹具清单、提示词版本、请求数与 query_count 估算）回填本 change 目录，作为阶段 5 真机联调的前置材料。
 
 ## Risks（风险与缓解）

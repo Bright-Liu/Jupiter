@@ -1,6 +1,6 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -25,7 +25,7 @@
 
 ## Non-goals
 
-- 不做 `/v1/responses`（归 `add-openai-responses-api`，其目录目前仅有 change 元数据）。
+- 不做 `/v1/responses`（归 `add-openai-responses-api`；两者交集为 `app.ts` 推理路由装配段、shared/admission 错误信封与 `services/seat-router/` 串行合并纪律——本 change 先合并 main，responses change rebase 后合并，评审 2026-12-28 裁定）。
 - 不做通道一 adapter 的工具模拟（归 `add-adapter-tool-simulation`）；通道二 agy 自身工具循环与真正的 Claude Code 服务端工具透传是后续独立工作，本 change 只保证工具历史不把多轮请求打崩。
 - 不做 Anthropic 服务端工具、批处理（Message Batches）、`/v1/messages/count_tokens`、Files API 等其他端点。
 - 不做多模态图像输入：`image` 块依赖 `add-multimodal-image-input`，一期显式 400 拒绝而非静默丢图。

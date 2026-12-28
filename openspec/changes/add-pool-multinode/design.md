@@ -1,6 +1,6 @@
 # Design
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过（ge-refresh 第 0 组路线裁决、payg 第 6 组真实付费门、multinode 现场验收均未解除）；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Context
 
@@ -14,8 +14,8 @@
 
 部署物现状（`deploy/k8s/seat-agent.yaml`）：
 
-- 一个名为 `seat-agent` 的 ClusterIP Service（8790，selector `app.kubernetes.io/name: seat-agent`），一个 `replicas: 1`、`strategy: Recreate` 的 Deployment，nodeSelector 用占位 `<POOL_NODE_LABEL_KEY>/<POOL_NODE_LABEL_VALUE>`，身份卷是 hostPath `/data/identities`，`terminationGracePeriodSeconds: 360` + preStop `sleep 10`，resources 初值 requests 200m/256Mi、limits 1 CPU/1Gi，无 PDB、无反亲和、无 topologySpreadConstraints。
-- add-identity-state-store 已设计把身份卷改为 emptyDir + MinIO init 拉取/sidecar 回写（任务 0/11，尚未合并）；add-seat-dispatch 已补 Service 与 `SEAT_AGENT_URL`（任务 3.1 勾选），但现场上线任务 4.2-5.5 未完成。
+- 一个名为 `seat-agent` 的 ClusterIP Service（8790，selector `app.kubernetes.io/name: seat-agent`），一个 `replicas: 1`、`strategy: Recreate` 的 Deployment，nodeSelector 用占位 `<POOL_NODE_LABEL_KEY>/<POOL_NODE_LABEL_VALUE>`，身份卷已由 add-identity-state-store 改为 emptyDir + MinIO init 拉取/sidecar 回写（commit 8896d20 已合并 master），`terminationGracePeriodSeconds: 360` + preStop `sleep 10`，resources 初值 requests 200m/256Mi、limits 1 CPU/1Gi，无 PDB、无反亲和、无 topologySpreadConstraints。
+- add-identity-state-store 的身份卷改造（emptyDir + MinIO init 拉取/sidecar 回写）已合并 master（commit 8896d20；其 tasks 6/10 已勾选，剩 bucket/key 现场初灌与 5.1/5.2 真机验证）；add-seat-dispatch 已补 Service 与 `SEAT_AGENT_URL`（任务 3.1 勾选），但现场上线任务 4.2-5.5 未完成。
 
 调度代码现状（master，`services/seat-router/src/`）：
 
@@ -97,7 +97,7 @@ Non-Goals 与 proposal 一致：MinIO 同步实现、自动扩缩容算法、额
 建议实现形态（apply 期可在不改变外部行为的前提下调整函数边界）：
 
 - 新增配置 `SEAT_AGENT_OWNER_MAP`（可选，格式 `identityId:podName,identityId:podName`，复用 `SLOT_CAPACITY_PODS` 的严格解析风格：非法条目 ConfigError、不回显值）与 `SEAT_AGENT_POD_URL_TEMPLATE`（可选，如 `http://{pod}.seat-agent-headless.<NAMESPACE>.svc.cluster.local:8790`，占位符仅允许 `{pod}`）。
-- 新增 `SeatAgentDirectory`：输入 identityId，输出 `{ podName, baseUrl }`。解析顺序建议：属主映射命中 → 用模板拼每 Pod 基址；未配置映射（单节点阶段/add-seat-dispatch 现状）→ 回退现有单一 `SEAT_AGENT_URL` 与「不区分属主」旧行为，保证已验收路径不被破坏；配置了映射但身份缺失 → fail closed，抛 `model_dispatch_unavailable` 类 503（不随机选 Pod、不回退轮询），并记 `dispatch_unavailable` 事件 details `reason=owner_unresolved`（事件 reason 词汇在 apply 期与既有 `CANDIDATE_EXCLUSION_REASONS`/事件 kind 核对，不私造契约码）。
+- 新增 `SeatAgentDirectory`：输入 identityId，输出 `{ podName, baseUrl }`。解析顺序区分两态：属主映射命中 → 用模板拼每 Pod 基址；映射整体未配置 → 仅当 seat-agent 副本数为 1 时回退现有单一 `SEAT_AGENT_URL` 与「不区分属主」旧行为（单节点兼容回退，保证已验收路径不被破坏；多副本部署下未配置完整属主映射 MUST NOT 进入多节点模式，由部署/启动校验拒绝该组合，避免随机分摊回归）；映射已配置但某身份缺条目 → fail closed，抛 `model_dispatch_unavailable` 类 503 不发起 agent 调用（不随机选 Pod、不回退轮询），并记 `dispatch_unavailable` 事件 details `reason=owner_unresolved`（事件 reason 词汇在 apply 期与既有 `CANDIDATE_EXCLUSION_REASONS`/事件 kind 核对，不私造契约码）。
 - `HttpSeatAgent` 支持按回合覆盖 baseUrl（工厂 `forTarget(podName)` 或 dispatch 入参带 target，二选一，apply 期以改动最小为准）；`DispatchService` 在占用成功后 CAS busy 写 `{ state: 'busy', pod: ownerPod }`，不再注入 router `podId` 作为执行归属。注意 `DispatchService` 构造参数 `podId` 被 harden-dispatch-state-machine 的心跳/对账设计并行使用，合并时保留 router 心跳所需的 router Pod 标识（可改名 `routerPodId` 或由独立心跳模块自持），执行属主另走 directory，避免两个平面共用一个字段（见 D11）。
 - 身份放置与 start：M5.1 试点身份数小（首批 ≥1，规模 40 以内），放置表由运维在上线评审时确定（建议按身份奇偶或显式分组均匀分到两 Pod，并与 `AGENT_MAX_INSTANCES=4` 的活跃实例上限协调——注意 40 身份不等于 40 个同时 warm 实例，激活顺序遵循 add-capacity-control ADR-009：先填已有身份并发余量，再激活储备）。start 动作继续走带外管理端点，但必须 **port-forward/exec 到指定属主 Pod** 调 `POST /v1/identities/:id/start`（或经 apply 期新增的 router 管理面代理，若选代理方案需在 tasks 2.5 补设计与鉴权，默认不做）。可选增强：seat-agent 支持 `AGENT_BOOTSTRAP_IDENTITIES`（逗号分隔身份清单）在启动后对本地注册表执行幂等 start，使 Pod 重建后自动恢复实例；该变量是 seat-agent 仅有的新增配置面，若 harden-agy-runtime 合并窗口不允许同改，则降级为 runbook 手工 start 并在 tasks 标注。
 - 健康判定：M5.1 不新建 k8s RBAC 健康源。属主 Pod 不可达时 `HttpSeatAgent` 返回 `seat_agent_unreachable`（既有 retryable upstream_error 分类），由 FaultHandler 与重试/拒绝路径兜底；planned 维护走 D7 排空；unplanned 节点死亡的状态重置与 harden-dispatch-state-machine 的死节点对账衔接，但该对账的健康集合在其 change 中是 router 心跳，**执行 Pod 健康在 M5.1 以「请求实际可达性 + 运维 kubectl 核对」为准**，不把规则 9 当成已覆盖 agent 健康（design 与 README 如实标注该边界，M5.2 再评估 k8s API/endpoints 权威源，对应 harden-dispatch-state-machine Open Question Q2）。
@@ -148,7 +148,7 @@ M5.1 不做自动 fencing，靠顺序与规程：
 - **Service 分工**：保留现有 ClusterIP `seat-agent`（selector 全量，供集群内通用访问、Prometheus 抓取入口与回滚期兼容），新增 headless Service `seat-agent-headless`（`clusterIP: None`，同名 selector），仅用于稳定每 Pod DNS（`seat-agent-0.seat-agent-headless.<ns>.svc.cluster.local`）。NetworkPolicy 按 Pod selector 放行，与 Service 数量无关：`allow-seat-router-to-seat-agent` 维持仅 seat-router 命名空间 Pod 到 8790；headless 不新增入站规则。MinIO 9000 的 seat-agent egress/ingress 策略随 add-identity-state-store 的 minio.yaml 与 NP 交付，本 change 只在评审时核对多副本后该策略仍按 podSelector 生效（不是按单 Pod 名）。
 - **指标维度**：harden-agy-runtime 的 seat-agent `/metrics` 是 Pod 内聚合输出（含各 agy-shell 实例快照），本身不含 node 标签；Prometheus 基于 kubernetes_sd 的 pod role 抓取时用 `__meta_kubernetes_pod_node_name` 与 `pod` 标签补 node/pod 维度（抓取配置/ServiceMonitor 归 add-observability-stack；该 change 未落地前用 port-forward/`kubectl exec` 手工抓取验证）。要求：同一名指标在两 Pod 可区分来源，容量 gauge `jupiter_slot_capacity{pod="seat-agent-0"}` 的 pod 标签与 `SLOT_CAPACITY_PODS` 键同名（complete-capacity-runtime 已按 pod 标签设计）。
 - **日志关联**：seat-agent 经 Downward API 注入 `AGENT_POD_NAME`（metadata.name）与 `NODE_NAME`（spec.nodeName），结构化日志每行带 `identityId`（有身份上下文时）、`roundId`/`correlationId`、`ownerPod`、`node`；seat-router 日志已有 correlation_id，跨组件用它串联。令牌、ADC、完整提示词不入日志（沿用既有脱敏纪律）。
-- **看板/告警边界**：按 node/pod 区分的 Grafana 看板、4 类告警与抓取栈部署是 add-observability-stack 的范围（当前空脚手架）；本 change 的 spec 只冻结「指标可区分、日志可关联」的可采集性要求与部署 env，不代建看板、不定义告警规则。
+- **看板/告警边界**：按 node/pod 区分的 Grafana 看板、4 类告警与抓取栈部署是 add-observability-stack 的范围（该 change 已立项完整四工件）；本 change 的 spec 只冻结「指标可区分、日志可关联」的可采集性要求与部署 env，不代建看板、不定义告警规则。
 
 ### D10 资源、磁盘与 MinIO 容量规划
 
@@ -171,7 +171,7 @@ M5.1 不做自动 fencing，靠顺序与规程：
 1. `deploy/k8s/seat-agent.yaml` 与 `deploy/k8s/README.md`：add-seat-dispatch（现场占位/Service）、add-identity-state-store（emptyDir/init/sidecar/MinIO env）、harden-agy-runtime（宽限注释/env）都在改。建议合并顺序：identity-state-store 模板重构先入 → harden-agy-runtime 注释/env 再 rebase → 本 change 的 StatefulSet/反亲和/PDB/Downward env 最后rebase，保留全部占位符与注释。
 2. `services/seat-router/src/server.ts` 装配段、`scheduling/dispatch-service.ts`、`config.ts`：add-seat-dispatch 已改（已在 master），complete-capacity-runtime（selector 包装、capacity metrics、开关）与 harden-dispatch-state-machine（心跳、对账、租约续期、POD_ID 语义）在草案。本 change 的 directory/属主参数 MUST 在它们合并后 rebase：`state.pod` 语义从 router Pod 切换为 agent owner 时，同步修改 harden-dispatch-state-machine 死节点重置的健康集合来源（router 心跳不再能判定 agent owner 死亡，M5.1 该对账对 agent owner 条目的处置应保守：仅在零 inflight 且属主连续不可达/运维确认时重置，或在 M5.1 直接复用其机制但接受「健康集合暂只覆盖 router」的已知边界并在 spec/runbook 标注），并保证 complete-capacity-runtime 的 `collectPodPending` 按新语义（agent owner 名）工作。
 3. 契约：不新增指标名/错误码；若 apply 期必须新增 Redis 属主键（M5.2 可能性大，M5.1 静态映射不需要），先改 `shared/contracts` 并跑工件生成与一致性测试。
-4. 每个合并节点独立跑相关服务 `vitest run` + `tsc --noEmit` 与全部相关 change 的 `openspec validate --strict`；worktree 纪律按用户全局 AGENTS.md，立项闸门解除前不建 worktree。
+4. 每个合并节点独立跑相关服务 `vitest run` + `tsc --noEmit` 与全部相关 change 的 `openspec validate --strict`；worktree 纪律按用户全局 AGENTS.md（立项评审已通过，可建 `.worktrees/add-pool-multinode`；绝不 git push）。
 
 ## Risks / Trade-offs
 

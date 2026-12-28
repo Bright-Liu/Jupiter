@@ -1,6 +1,6 @@
 # Proposal: complete-console-operations（控制台五页 live 接线与前端卫生）
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -20,7 +20,7 @@
   - 总览：接 `GET /admin/v1/capacity` 快照与配置、`GET /admin/v1/capacity/recommendations` 建议、`GET /admin/v1/callers` 接入方计数，日池维度复用台账身份聚合；预测区带「估算 · 待 E4/E7 校准」标识。
   - 坐席池：在岗、冷却、冻结三子视图接 `GET /admin/v1/scheduling/state`（七态枚举、limit/offset 服务端分页）；储备接 `GET /admin/v1/identities`；日池接台账身份聚合 `daily` 维度。
   - 调度策略：接 `GET/PATCH /admin/v1/scheduling/policy`（admin 可写、ops 只读）；派单理由接 `GET /admin/v1/scheduling/events`；固定参照表（三叠加判据、429 分类、E3 决策等）保留为页内常量，不冒充后端数据。
-  - 容量与弹性：接 capacity 六个读/写端点；激活目标 PATCH、Pod 扩容事件、排空提交（两段式确认）；auto 模式在 E4/E7 前保持禁用并展示门控原因；取消排空因无端点禁用。
+  - 容量与弹性：接 capacity 七个端点；激活目标 PATCH、Pod 扩容事件、排空提交（两段式确认）；auto 模式在 E4/E7 前保持禁用并展示门控原因；取消排空因无端点禁用。
   - 告警与熔断：熔断态由 scheduling events 的 `pool_breaked`/`channel_frozen`/`channel_restored` 重建，恢复接 breakers restore；事件流接 scheduling/events；告警规则、通知与 SLO 指标区在 add-observability-stack 就绪前显示块级占位。
 - 前端卫生：
   - `api/transport.ts` 加可配置超时（默认 15 秒）、外部 AbortSignal 组合与组件卸载 abort，错误语义接入既有错误码文案表。

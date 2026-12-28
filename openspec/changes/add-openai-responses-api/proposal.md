@@ -1,6 +1,6 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -15,7 +15,7 @@ OpenAI Responses API 是 OpenAI 较新的有状态响应 API，New API 等接入
 - 无状态裁决落地：`store` 缺省或 `false` 按无状态处理并回显 `store:false`；显式 `store:true` 与非空 `previous_response_id` 在派发前 400 拒绝，错误 message 说明无状态子集，不静默丢字段；不新增 response 存储与 GET/列表/删除端点。
 - 高级字段边界：`tools`/`tool_choice`/`reasoning`/`text.format`/`include` 一期识别但不执行；默认严格 400 并以 `param` 点名，提供显式兼容丢弃开关（默认严格）与 `x-jupiter-dropped-fields` 头；内置工具与非文本 input part 不支持。
 - 用量诚实映射：通道二五项用量（prompt/candidates/thoughts/cached/total）与回程 OpenAI chat usage 统一映射到 Responses `usage`（含 `input_tokens_details.cached_tokens`、`output_tokens_details.reasoning_tokens`）；上游缺量时 `usage:null`，不填零伪造。
-- 错误信封对齐 OpenAI：`{error:{message,type,code,param,request_id}}`，补 `param` 字段与 `authentication_error`/`rate_limit_error` 类型推导；平台码映射沿用既有注册表，draft 码 `identity_unavailable` 不出口，无身份仍用 `model_dispatch_unavailable`（503）。
+- 错误信封对齐 OpenAI：`{error:{message,type,code,param,request_id}}`，补 `param` 字段与 `authentication_error`/`rate_limit_error` 类型推导；平台码映射沿用既有注册表，draft 码 `identity_unavailable` 不出口，无身份仍用 `model_dispatch_unavailable`（503）。信封细化在 `/v1/responses` 路由级 errorHandler 作用域内实现，不改 shared/admission 全局信封（见 Non-goals 与 design D8）。
 - 测试：归一化单测、SSE 事件序列黄金快照、fastify inject + FakeSeatAgent 集成（非流式/流式/400 子集越界/401/403/429/取消/关联头）；真机冒烟列入任务但 BLOCKED-ON 现场与用户确认。
 
 ## Non-goals
@@ -28,7 +28,7 @@ OpenAI Responses API 是 OpenAI 较新的有状态响应 API，New API 等接入
 - 函数/自定义工具的执行与工具结果回填；通道一工具仿真归 add-adapter-tool-simulation，通道二工具透传/执行归后续独立 change。
 - `reasoning` 项的完整加密回放（`reasoning.encrypted_content`）与跨轮思维链续接；上游 `reasoning_content` 分片不转写为 Responses reasoning item。
 - 图片、音频、文件等非文本 input part：归 add-multimodal-image-input 等后续 change。
-- `/v1/chat/completions`（已由 add-seat-dispatch 交付）与 `/v1/messages`（归 add-anthropic-messages-api）的行为修改；chat 路径的错误映射与字节直通保持原样。
+- `/v1/chat/completions`（已由 add-seat-dispatch 交付）与 `/v1/messages`（归 add-anthropic-messages-api）的行为修改。明确承诺：chat 路径的错误映射与字节直通保持原样，shared/admission 全局错误信封零改动（不新增 `param` 键、不改默认 type 推导）；401 `authentication_error`/429 `rate_limit_error` 信封细化仅经 `/v1/responses` 路由级 errorHandler 在本路由作用域内生效。
 - 采样参数（temperature、max_output_tokens、stop 等）向 seat-agent/agy-shell 的端到端透传：转发白名单冻结于 add-seat-dispatch，透传扩展另立 change；本 change 只做校验与诚实标注。
 - 九江集群部署变更与真实额度消耗：本 change 交付本地单测/fake 集成与产物，真机验收等 add-seat-dispatch 现场轮。
 
@@ -41,7 +41,7 @@ OpenAI Responses API 是 OpenAI 较新的有状态响应 API，New API 等接入
 ## Dependencies
 
 - `add-seat-dispatch`（未归档，真机任务仍 BLOCKED-ON 九江现场）：提供 DispatchService、`DispatchRoundRequest`/`SeatDispatchRequest` 白名单（model/messages/stream/sessionKey）、`ReplyContentSink` 直通模式、FaultHandler 错误分类、seat-agent HTTP 客户端与取消链。本 change 只在 seat-router 内新增协议适配层并复用这些接缝，MUST NOT 另建派发链或修改白名单语义。
-- `add-anthropic-messages-api`（同日脚手架，仅有元数据）：同占 `services/seat-router/` 与共享错误信封增量，apply 期 MUST 串行合并；若其先落地 `param`/type 信封改造，本 change 直接复用。
+- `add-anthropic-messages-api`（同日立项，评审已通过）：交集为 `app.ts` 装配段（推理路由注册与处理器选路）、shared/admission 错误信封消费与 `services/seat-router/` 同目录文件，apply 期 MUST 串行合并——messages change 先合并 main，本 change rebase 后合并（评审 2026-12-28 裁定）。双方错误信封差异各自在路由作用域内实现，均不改 shared/admission 全局 error-handler。
 - `add-adapter-tool-simulation`（通道一工具仿真，仅有脚手架）：工具能力边界在 design D7 写清，两边互不实现对方链路。
 - `add-multimodal-image-input`（仅有脚手架）：非文本 input part 的归属 change；本 change 对图片/文件 part 一律 400。
 - `add-contracts-neutral-artifacts`（已归档）：OpenAPI 中立工件与路由一致性测试机制；本 change 一期不登记推理面 OpenAPI，若 apply 期决定登记，须按该 change 的双向一致性测试模式补测试并更新 OpenAPI 文件集合断言。
@@ -49,7 +49,7 @@ OpenAI Responses API 是 OpenAI 较新的有状态响应 API，New API 等接入
 ## Impact
 
 - 代码主落点：`services/seat-router/src/` 新增 `routes/responses-dispatch.ts`（处理器与翻译 sink）、`protocol/responses-normalize.ts`（请求归一与字段策略）、`protocol/responses-translate.ts`（对象/SSE 翻译与事件状态机）及对应 `test/unit`、`test/integration`；`app.ts` 的 `InferenceRouteDeps` 与 `registerInferenceRoutes` 增加 responses 处理器选路，`server.ts` 装配一处。
-- 共享包（推荐方案，见 design D9）：`shared/admission/src/errors.ts` 增可选 `param`、`error-handler.ts` 信封增量补 `param` 并细化 401/429 的 `type` 推导；属向后兼容增量，消费方含 assistant-adapter，需跑其测试并更新精确信封断言。退路是 Responses 路由级 errorHandler，spec 行为不变。
+- 共享包：本 change 默认不修改 `shared/admission`（见 design D8，2026-12-28 评审裁定路由级 errorHandler 为默认方案），401/429 `type` 细化与 `param` 字段仅在 `/v1/responses` 路由作用域内生效，chat 路径与 assistant-adapter 既有信封零影响；shared/admission 全局信封增量（`param` 键、默认 type 细化）从本期移除，登记为后续可选任务。
 - 配置：新增可选 `RESPONSES_COMPAT_DROP_UNSUPPORTED`（默认 false 严格）；默认部署行为不变，`deploy/` 模板仅在需要暴露开关时加可选 env，无强制部署变更。
 - 契约：不新增平台错误码，不新增台账事件/指标/关联头；`param` 是 OpenAI 信封既有字段的补齐，`x-jupiter-unapplied-params`/`x-jupiter-dropped-fields` 是响应头增量（沿用 assistant-adapter `x-jupiter-dropped-params` 先例）。
-- 验收：本地 `openspec validate add-openai-responses-api --strict`、seat-router vitest 全绿、shared/admission 与 assistant-adapter 回归；真机 Responses 冒烟 BLOCKED-ON add-seat-dispatch 4.2-4.5 现场就绪与用户明确批准烧额度。
+- 验收：本地 `openspec validate add-openai-responses-api --strict`、seat-router vitest 全绿、shared/admission 与 assistant-adapter 回归（默认零改动通过）；真机 Responses 冒烟 BLOCKED-ON add-seat-dispatch 5.2 通过（New API 渠道「璇坐席」真机绿）与用户明确批准烧额度。

@@ -1,10 +1,10 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。协议探针与任何真实 GE 请求必须经用户单独确认（烧 Assistant 日池额度）。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
-通道一 `services/assistant-adapter` 把 OpenAI 兼容 Chat Completions 转成 GE streamAssist v1 单轮文本请求。GE streamAssist 没有原生函数调用能力，`deploy/k8s/README.md` 约 385–388 行明确记载「要支持工具调用，需要在 adapter 里做函数调用模拟，尚未立项」。
+通道一 `services/assistant-adapter` 把 OpenAI 兼容 Chat Completions 转成 GE streamAssist v1 单轮文本请求。GE streamAssist 没有原生函数调用能力，`deploy/k8s/README.md`「试点形态的已知限制」节第 5 条 tools 段（约 455–458 行）明确记载「要支持工具调用，需要在 adapter 里做函数调用模拟，尚未立项」。
 
 强需求来自本机 dsh 客户端（`@deepseek-ai/dsh` Web UI 127.0.0.1:3080，经九江 New API 调 `ge-streamassist`）：它的 LLM 层是 pi-ai，每次请求必带 `tools`，compat 配置没有关闭 tools 的开关（记忆 `jupiter-dsh-client-facts`）。提交 ea59a52 为此加了 `ADAPTER_DROP_UNSUPPORTED_PARAMS` 丢弃开关，试点部署已开启，dsh 能正常纯对话，但读写文件、执行命令等 agent 工具循环完全不生效。
 
@@ -17,7 +17,7 @@
 ### 阶段 0：协议探针与 go/no-go（BLOCKED-ON-USER）
 
 - 用录制 SSE 夹具与离线评测器验证流式状态机和解析器；真实 GE 探针（单次或小批请求）必须经用户单独确认并设请求次数上限，产出探针报告与量化 go/no-go 结论。
-- 推荐判据：固定夹具集上严格协议成功率不低于 90%、负例误触发率不高于 5%、注入用例零伪造调用、流式拆分用例 100% 正确；低于 80% 或出现标记泄漏/注入伪造即 no-go；80%–90% 为灰区，允许一次提示词修订后的有限复测。
+- 判据（2026-12-28 评审统一口径，与 tasks 0.6、design 判据节三处逐字同步）：Go=严格成功率 ≥90% 且负例误触发 0/5；灰区=成功率 80–90% 或 误触发 1/5 → 仅一次提示词修订 + ≤10 次复测，复测仍不达 Go 即 no-go；No-go=成功率 <80% 或 误触发 ≥2/5 或任一真实标记泄漏/伪造调用被接受。离线流式拆分 100% 正确与零标记泄漏是 Go 的前提项。
 
 ### A. 请求侧：提示词编码工具声明
 
@@ -38,7 +38,7 @@
 
 ### D. 开关、观测与兼容
 
-- 新增 `ADAPTER_TOOL_SIMULATION_ENABLED`（缺省 `false`）与 `ADAPTER_TOOL_SIMULATION_CALLERS`（caller 灰度名单，缺省空，`*` 表示全部）；仅在开关开启且 caller 命中时模拟。关闭时行为与 ea59a52 完全一致：丢弃模式丢弃 `tools` 并写 `x-jupiter-dropped-params`，否则 400。
+- 新增 `ADAPTER_TOOL_SIMULATION_ENABLED`（缺省 `false`）与 `ADAPTER_TOOL_SIMULATION_CALLERS`（caller 灰度名单，缺省空，`*` 表示全部）；仅在开关开启且 caller 命中时模拟。关闭时 query.text 构造与上游交互路径与 ea59a52 逐字一致：丢弃模式丢弃 `tools` 并写 `x-jupiter-dropped-params`，否则 400；响应面新增的 `x-jupiter-tool-calling` 头与 `/v1/models` capabilities 字段属预期差异。
 - 无 `tools` 的请求路径零行为变化，现有单测全部保持绿色。
 - 不新增 shared/contracts 指标名、错误码或台账事件（仓库 config.yaml 冻结纪律）：复用既有 `jupiter_model_requests_total` 等指标与 `query_count=1` 台账，工具轮的解析/误触发信号走 adapter 本地结构化日志事件（低基数 reason 枚举、工具名白名单原名或 SHA-256 截断哈希，禁记 prompt、参数与工具结果正文）。
 - `/v1/models` 模型对象追加 `capabilities.tool_calling`（`simulated`/`unsupported`）字段，聊天响应追加 `x-jupiter-tool-calling` 头，让调用方与探针结论可发现。
@@ -62,12 +62,12 @@
 
 - `channel1-tool-calling`: 通道一 assistant-adapter 的提示词中介工具调用模拟能力，覆盖工具声明编码、流式 `tool_calls` 帧、客户端工具结果回环、注入隔离、畸形输出恢复、开关灰度与无 tools 不回归、adapter 不执行工具边界、计量脱敏，以及探针未过门时的显式不支持声明。
 
-本 change 不声明 Modified Capabilities：已归档的 `assistant-adapter` 主 spec 中「不支持的请求参数/丢弃模式」需求在开关关闭态保持原文语义；模拟模式是独立新 capability 下的增量行为，两者关系在 design.md 与 tasks.md 中固定。
+除新增 `channel1-tool-calling` capability 外，本 change 另含一条对已归档 `assistant-adapter` 主 spec 的 MODIFIED delta（specs/assistant-adapter/spec.md）：把「不支持的请求参数/丢弃模式」场景限定为模拟关闭态，模拟开启时 `tools`/`tool_choice` 改走本 capability 的工具语义；模拟关闭态行为与原文语义一致。
 
 ## Impact
 
 - 代码目录（apply 期，过门后）：默认仅 `services/assistant-adapter/`，新增 `src/protocol/tool-simulation/`（编码、全文解析、流式状态机、语法常量）、配置项、executor/openai-response/app 接线、对应 unit/integration 测试与 README。
-- 部署：`deploy/k8s/README.md` 约 385–388 行的「尚未立项」说明需更新为探针结论与开关用法；`deploy/k8s/assistant-adapter.yaml` 仅在用户批准真机灰度后追加开关环境变量，缺省不开启。
+- 部署：`deploy/k8s/README.md`「试点形态的已知限制」节第 5 条 tools 段（约 455–458 行）的「尚未立项」说明需更新为探针结论与开关用法；`deploy/k8s/assistant-adapter.yaml` 仅在用户批准真机灰度后追加开关环境变量，缺省不开启。
 - 契约：默认零 shared/contracts 改动；台账仍为每上游尝试一条 `query_count=1` 事件，客户端驱动的每个工具轮是独立 HTTP 请求与独立台账事件，请求内重试仍按 `attempt_no` 如实记录。
 - 成本与额度：阶段 0 真实探针与阶段 5 真机联调消耗 Assistant 日池（每次上游查询 `query_count=1`），必须有用户单独确认、次数上限与当日池余量检查。
 - 测试：vitest 纯函数单测、录制 SSE 夹具回放、fastify inject 集成（OpenAI SSE 帧快照）、安全注入用例；不引入新测试栈。

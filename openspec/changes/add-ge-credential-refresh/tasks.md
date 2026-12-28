@@ -1,6 +1,6 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。路线选择（gcloud 官方客户端 vs 自有 OAuth 客户端 vs 借用 agy 凭据）必须由用户书面拍板后才能进入实施；严禁提取/使用 agy refresh_token 或二进制内 client_secret 做实测。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过（ge-refresh 第 0 组路线裁决、payg 第 6 组真实付费门、multinode 现场验收均未解除）；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 > 实施期纪律（闸门解除后生效）：按全局 worktree 规则建 `.worktrees/ge-credential-refresh` 与同名分支，小步提交；web 测试不在本 change 范围；共享包 `shared/contracts` 与 add-observability-stack、harden-egress-network 的合并顺序在组 1/3 注明。所有真实凭据操作只由用户或用户明确授权的会话执行，任务产出命令与预期结果但不代跑凭据提取。
 
@@ -42,7 +42,7 @@
 
 - [ ] 4.1 README 吊销 runbook：Google revoke 调用指引（token 从 Secret/受控文件读入，禁止打印；只输出 HTTP 状态码）或管理台撤销路径；`kubectl delete secret` 与 patch 清空两式；`rollout restart deploy/assistant-adapter` 立即清内存；吊销后验证清单（指标状态、请求失败形态、Squid/Google 侧无新成功调用）。预期结果：每步有命令占位、预期结果与失败处置；演练在组 5 经用户批准后执行一次并回填实测结果。
 - [ ] 4.2 离职核对清单与登记红线：README 表格覆盖 Google 账号停用/撤销、Secret 与卷清除、caller key 与 New API 渠道停用、滚动与流量验证、审计归档；明确凭据登记只允许身份 ID、Secret/卷引用、状态与时间戳（v1 落在 Secret 标签/注解加 README 身份清单），禁止 PG/Redis/文档/聊天保存 OAuth 明文与 refresh_token；若未来多身份需要库表，另立 change 且 schema 先过 contracts 禁存校验。预期结果：清单可由运维独立勾选执行；全仓 grep 与代码审查无凭据落库路径。
-- [ ] 4.3 审计事件与告警移交：确认 1.2 事件在刷新、轮换、失败、吊销检测路径实际发出且可经结构化日志检索（按 identity_id/correlation_id）；向 add-observability-stack 移交告警规则草案（`invalid_grant` 立即告警、连续失败阈值、到期 gauge 异常、`rotation_persist_failed`），在其目录允许写入时以其 change 流程落规则；在此之前把建议规则写在本 change 的 design/README 而非越权改空占位 change。预期结果：事件名全部来自 contracts 注册表；告警草案含指标名、阈值建议、runbook 链接与级别建议。
+- [ ] 4.3 审计事件与告警移交：确认 1.2 事件在刷新、轮换、失败、吊销检测路径实际发出且可经结构化日志检索（按 identity_id/correlation_id）；向 add-observability-stack 移交告警规则草案（`invalid_grant` 立即告警、连续失败阈值、到期 gauge 异常、`rotation_persist_failed`），规则文件按其 change 流程落规则（其 tasks 3.16 已登记 `JupiterGeTokenRefreshFailing` 为 blocked-by 本 change）；规则文件归其 change 产出，本 change 只在 design/README 交付建议阈值与指标名，不越权改其目录文件。预期结果：事件名全部来自 contracts 注册表；告警草案含指标名、阈值建议、runbook 链接与级别建议。
 - [ ] 4.4 边界与组织行动登记：在 proposal/最终报告登记与 add-identity-state-store 的边界（通道二身份目录/冻结七态归它，通道一 OAuth 归本 change）；登记 R10 法务评审、Google 条款适用性终审、GE 许可 2027-01-15 续期为组织行动，不立代码任务；登记服务账号显式分证/WIF 为 Virgo 附录 B.4 P5 后续候选。预期结果：最终报告「未做与后续」节含三项组织/后续条目及责任归属，不冒充本 change 已解决。
 
 ## 5. 测试与真机验收（阻塞）

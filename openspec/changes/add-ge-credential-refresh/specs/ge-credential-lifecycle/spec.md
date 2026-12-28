@@ -99,7 +99,7 @@ client_id、client_secret、refresh_token MUST 从挂载的 Kubernetes Secret �
 #### Scenario: 两副本并发轮换互斥
 
 - **WHEN** 两个 adapter 副本同时需要刷新且响应会轮换 refresh_token
-- **THEN** 仅持锁副本执行刷新与回写，另一副本等待后从 Secret 卷或短 TTL 缓存取得结果，不发生两副本先后用旧 refresh_token 刷新导致的 invalid_grant
+- **THEN** 仅持锁副本执行刷新与回写；非持锁副本 MUST NOT 与持锁副本并发用同一 refresh_token 刷新，等待后从 Secret 卷或短 TTL 缓存取得结果。持锁副本回写前崩溃的兜底（锁超时接管、只读刷新、失效态告警与 runbook 重新授权）不属本场景保证，由回写失败与降级要求承接
 
 ### Requirement: 吊销即时生效与审计留痕
 

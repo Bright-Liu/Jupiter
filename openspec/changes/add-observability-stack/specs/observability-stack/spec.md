@@ -17,7 +17,7 @@
 
 #### Scenario: 未批准前不实施
 
-- **WHEN** 立项闸门尚未经用户解除
+- **WHEN** 立项尚未经用户评审批准（批准状态以 proposal 顶部声明为准）
 - **THEN** 任何会话或自动化不得创建 worktree/分支、不得 apply 清单、不得操作集群或凭据，评审修订只发生在 `openspec/changes/add-observability-stack/` 内
 
 ### Requirement: 持久化、保留期与资源初值
@@ -152,12 +152,17 @@ Grafana SHALL 经 provisioning 交付平台总览、坐席池与调度、容量�
 
 ### Requirement: 抓取网络最小权限与 egress 协调
 
-本 change SHALL 给出监控命名空间 Prometheus 到业务指标端口（3000/3100/8790）的 NetworkPolicy 增量草案并优先以独立清单文件交付，只放行抓取方向必需端口。Prometheus/Alertmanager 的 egress 目标清单（业务端口、PG 5432、Redis 6379、kubelet 10250、未来 webhook/SMTP）SHALL 作为 `harden-egress-network` 成套 egress 设计的输入，两 change 合并 MUST 串行 rebase，本 change 不提前实现 egress 白名单或修改其他数据流。
+本 change SHALL 给出监控命名空间 Prometheus 到业务指标端口（3000/3100/8790）的 NetworkPolicy 增量草案并优先以独立清单文件交付，只放行抓取方向必需端口。本 change SHALL 同时交付 monitoring 命名空间 default-deny-ingress 与栈内互抓放行，不留无 ingress 管控的监控命名空间。blackbox 探针到业务 PG 5432、Redis 6379 与 seat-router 3000 的 ingress 放行 MUST 一并交付，防止探针被既有业务 default-deny 拦截致 `JupiterDependencyProbeFailed` 永久误报。Prometheus/Alertmanager 的 egress 目标清单 SHALL 作为 `harden-egress-network` 成套 egress 设计的输入，两 change 合并 MUST 串行 rebase，本 change 不提前实现 egress 白名单或修改其他数据流。
 
 #### Scenario: 抓取策略合并不破坏既有隔离
 
 - **WHEN** 监控抓取 NetworkPolicy  apply 且 harden-egress-network 后续合入
 - **THEN** 既有 default-deny ingress 与 New API 跨命名空间放行保持有效，Prometheus 抓取正常，其他新增跨 ns 流量仍按 egress change 评审放行
+
+#### Scenario: 监控命名空间 ingress 闭环
+
+- **WHEN** monitoring 命名空间 default-deny-ingress 与栈内互抓放行应用后验收抓取与探针
+- **THEN** Prometheus 到 Alertmanager、Grafana、kube-state-metrics、node-exporter、blackbox-exporter 的 target 全部 up；PG 5432、Redis 6379 与 seat-router 3000 的 blackbox 探针 `probe_success=1`，`JupiterDependencyProbeFailed` 不因网络拦截产生误报
 
 ### Requirement: 控制台与日志追踪边界
 

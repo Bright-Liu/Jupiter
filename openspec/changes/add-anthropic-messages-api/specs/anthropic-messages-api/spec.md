@@ -34,6 +34,11 @@ seat-router SHALL 在 `POST /v1/messages` 提供 Anthropic Messages API 兼容�
 - **WHEN** 上游 SSE 字节在任意字节边界被拆成多个 write 到达翻译 sink
 - **THEN** 帧解析不粘包、不丢字，拼接出的文本与事件序列和上游逻辑帧逐字一致
 
+#### Scenario: 上游正常结束但零文本增量
+
+- **WHEN** 上游以 2xx 正常终帧结束且整个流未产生任何 text delta（翻译 sink 仍处 INIT）
+- **THEN** sink 仍按序补发 `message_start`、`ping`、`content_block_start`、`content_block_stop`、`message_delta`、`message_stop`（空文本回合，`content_block_delta` 为零个），连接正常结束，MUST NOT 挂起等待客户端超时
+
 ### Requirement: x-api-key 与 Bearer 双鉴权
 
 `/v1/messages` SHALL 同时接受 `x-api-key: <sk-seat-…>` 与 `Authorization: Bearer <sk-seat-…>` 两种凭据。seat-router MUST 在复用既有 callerAuth 钩子前，把缺失的 Authorization 头从 x-api-key 归一构造；两头并存时 MUST 以 Authorization Bearer 为准。鉴权失败 MUST 返回 Anthropic 形状的 401 `authentication_error`，且 MUST NOT 为 Anthropic 面另建密钥库，也 MUST NOT 跳过 caller 停用状态、来源 IP 白名单与模型授权校验。

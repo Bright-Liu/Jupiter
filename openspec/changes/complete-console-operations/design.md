@@ -213,7 +213,7 @@
 | events 升序且无 order 参数 | 熔断重建取「最新」需翻页 | bigserial 单调，按 event_id 取末页；limit=1 读 total 再取末页；注释固定，后端补状态端点后替换 |
 | `/identities` 无分页 | 储备量大时首屏重 | 全量加载 + 明确过滤口径；分页缺口列入后端任务；若联调超阈值，储备子视图先改为服务端 state?state=reserve（state 端点有分页）投影精简列 |
 | 桩指标被误读为真实 SLO | 误导容量决策 | data_quality 注记透传到 UI；TTFT/缓存/重建率缺源显示占位；预测恒带估算标识 |
-| CSP 破坏构建产物或 nginx 反代 | 白屏/接口失败 | 构建后检查内联脚本；hash/nonce 兜底；CSP 只在 nginx 生效，dev 不加；真机验证 DEFERRED 但本地容器 preview 必测 |
+| CSP 破坏构建产物或 nginx 反代 | 白屏/接口失败 | 构建后检查内联脚本；hash/nonce 兜底；CSP 只在 nginx 生效，dev 不加；本地验证收窄为 nginx/ConfigMap 文本核对 + `dist/index.html` 内联脚本 grep + 构建通过（不跑容器，vite preview 不下发 CSP）；容器内浏览器 CSP 验证并入 tasks 4.6 的 DEFERRED 项 |
 | 时区改动破坏既有测试 | CI 红 | 工具可注入时区；测试改用固定时区与 Date 计算期望值；不再断言 UTC 切片文本 |
 | 与 complete-ledger-pipeline 交叉改 contracts 生成类型 | 合并冲突 | rebase 后以重新生成产物为准；投影测试作为对齐安全网；本 change 不手改 contracts 产物 |
 | 五页测试量大，一次落地风险高 | 评审困难 | tasks 按「API 层 → 逐页（每页独立任务组）→ 卫生 → 验收」拆分，每页可独立勾选与回归 |

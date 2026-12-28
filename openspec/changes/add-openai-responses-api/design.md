@@ -208,14 +208,11 @@ seat-router 实际能解析的是回程 chat usage（agy `toOpenAiUsage` 线格�
 
 ### D8 错误映射与信封
 
-推荐方案（共享包向后兼容增量，tasks 4.2）：
+默认方案（2026-12-28 评审裁定）：路由级 errorHandler，不动 shared/admission。
 
-1. `shared/admission/src/errors.ts`：`AppErrorInit` 增 `param?: string | null`，`AppError` 增只读 `param`（默认 null）。
-2. `shared/admission/src/error-handler.ts`：信封改为 `{error:{message,type,code,param: appError?.param ?? null, request_id: requestId}}`。
-3. 默认 type 推导细化（显式 `init.type` 仍最高优先）：401 → `authentication_error`；429 → `rate_limit_error`；其余 <500 → `invalid_request_error`；≥500 → `service_error`。
-4. 影响面：seat-router 与 assistant-adapter 两个 `@jupiter/admission` 消费方；跑两边全量测试，精确信封快照仅允许「新增 param 键」与「401/429 type 修正」两类差异。
+在 `/v1/responses` 路由选项注册路由级 errorHandler（Fastify 支持 route 级 errorHandler，覆盖该路由含 preHandler 抛出的错误），复用共享 `AppError` 的 code/status/retryAfter、correlation 响应头、`rejectionCode` 写入与日志逻辑（抽公共函数或薄包装，不复制准入链），仅在路由内完成 type 表与 `param`（Responses 校验错误类型携带字段路径）；默认 type 推导为 401 → `authentication_error`、429 → `rate_limit_error`、其余 <500 → `invalid_request_error`、≥500 → `service_error`（显式 `init.type` 仍最高优先）。该方案与 proposal Non-goals「chat 路径错误映射与字节直通保持原样」的承诺一致：shared/admission 全局信封零改动，chat 路径与 assistant-adapter 既有信封断言零影响。
 
-退路（若 apply 评审要求零共享改动）：在 `/v1/responses` 路由选项注册路由级 errorHandler（Fastify 支持 route 级 errorHandler，覆盖该路由含 preHandler 抛出的错误），复用共享 `AppError` 的 code/status/retryAfter、correlation 响应头、`rejectionCode` 写入与日志逻辑（抽公共函数或薄包装），仅在路由内完成 type 表与 `param`（Responses 校验错误类型携带字段路径）。spec 全部场景对两种实现同判。
+后续可选任务（登记，不在本期实施）：`shared/admission/src/errors.ts` 的 `AppErrorInit`/`AppError` 增可选 `param`、`error-handler.ts` 信封补 `param` 并细化 401/429 默认 type 推导；属向后兼容增量，消费方含 assistant-adapter，实施时须独立评审并跑 seat-router 与 assistant-adapter 全量测试，精确信封快照仅允许「新增 param 键」与「401/429 type 修正」两类差异。该增量 MUST NOT 夹带进本 change。
 
 完整映射表（Responses 面）：
 
@@ -256,15 +253,15 @@ seat-router 实际能解析的是回程 chat usage（agy `toOpenAiUsage` 线格�
 - **fastify inject 集成**（`test/integration/responses-dispatch.test.ts`）：沿用 chat-dispatch.test.ts 的 stub admission + stub port + 手动 sink 驱动；覆盖 spec 全部场景：非流式成功、流式序列、400（store/previous_response_id/工具/非文本 part/空 input/非法采样值）、401/403/429、503 无身份、上游 429/超时、取消断连、关联头、租约释放。
 - **共享包回归**：若做 D8 推荐增量，跑 `shared/admission`（含 error-handler 测试）、seat-router `test/unit/errors.test.ts` 与 assistant-adapter 全量测试。
 - **契约纪律**：不新增错误码；`openspec validate add-openai-responses-api --strict` 必须通过（注意 strict 下 Requirement 描述超 500 字符为 WARNING 即失败，需求细节放本 design）。
-- **真机验收**：BLOCKED-ON add-seat-dispatch tasks 4.2-4.5（现场池节点、Secret、≥1 ready 身份）与用户明确批准烧额度；按 tasks 5.5/5.6 执行并回填，未实测项保持 BLOCKED。
+- **真机验收**：BLOCKED-ON add-seat-dispatch 5.2 通过（New API 渠道「璇坐席」真机绿，含 ≥1 ready 身份）与用户明确批准烧额度；按 tasks 5.5/5.6 执行并回填，未实测项保持 BLOCKED。
 
 ## Risks / Trade-offs
 
 - [一期流式通常拿不到 usage，completed 事件 usage 为 null] → 诚实 null + 真机核实；计量缺口由后续 stream_options/终帧带量 change 补齐，不伪造。
 - [采样参数被接受但不生效] → `x-jupiter-unapplied-params` 头 + 日志 + 本 design 明示；端到端透传归后续 change，避免改冻结白名单。
 - [OpenAI Responses 演进快，子集翻译易漂移] → 锁定文本子集与九段序列，黄金快照守护；未知字段容忍忽略，高级字段严格/开关双模式。
-- [与 add-anthropic-messages-api 同占 seat-router 与共享信封] → 串行合并；D8 共享增量由先落地的 change 承担，后到者复用，避免双重改造。
-- [共享 error-handler 增 param/改 type 影响 assistant-adapter 精确断言] → 纯增量 + 全量回归；不接受则走 D8 路由级 errorHandler 退路。
+- [与 add-anthropic-messages-api 同占 seat-router 与共享信封] → 串行合并（messages 先合、本 change rebase 后合）；双方信封差异各自在路由作用域内实现，均不改 shared/admission 全局 error-handler，避免双重改造与共享面回归。
+- [路由级 errorHandler 与全局处理器行为漂移] → 复用共享 AppError 与 correlation/rejectionCode 逻辑（抽公共函数或薄包装），spec 全部场景同判；shared/admission 全局增量已移出本期，assistant-adapter 精确断言零影响。
 - [上游出现 reasoning_content/tool_calls 而子集不支持] → reasoning 不转写；未请求工具的 tool_calls 按异常终态处理，不伪造文本或工具执行。
 - [真机 BLOCKED，FakeSeatAgent 脚本无法覆盖真实 agy SSE 全部帧形态] → 5.6 要求把真机差异（尤其 usage 帧、错误帧、事件粒度）回填本文件与快照，未验证不勾销。
 

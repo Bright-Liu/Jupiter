@@ -123,17 +123,29 @@ adapter Pod                kube-proxy/CNI            egress-tunnel Pod          
 
 实施第一步是只读核对：从跳转链路在服务器上执行 `curl -x http://127.0.0.1:1087 -sS -o /dev/null -w '%{http_code}\n' https://www.google.com/generate_204`（或 Squid 主机上的等价探测）。若现状已对环回免认证（返回 204/200 而非 407），可直接复用 1087 并把 permitopen 定为 1087，不新增端口；若返回 407，则按方案 A 新增 1088。核对结论与实际端口在实施任务记录并回填 README/verification report；本文与 tasks 以 1088 为草案值。
 
-服务器改动属用户批准项：新增配置建议落在 `/etc/squid/conf.d/jupiter-egress-tunnel.conf`（若 Squid 6 的 Debian/Ubuntu 打包默认 include conf.d；实施时先 `grep -n include /etc/squid/squid.conf` 核对），内容形态：
+服务器改动属用户批准项：新增配置建议落在 `/etc/squid/conf.d/jupiter-egress-tunnel.conf`（若 Squid 6 的 Debian/Ubuntu 打包默认 include conf.d；实施时先 `grep -n include /etc/squid/squid.conf` 核对）。1088 是免认证端口，只限源地址不够：目标端口管控 MUST 继承 1087 现有管控面（`acl CONNECT method CONNECT` 加 443/80/8080 端口白名单限定），并以 `http_access deny` 兜底，防止 1088 成为绕过 1087 端口白名单的后门。内容形态：
 
 ```
 # 仅环回：给 jupiter 集群 egress-tunnel 的 SSH 转发使用，不对公网暴露。
 http_port 127.0.0.1:1088
 acl jupiter_tunnel_src src 127.0.0.1/32
+# 目标端口管控继承 1087 管控面：CONNECT 仅限白名单端口，其余一律拒绝。
+acl CONNECT method CONNECT
+acl jupiter_ssl_ports port 443
+acl jupiter_safe_ports port 80 8080
+http_access deny !jupiter_safe_ports
+http_access deny CONNECT !jupiter_ssl_ports
 http_access allow jupiter_tunnel_src
-# 其余规则保持原样；不要在本段放行 0.0.0.0。
+# 不要在本段放行 0.0.0.0，也不要放宽白名单端口。
 ```
 
-reload 用 `sudo systemctl reload squid`（或现场实际服务名，记忆中为 Squid 6.14）；回滚删除该文件后 reload。验证：`ss -ltnp | grep -E '1087|1088'` 应见 1087 在 0.0.0.0、1088 仅 127.0.0.1；从服务器本机 `curl -x http://127.0.0.1:1088 ...` 成功，从公网路径对 1088 的连接必须失败（绑定环回天然不可达）。
+`http_access` 按首条匹配，对本段的约束有三条：
+
+- 1088 段所在的 conf.d include 插入点必须位于主配置末尾的 `http_access deny` 之前，否则段内 allow 永不生效；任务 1.5 先核对 include 位置再落盘。
+- 若 include 点早于主配置自身的 CONNECT/安全端口 deny，本段自带的 deny 兜底已生效，1088 不会放宽管控。
+- 白名单端口值以任务 1.1 核对的 1087 现网 ACL 为准（443/80/8080 是当前记忆锚点），1088 与 1087 必须同口径。
+
+reload 用 `sudo systemctl reload squid`（或现场实际服务名，记忆中为 Squid 6.14）；回滚删除该文件后 reload。验证：`ss -ltnp | grep -E '1087|1088'` 应见 1087 在 0.0.0.0、1088 仅 127.0.0.1；从服务器本机 `curl -x http://127.0.0.1:1088 ...` 成功，从公网路径对 1088 的连接必须失败（绑定环回天然不可达）；正负向 curl 判据见任务 1.5。
 
 #### D1.1 日志归因与「按 jupiter-egress 账号看到 CONNECT」的取舍
 

@@ -1,13 +1,13 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过（ge-refresh 第 0 组路线裁决、payg 第 6 组真实付费门、multinode 现场验收均未解除）；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
-九江试点目标是 40 个池身份、约 100 名员工、1 到 2 个月长跑（Virgo 生产设计篇试点准入）。当前 seat-agent 部署形态是单副本 Deployment（`replicas: 1`、`strategy: Recreate`、nodeSelector 绑一个池节点、身份授权态走节点本地 hostPath），集群现状（2026-12-28 记忆 jiujiang-cluster-environment）是 3 control-plane + 2 worker（cpu-worker-1/2，192.169.33.5/6，各 72C/125Gi），seat-agent 尚未首次部署。单节点形态有三个不能支撑长跑的问题：
+九江试点目标是 40 个池身份、约 100 名员工、1 到 2 个月长跑（Virgo 生产设计篇试点准入）。当前 seat-agent 部署形态是单副本 Deployment（`replicas: 1`、`strategy: Recreate`、nodeSelector 绑一个池节点；身份授权态原走节点本地 hostPath，已由 add-identity-state-store 于 8896d20 改为 emptyDir + MinIO 拉取/回写），集群现状（2026-12-28 记忆 jiujiang-cluster-environment）是 3 control-plane + 2 worker（cpu-worker-1/2，192.169.33.5/6，各 72C/125Gi），seat-agent 尚未首次部署。单节点形态有三个不能支撑长跑的问题：
 
 1. 单点：池节点维护、故障或升级期间全部身份与在途回合中断；40 身份规模下重启与漂移没有第二节点承接。
-2. 存储绑定未解：hostPath 把 Pod 钉死在节点本地，Pod 漂移后授权态丢失。该问题由并行 change add-identity-state-store（MinIO 备份源 + emptyDir 拉取/回写）解除，其 Non-Goals 明确把「DaemonSet 化与多池节点扩容本体」留给本 change，并声明跨身份分布式写锁不做。
+2. 存储绑定：hostPath 把 Pod 钉死在节点本地、Pod 漂移后授权态丢失的问题，已由 add-identity-state-store 在模板层解除（commit 8896d20 已合并 master：身份卷 hostPath → emptyDir + MinIO 备份恢复式拉取/回写模板就位；剩 bucket/key 现场初灌与其 5.1/5.2 真机验证）。本 change 消费其成果；其 Non-Goals 明确把「DaemonSet 化与多池节点扩容本体」留给本 change，并声明跨身份分布式写锁不做。
 3. 多副本调度环缺失（本 change 核对 master 代码后的发现）：seat-router 的 `HttpSeatAgent` 只有一个静态 `SEAT_AGENT_URL`（ClusterIP Service），多 seat-agent 副本时回合会被 kube-proxy 随机分摊；seat-agent 的 rounds 路由对本 Pod 注册表中不存在的 identityId 直接 404 `identity_not_found`，不自动拉起实例；`IdentityStateStore` 虽有 `pod` 归属字段，但 `DispatchService` 写入的是 seat-router 自身经 Downward API 注入的 `POD_ID`（router 副本名），不是执行身份进程的 seat-agent Pod 名。Redis 原子占用槽（`acquireInflightSlot`，按 identityId 全局计数）能保证同一身份的在途回合不超过其并发上限，但不保证回合落到同一执行 Pod，也不定义跨 Pod 属主切换的围栏（fencing）顺序。
 
 本 change 把试点形态从「单池节点 + 单 seat-agent」扩展为「两 worker 节点各一个 seat-agent 副本、身份跨节点唯一属主、节点维护可排空、版本可金丝雀回滚」的集群化坐席池（Virgo 部署设计篇的 M5，该篇明确 M5 不在其范围内），并把更大规模的 DaemonSet 形态列为 M5.2 后置门。
@@ -32,18 +32,18 @@
 - 不做通用 PodDisruptionBudget 基线与镜像 digest 固定：归 harden-delivery-baseline（脚手架已建）；本 change 只给 seat-agent 池化特例 PDB。
 - 不实现 M5.2 的 DaemonSet 化、Redis 属主租约/心跳自动故障转移、MinIO 写锁或 seat-agent 直连 Redis：M5.1 用静态属主 + 运维围栏，动态化待 E1 与并行可靠性 change 落地后另评。
 - 不做控制台页面与 web/ 改动：容量/排空页面归 complete-console-operations。
-- 不执行任何真机 kubectl/SSH 写操作、镜像推送之外的集群动作或烧额度验收：立项闸门未解除且全部真机项标 BLOCKED，执行需用户逐次批准。
+- 不执行任何真机 kubectl/SSH 写操作、镜像推送之外的集群动作或烧额度验收：立项评审已通过（2026-12-28，见本目录 review-notes.md）但全部真机项仍标 BLOCKED-ON-现场/用户，执行需用户逐次批准。
 
 ## Dependencies
 
 强依赖链（均只读其工件，不在本 change 修改）：
 
 - `add-seat-dispatch`：代码组 1-3 已勾选（真实 SeatAgentClient、路由接线、ClusterIP Service），现场组 4.2-5.5 未完成。其单节点首轮真实闭环（含 4.3 seat-agent apply、4.5 身份注册、5.1 冒烟）是多节点验收的硬前置；其 proposal 明确把「多池节点扩容与 DaemonSet 化」列为 Non-Goal。
-- `add-identity-state-store`（0/11 任务，并行会话起草）：MinIO in-cluster + state-sync 镜像、身份卷 hostPath → emptyDir + initContainer 拉取 + sidecar/preStop 回写。其 design D5 单属主保证写明「跨节点漂移只发生在原 Pod 消失后，派发侧身份租约（Redis CAS）兜底运行期互斥；v1 不引入对象存储写锁，靠部署形态 + 租约组合」；本 change 补齐「部署形态」的多副本部分与派发侧属主路由。
+- `add-identity-state-store`（模板层已合并 master，commit 8896d20；tasks 6/10 已勾选，剩 4.2/4.3 收尾与 5.1/5.2 九江真机项）：MinIO in-cluster + state-sync 镜像、身份卷 hostPath → emptyDir + initContainer 拉取 + sidecar/preStop 回写已在 master 就位，本 change 直接消费其成果；剩 bucket/key 现场初灌与其 5.1/5.2 真机验证。其 design D5 单属主保证写明「跨节点漂移只发生在原 Pod 消失后，派发侧身份租约（Redis CAS）兜底运行期互斥；v1 不引入对象存储写锁，靠部署形态 + 租约组合」；本 change 补齐「部署形态」的多副本部分与派发侧属主路由。
 - `harden-agy-runtime`（并行草案）：`AGENT_MAX_INSTANCES` 缺省 4 与 503 `instance_limit_reached`、SIGTERM 完整排空编排（`AGENT_SHUTDOWN_DRAIN_TIMEOUT_MS` 缺省 300000、360s 宽限预算）、`GET /metrics`、轨迹库 14 天 mtime 清理、tini。
 - `add-capacity-control`（manual 组已合并）与 `complete-capacity-runtime`（并行草案）：`SLOT_CAPACITY_PODS` 静态槽位源、capacity pod drain 与 `collectPodPending`（按 `state.pod === targetId` 匹配）、`DrainExclusionSelector` 接线（complete-capacity-runtime #32/#2.7，当前代码中该选择器零生产引用）、排空超时不强杀语义。
 - `harden-dispatch-state-machine`（并行草案）：seat-router 副本 Redis 心跳健康集合、死节点 `state.pod` 归属重置（四重安全条件）、回合租约续期。其心跳平面是 router 副本；本 change 要求把「router 派发副本」与「seat-agent 执行属主 Pod」两个平面在状态字段与设计文档中区分，合并顺序需串行协调。
-- `harden-delivery-baseline`、`add-observability-stack`：均为今日新建空脚手架（仅 `.openspec.yaml`）；通用 PDB/交付基线与监控看板分别归它们，本 change 只写池化特例与维度要求，不预填其工件。
+- `harden-delivery-baseline`、`add-observability-stack`：均已立项完整四工件（tasks 分别 24/42 项，尚未实施）；通用 PDB/交付基线与监控看板分别归它们，本 change 只写池化特例与维度要求，不预填其工件。
 - `add-seat-pool-scheduling`（core 组合并）：Redis 七态状态、原子占用槽、粘滞与候选过滤是本 change 复用的既有机制；其 5.x 额度策略仍 BLOCKED-ON-E3/E8。
 - 知识库（只读）：Virgo `seat_pool_deployment_design.md` 组件副本矩阵（seat-agent 按池节点一组、seat-router 2 副本状态外置）与「M5 不在本篇范围」声明；`seat_pool_production_design.md` 试点准入 E1-E8、金丝雀策略（新版本先在金丝雀 Pod 跑 48 小时回归，通过后才进镜像）与验收 #18。
 - 集群事实（记忆 jiujiang-cluster-environment，2026-12-28）：仅 local-path 存储类（WaitForFirstConsumer）；master 无 NoSchedule taint 且测试 Pod 曾落 master-3；master-1 解析不了 worker 主机名，跨节点操作走 192.169.33.5/6 IP；本机无 kubeconfig，集群操作经 `ssh 192.169.33.2 "kubectl -n jupiter ..."`；当前 jupiter 命名空间 seat-agent 尚未部署。

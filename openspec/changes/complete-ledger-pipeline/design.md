@@ -46,7 +46,7 @@ agy-shell(seat-agent Pod) ──┤── HTTP POST /ledger/v1/attempts/events (
 - 生产端不持有台账库连接串、不直连 PG。理由：现有 network-policies 只给 seat-ledger 与 assistant-adapter 放行了 PG（adapter 是为准入库 `seat_control`，不是台账库 `seat_ledger`）；让三个生产端直连台账库会扩大凭据与 schema 耦合面，也使幂等/聚合逻辑出现多份实现。
 - 端点定稿为 `POST /ledger/v1/attempts/events`。备选 `/ledger/v1/ingest` 更短，但现有全部台账路由都在 `/ledger/v1/<资源>` 下，`attempts/events` 表达「attempt 事件集合」与 REST 层级一致；最终命名在 tasks 1.3 实现时允许二选一，但 MUST 同步 `ledger-api.yaml`、网络策略注释与本 design，不得静默分叉。
 - 请求体为 contracts 新增的 ingest 信封 `{ "events": [ <开始项|终态项>, ... ] }`，条目用 `event_kind` 判别：`attempt_start`（开始记录，对应现有 `StartRecord` 字段组）与 `attempt_finish`（现有 `ledgerEventSchema` 通道一/二终态事件）。不把 `event_kind` 塞进现有 `ledgerEventSchema` 的事件对象，避免破坏已冻结的 strict 五字段组与黄金向量；判别只存在于新信封层。
-- 批量上限：`LEDGER_INGEST_MAX_BATCH` 缺省 200 条；Fastify `bodyLimit` 缺省 1 MiB（可配置），超限由框架 413 收敛为 `invalid_parameter` 语义的 JSON 错误体（tasks 1.4 验证）。
+- 批量上限：`LEDGER_INGEST_MAX_BATCH` 缺省 200 条，批条数超限走路由层 400 `invalid_parameter`（tasks 1.6 信封级校验）；Fastify `bodyLimit` 缺省 1 MiB（可配置），请求体超 bodyLimit 的 413 保留框架响应（不改写为 `invalid_parameter`，两者语义在 `ledger-api.yaml` 描述与部署 README 中区分说明）。
 
 ### D2 认证选型：新增独立写令牌 `LEDGER_WRITER_TOKENS`，复用哈希比较与守卫结构
 
@@ -117,21 +117,20 @@ agy-shell 在回合生命周期已有 `ledgerStart`（server.ts 约 209 行）�
    - `usageSource==='intermediate'`（tool_calls 挂起的中间估算）继续禁止映射为完整用量事件（防双计裁决不变），改为发 missing 形态（reason=`intermediate_suppressed`）或仅发开始项；推荐前者，保证回合终态可追溯。
 3. 契约演进 MUST 同步：`ledger-event.ts` Zod 正本 → `npm run gen:artifacts` 重新生成 `schemas/ledger-event*.json` 与数据工件 → 在 `fixtures/vectors/` 增加 missing/start 向量 → `golden-vectors.test.ts` 双消费通过 → 更新 `openspec/specs/platform-contracts/spec.md` 中「台账事件 schema」「黄金测试向量」的描述（apply 期规格同步，proposal Impact 已登记此例外；本立项目录按指令不放 platform-contracts delta）。
 
-### D8 error_class 词表与聚合分类映射（#39）
+### D8 error_class 自由字符串入库与分类桶映射（#39）
 
-在 contracts 新增 `src/error-classes.ts`（或并入 `error-codes.ts`，实现时以 contracts 现有组织为准），作为唯一正本提供：
-
-- `LEDGER_ERROR_CLASS_VALUES`：登记生产端允许产出的 error_class 形态：
-  - 平台码子集（字符串值与 `ERROR_CODE_CATALOG` 对齐）：`model_not_allowed`、`source_ip_not_allowed`、`caller_rpm_limit_exceeded`、`caller_concurrency_limit_exceeded`；draft 码（如 `daily_quota_exhausted`、`identity_unavailable`、`channel_frozen_by_tos`）在对应 change 转正前 MUST NOT 被生产代码产出，但分类表可预置映射并标 draft。
-  - 上游状态形态：`upstream_status_401`、`upstream_status_403`、`upstream_status_429`、`upstream_status_500`…`upstream_status_599`（与 assistant-adapter `errorClassFor` 的 `` `${kind}_${status}` `` 形态对齐；用正则 `^upstream_status_\d{3}$` 在 schema 层接受该族）。
-  - 本地终态类：`round_timeout`、`upstream_unavailable`、`cancelled`（如采用）、`internal`。
+- ingest 不按词表拒收：`ledger-event.ts:65` 的 `error_class` 现状是 `z.string().min(1).nullable()` 自由字符串，本 change 保持该现状，ingest schema 不为它加枚举或正则校验，未登记形态照常入库。contracts 新增 `src/error-classes.ts`（或并入 `error-codes.ts`，实现时以 contracts 现有组织为准）提供的词表只作为「分类桶映射」的正本，供聚合与告警消费，不是写入校验器。
+- 生产端实际形态（词表登记与测试以此为基准）：
+  - agy-shell（`src/errors.ts:49-62`）产出：`rate_limit`、`tos_violation`、`auth`、`identity_cooldown`、`channel_frozen`、`client_disconnected`、`other`；注意 draft 预置映射里的 `channel_frozen_by_tos` 实际不存在，正确码是 `channel_frozen`。
+  - assistant-adapter（`src/errors.ts:65-71`）产出：`upstream_status_*`（`errorClassFor` 的 `` `${kind}_${status}` `` 形态，如 `upstream_status_429`）、`upstream_body`、`identity_unavailable`、`invalid_request`。
+- `LEDGER_ERROR_CLASS_VALUES` 登记上述生产端形态与平台码子集（字符串值与 `ERROR_CODE_CATALOG` 对齐）：`model_not_allowed`、`source_ip_not_allowed`、`caller_rpm_limit_exceeded`、`caller_concurrency_limit_exceeded`，本地终态类 `round_timeout`、`upstream_unavailable`、`cancelled`（如采用）、`internal`；draft 码仅 `daily_quota_exhausted` 预置映射并标 draft（转正前生产不产出）。
 - `LEDGER_ERROR_BUCKETS` 与 `classifyLedgerErrorClass(raw): 'rate_limited' | 'forbidden' | 'unclassified'`：
-  - `rate_limited`（对应现有输出列 `status_429_count`）：`upstream_status_429`、`caller_rpm_limit_exceeded`、`caller_concurrency_limit_exceeded`、`daily_quota_exhausted`(draft)。
-  - `forbidden`（对应 `status_403_count`）：`upstream_status_403`、`model_not_allowed`、`source_ip_not_allowed`、`channel_frozen_by_tos`(draft)。
-  - 其余（含 null 之外的未知类）→ `unclassified`，不进 429/403 计数；null（成功/取消无错误）不计数。
+  - `rate_limited`（对应现有输出列 `status_429_count`）：`upstream_status_429`、`caller_rpm_limit_exceeded`、`caller_concurrency_limit_exceeded`、`daily_quota_exhausted`(draft 预置)。
+  - `forbidden`（对应 `status_403_count`）：`upstream_status_403`、`model_not_allowed`、`source_ip_not_allowed`、`channel_frozen`（agy-shell 实际码，替换原草案误写的不存在的 `channel_frozen_by_tos`）。
+  - 其余（含未登记字符串）→ `unclassified`，不进 429/403 计数；null（成功/取消无错误）不计数。
 - 聚合改造：`shared/ledger-client/src/aggregate.ts` 的 `recomputeAggregates` 与 `services/seat-ledger/src/routes/aggregate.ts` 的 models 路由不再写死 `error_class = '429'/'403'`，改为 `error_class = ANY($<n>)`，参数数组由 contracts 导出的桶成员列表生成；两处 MUST 共用同一导出，禁止各自维护字面量。输出列名 `status_429_count`/`status_403_count` 保持不变（控制台与 `IdentityUsageRow` 已消费）。
-- 黄金向量：新增 policy 类向量覆盖 `upstream_status_429→rate_limited`、`upstream_status_403→forbidden`、`model_not_allowed→forbidden`、`caller_rpm_limit_exceeded→rate_limited`、`round_timeout→unclassified`、未知字符串→unclassified；schema 类向量覆盖 error_class 接受/拒绝边界。
-- 历史数据：词表修复后，旧的 `'429'`/`'403'` 字面行（若九江库存在手工/测试写入）不会被新列表匹配；本期不写数据回填迁移（生产管道此前不存在，无真实历史数据；集成库数据可重建）。若 apply 时发现真实旧行，在验证报告登记并补一次性 UPDATE。
+- 黄金向量：覆盖「词表→分类桶」映射而非「词表接受/拒绝」——policy 类向量断言 `upstream_status_429→rate_limited`、`upstream_status_403→forbidden`、`model_not_allowed→forbidden`、`caller_rpm_limit_exceeded→rate_limited`、`channel_frozen→forbidden`、`round_timeout→unclassified`、未知字符串→unclassified；error_class 在 schema 层保持自由字符串，不新增接受/拒绝边界向量。
+- 历史数据：聚合改桶后，旧的 `'429'`/`'403'` 字面行（若九江库存在手工/测试写入）不会被新列表匹配；本期不写数据回填迁移（生产管道此前不存在，无真实历史数据；集成库数据可重建）。若 apply 时发现真实旧行，在验证报告登记并补一次性 UPDATE。
 
 ### D9 额度核对身份级收敛（#40）
 

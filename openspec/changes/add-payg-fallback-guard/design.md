@@ -1,6 +1,6 @@
 # Design: add-payg-fallback-guard
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。涉及 GCP 账单、API key、预算与真实付费调用的步骤必须由用户本人决策与操作；默认配置 MUST 保持永不产生付费兜底流量。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过（ge-refresh 第 0 组路线裁决、payg 第 6 组真实付费门、multinode 现场验收均未解除）；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## 1. 背景与设计约束
 
@@ -26,7 +26,7 @@ Virgo《seat_entitlement_newapi_three_family_design》（以下简称「三族�
 - 脱敏：seat-router `observability/redact.ts` 只有 `sk-seat-` 与连接串凭据模式；assistant-adapter `redact.ts:30-39` 已有 `AIza[0-9A-Za-z_-]{30,}`、`ya29.`、`sk-`、`x-goog-user-project`、PEM 私钥块等成熟模式，可移植并补 `?key=` 查询参数形态。
 - 出口：assistant-adapter 已用 `NODE_USE_ENV_PROXY=1` + Secret 中的 `HTTPS_PROXY` 走海外 Squid（`deploy/k8s/assistant-adapter.yaml:36-40,72`）；seat-router 清单当前没有代理变量。`deploy/k8s/network-policies.yaml:276-297` 说明 egress NetworkPolicy 必须成套实施，harden-egress-network 是并行 change。
 - 部署：seat-router 两副本，迁移为独立 Job 跑 `migrations/<时间戳>_<名称>.js`（node-pg-migrate，schema 固定 `seat_control`，仅 up）；Secret 与 ConfigMap 占位，真值不入库。
-- 告警：控制台 fixtures 有 12 条规则原型（`web/console/src/pages/alerts/data.ts:19-32`），含「PAYG 开关」「quotatype 出现按量」；complete-capacity-runtime 提案指明 14 条规则统一归 add-observability-stack（该目录当前只有 `.openspec.yaml`，规则文件尚不存在）。
+- 告警：控制台 fixtures 有 12 条规则原型（`web/console/src/pages/alerts/data.ts:19-32`），含「PAYG 开关」「quotatype 出现按量」；complete-capacity-runtime 提案指明 14 条规则统一归 add-observability-stack（该 change 已立项完整四工件，规则文件随其 apply 产出）。
 
 ### 1.3 术语
 
@@ -94,7 +94,7 @@ Virgo《seat_entitlement_newapi_three_family_design》（以下简称「三族�
 
 ### 4.3 payg_settings 与 payg_fallback_policies（迁移 2，可与迁移 1 同文件或拆分）
 
-- `payg_settings`：`config_key text primary key check (config_key='global')` 单行；`enabled boolean not null default false`；`kill_switch boolean not null default false`；`active_policy_id text null`（可选全局缺省策略，caller 未绑定时不允许隐式采用，除非显式配置且 caller fallback_enabled——一期建议不启用全局隐式绑定）；`version bigint not null default 1`；`updated_by text`、`updated_at timestamptz`。
+- `payg_settings`：`config_key text primary key check (config_key='global')` 单行；`enabled boolean not null default false`；`kill_switch boolean not null default false`；`active_policy_id text null`（一期仅登记、不参与授权判定：4.1 判定链只认 caller 的 `fallback_policy_id`，本字段不作为授权依据，避免与 spec「caller MUST 显式绑定启用中的 policy、MUST NOT 存在通配授权」产生歧义；二期再评估是否启用全局缺省策略）；`version bigint not null default 1`；`updated_by text`、`updated_at timestamptz`。
 - `payg_fallback_policies`：`policy_id text primary key`（`pol_` 前缀 + 小写字母数字连字符）、`display_name text not null`、`enabled boolean not null default false`、`provider text not null check (provider in ('gemini-dev','vertex'))`、`allowed_models text[] not null default '{}'`、`trigger_classes text[] not null default '{pool_exhausted,upstream_429,upstream_timeout}'`（允许值 `pool_exhausted/upstream_429/upstream_403/upstream_timeout`；`upstream_403` 不进默认值，避免掩盖条款类熔断）、`day_token_limit bigint not null check (>=0)`（0 语义=拒绝，不用 0 表示无限；无限必须显式 NULL 且一期管理 API 拒绝 NULL，强制填预算）、`month_token_limit bigint`、`day_request_limit bigint`、`alert_threshold_pct int not null default 80 check (between 1 and 100)`、`model_map jsonb not null default '{}'`、`created_at/updated_at`。
 - 两表均在 `seat_control` schema，仅 up 迁移，表注释写明用途与红线；不触碰 New API 的 public 表。
 
@@ -212,7 +212,7 @@ Virgo《seat_entitlement_newapi_three_family_design》（以下简称「三族�
 
 - 新增 `payg_budget_exceeded`：httpStatus 503，retry `none`（窗口内重试无意义；客户端可在窗口重置或管理员调整后重试），channel 沿用 `platform`（平台闸门语义，避免扩展错误码 channel 枚举；若评审坚持新增 `payg` channel，则同步改 `error-codes.ts` 的 `ERROR_CHANNEL_VALUES`、Zod 枚举、`schemas/error-code-entry.schema.json` 与黄金向量，二选一在 apply 时固定，默认 platform）。
 - 同步 `services/seat-router/src/errors.ts`：AppErrorCode 联合加该码、STATUS_BY_CODE 加 503；不加入 RETRYABLE_CODES（retry 语义测试要求目录 `retry_after` 集合与该集合精确一致）。
-- 既有的 `model_dispatch_unavailable`（503，retry_after）、`model_dispatch_upstream_error`（502）、`model_dispatch_timeout`（504）已在 errors.ts 但未登记目录，当前一致性测试因此失败；apply 时按 proposal Impact 的两种情形对齐，不改动三个码的运行时语义。
+- 既有的 `model_dispatch_unavailable`（503，retry_after）、`model_dispatch_upstream_error`（502）、`model_dispatch_timeout`（504）已随 master f5d7022 登记进契约目录，`error-codes.test.ts` 一致性测试 7/7 全绿；apply 时不改动三个码的运行时语义，本 change 只新增 `payg_budget_exceeded`。
 - provider 侧 401/403/429/5xx 不新增对外码：复用 502 `model_dispatch_upstream_error`（429 可在响应带 Retry-After 但码不变，实施时确认 RETRYABLE 集合测试口径），细节放 `error_class` 日志与 `jupiter_payg_fallback_total{result=...}` 标签。
 
 ### 7.2 指标（登记进 `shared/contracts/src/metrics.ts` 并重新生成 data/metrics.json）

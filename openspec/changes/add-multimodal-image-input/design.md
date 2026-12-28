@@ -49,7 +49,7 @@ Virgo B.3（约 1662-1731 行）是生图/视频**生成**功能账：官方口�
 
 ### D3. 通道二接缝：先复用 harden 翻译入口，内联优先、attachment 方案为备选
 
-harden-agy-runtime 1.4 会先在 `openai-translate.ts` 建立 `image_url` → vendor 图像块的最小翻译与 400 路径。本 change apply 时：
+harden-agy-runtime 1.4 已收窄为仅接受 data URI 的 `image_url` 最小翻译（远程 http(s) URL 一律 400 `image_input_unsupported`，码由 harden 登记并镜像 seat-router）；本 change 在其上承接远程 URL 抓取 + SSRF 防护与多图。本 change apply 时：
 
 1. 先 rebase 到 harden 合入后的 main，读其最终函数名与块形态，不并行改同一函数。
 2. 首选**内联直传**：归一化后的 data 图像直接构造 `AcpPromptPart` 形态 `{ type:'image', data: base64, mimeType }`（该类型已存在），在 `buildRequestMessages`/`buildGenerateOptions` 接缝或 `session-sync` 新增一个「入站内联图像」分支透传，不经过 AttachmentStore；改动控制在新增独立模块 + 少量接线（延续 vendor 修改清单纪律，更新 `src/vendor/` 文件头修改注释）。
@@ -62,7 +62,7 @@ harden-agy-runtime 1.4 会先在 `openai-translate.ts` 建立 `image_url` → ve
 
 配置 `AGY_SHELL_IMAGE_REMOTE_URL_MODE`（通道二；通道一探针支持前恒为 `deny`）：
 
-- `deny`（缺省）：只接受 `data:` URI；任何 http/https/其他协议（含 `file:`、`gs:`、`data` 之外）返回 400 `remote_url_disabled`。这是唯一不需要网络出站面与 SSRF 责任的模式，作为生产缺省。
+- `deny`（缺省）：只接受 `data:` URI；任何 http/https/其他协议（含 `file:`、`gs:`、`data` 之外）返回 400 `image_input_unsupported`（reason `remote_url_disabled`，reason 与文案归本 change；错误码本体由 harden-agy-runtime 1.4 登记并镜像 seat-router，其 1.4 已收窄为仅 data URI、远程 URL 一律 400 并在 message 注明抓取与 SSRF 防护由本 change 承接）。这是唯一不需要网络出站面与 SSRF 责任的模式，作为生产缺省。
 - `allowlist-proxy`：仅允许 `AGY_SHELL_IMAGE_REMOTE_ALLOWED_HOSTS`（逗号分隔精确主机名或 `.example.com` 后缀，不接受裸 IP 段配置）中的 http/https URL；由 agy-shell 新增 `src/image-fetch.ts`（node:dns/promises + node:net + 手写重定向处理，不引入新依赖）抓取：
   1. `new URL()` 解析，拒绝非 http(s)、userinfo、空 host；
   2. DNS 解析主机名得到全部 A/AAAA 记录，**逐个 IP** 过 `isBlockedIp`：环回 `127.0.0.0/8`、`::1`，私网 `10/8`、`172.16/12`、`192.168/16`、`fc00::/7`，链路本地 `169.254/16`（含云元数据 `169.254.169.254`）、`fe80::/10`，`0.0.0.0/8` 与 IPv4 映射 IPv6；

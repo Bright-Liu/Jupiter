@@ -1,8 +1,8 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。真实上游多模态请求与 E8 功能账实验必须经用户确认。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
-任务顺序约束：任务组 0 是通道一的用户门探针；任务组 1 的契约与归一化是两通道共同基础；任务组 2 MUST 在 `harden-agy-runtime` 任务 1.4（`image_input_unsupported` 注册、seat-router `errors.ts` 同步、单图最小翻译）合入 main 后开始，先 rebase 再改 `openai-translate.ts`；任务组 5 全部 BLOCKED-ON-E8/用户批准。每个任务的「预期」给出可判定结果；命令均在仓库根或对应服务目录执行。
+任务顺序约束：任务组 0 是通道一的用户门探针；任务组 1 的契约与归一化是两通道共同基础；任务组 2 MUST 在 `harden-agy-runtime` 任务 1.4（`image_input_unsupported` 注册、seat-router `errors.ts` 同步、仅 data URI 的单图最小翻译，远程 URL 一律 400）合入 main 后开始，先 rebase 再改 `openai-translate.ts`；任务组 5 全部 BLOCKED-ON-E8/用户批准。每个任务的「预期」给出可判定结果；命令均在仓库根或对应服务目录执行。
 
 ## 0. 协议探针（通道一，用户门）
 
@@ -13,7 +13,7 @@
 
 ## 1. 契约与归一化
 
-- [ ] 1.1 依赖对齐检查：确认 `harden-agy-runtime` 任务 1.4 已合入 main：`shared/contracts/src/error-codes.ts` 存在非 draft 条目 `image_input_unsupported`（400、retry `none`、channel2），`services/seat-router/src/errors.ts` 联合与 `STATUS_BY_CODE` 含同名成员。在 `shared/contracts/` 执行 `npm test`（或该包实际 test 脚本），预期 error-codes 一致性用例通过；若 harden 未合入，本任务组 2 阻塞，只允许先做不碰错误码文件的 1.2-1.5。
+- [ ] 1.1 依赖对齐检查：确认 `harden-agy-runtime` 任务 1.4 已合入 main。该任务已收窄为仅 data URI、远程 URL 一律 400：`shared/contracts/src/error-codes.ts` 存在非 draft 条目 `image_input_unsupported`（400、retry `none`、channel2），`services/seat-router/src/errors.ts` 联合与 `STATUS_BY_CODE` 含同名成员。码与本体的归属已定：错误码 `image_input_unsupported` 由 harden 登记并镜像 seat-router，远程 URL 拒绝的 reason 与文案归本 change，本 change 在其翻译入口之上承接远程 URL 抓取 + SSRF 防护与多图。在 `shared/contracts/` 执行 `npm test`（或该包实际 test 脚本），预期 error-codes 一致性用例通过；若 harden 未合入，本任务组 2 阻塞，只允许先做不碰错误码文件的 1.2-1.5。
 - [ ] 1.2 新增多模态契约模块：新建 `shared/contracts/src/multimodal-input.ts`，按 design D2 实现 content parts 宽松解析、`NormalizedContentPart`/`NormalizedRequest` 类型、MIME/`detail`/原因枚举、限制默认常量与纯函数 `normalizeImageParts(content, limits)`；不 import 任何 `services/` 代码；从 `src/index.ts` 导出。预期：`npm run typecheck --workspace @jupiter/contracts`（或根 `npm run typecheck`）通过。
 - [ ] 1.3 黄金向量测试：新建 `shared/contracts/test/multimodal-input.test.ts`，覆盖字符串 content、text/image_url 交错多图顺序、`{image_url:{url,detail}}` 与字符串 url 两种形态、`input_image`、驼峰 `imageUrl`、`detail` 缺省/非法、data URI 四白名单 MIME、畸形 base64、魔数不符、超数量/单图/总量、远程 URL 在默认 limits 下被拒；每条拒绝断言稳定 reason 且返回 detail 不含输入原文。预期：`npx vitest run test/multimodal-input.test.ts` 全绿。
 - [ ] 1.4 台账 `modality_counts` 扩展：修改 `shared/contracts/src/ledger-event.ts`，按 design D7 增加 optional strict 对象（images + 格式桶 + 大小桶），同步通道一/通道二事件 schema；新增/扩展 `test/ledger-event.test.ts` 黄金向量：带计数事件通过、缺省事件通过、含 `image_base64`/`image_url`/`url` 未知键被 strict 拒绝。预期：`npx vitest run test/ledger-event.test.ts` 通过。

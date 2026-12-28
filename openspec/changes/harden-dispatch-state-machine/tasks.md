@@ -1,6 +1,6 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 > 合并与验证纪律：本 change 与 add-seat-dispatch、add-seat-pool-scheduling 串行合并，建议 add-seat-dispatch 合并后 rebase 实施；迁移编号 apply 时先 `ls services/seat-router/migrations` 复核，撞号续编。本机不起 docker：本地只跑 `npm test`（test/unit）与 fastify inject；真实 Redis/PG 集成与真机演练后移九江（显式提供 `DATABASE_URL`/`REDIS_URL` 后跑 `npm run test:integration`）。
 
@@ -12,7 +12,7 @@
 
 ## 2. 配置项与可靠性指标实现
 
-- [ ] 2.1 在 `services/seat-router/src/config.ts` 按 design D8 增加 13 个环境变量的 zod 解析与默认值（reconcile/pod-heartbeat/lease/renew/sticky/event-retention/prune 各组），并实现跨字段校验：`DISPATCH_LEASE_RENEW_ENABLED=false` 时 `DISPATCH_ROUND_TIMEOUT_MS < DISPATCH_LEASE_TTL_MS` 否则 ConfigError；心跳 TTL 不小于间隔；续期间隔满足 `0 < x < leaseTtl`；保留天数 1-3650、批次 1-1000、周期下限；错误消息只含变量名不含变量值；预期在 `test/unit/config.test.ts` 新增默认值快照、各非法值、续期关闭冲突、续期开启允许长超时四类用例，`npm test` 全绿。
+- [ ] 2.1 在 `services/seat-router/src/config.ts` 按 design D8 增加 13 个环境变量的 zod 解析与默认值（reconcile/pod-heartbeat/lease/renew/sticky/event-retention/prune 各组），并实现跨字段校验：`DISPATCH_LEASE_RENEW_ENABLED=false` 时 `DISPATCH_ROUND_TIMEOUT_MS < DISPATCH_LEASE_TTL_MS` 否则 ConfigError；心跳 TTL 不小于间隔；续期间隔满足 `0 < x < leaseTtl`；保留天数 1-3650、批次 1-10000、周期下限；错误消息只含变量名不含变量值；预期在 `test/unit/config.test.ts` 新增默认值快照、各非法值、续期关闭冲突、续期开启允许长超时四类用例，`npm test` 全绿。
 - [ ] 2.2 新增调度可靠性指标模块（新建 `src/scheduling/reliability-metrics.ts` 或扩展现有 `scheduling-metrics.ts`，apply 时按合并后现状选择），构造时对 6 个指标名逐个过 `metricNameSchema` 并对照 `findMetricDefinition`，校验标签名与注册表一致；`action`/`result`/`trigger` 用 TS 联合类型加运行时白名单双闸（仿 `SchedulingMetrics` 的 reason 处理），越界值抛错不静默；预期新增 `test/unit/reliability-metrics.test.ts`（或并入 scheduling-metrics 单测）覆盖注册成功、标签漂移抛错、越界标签抛错，本地 `npm test` 绿。
 
 ## 3. rate_limited 冷却到期恢复
@@ -58,7 +58,7 @@
 
 ## 9. scheduling_events 索引与保留期清理
 
-- [ ] 9.1 新建迁移：apply 时先 `ls -1 services/seat-router/migrations/ | sort` 复核最大编号（立项日为 `20261224000002_capacity_runtime.js`，计划文件名 `20261224000003_scheduling_event_indexes.js`；若已被占用按当前最大号续编，禁止改动已应用迁移）；迁移 `up` 用 `pgm.createIndex` 在 `seat_control.scheduling_events` 建 `idx_scheduling_events_identity_event`（`identity_id, event_id`）与 `idx_scheduling_events_kind_event`（`kind, event_id`），均 `ifNotExists: true`，沿用仓内只提供 up 的惯例；若实施时表已具生产规模，改用 node-pg-migrate noTransaction 加 `CREATE INDEX CONCURRENTLY` 并在任务记录原因；预期 `test/integration/migrations.test.ts` 在真实 PG（九江或本机 docker）验证迁移成功、`pg_indexes` 能查到两索引且重复执行幂等。
+- [ ] 9.1 新建迁移：apply 时先 `ls -1 services/seat-router/migrations/ | sort` 复核最大编号（立项日为 `20261224000002_capacity_runtime.js`，计划文件名 `20261224000003_scheduling_event_indexes.js`；若已被占用按当前最大号续编，禁止改动已应用迁移）；迁移 `up` 用 `pgm.createIndex` 在 `seat_control.scheduling_events` 建 `idx_scheduling_events_identity_event`（`identity_id, event_id`）与 `idx_scheduling_events_kind_event`（`kind, event_id`），均 `ifNotExists: true`，沿用仓内只提供 up 的惯例；若实施时表已具生产规模，改用 node-pg-migrate noTransaction 加 `CREATE INDEX CONCURRENTLY` 并在任务记录原因；预期 `test/integration/migrations.test.ts` 在真实 PG（BLOCKED-ON-现场，九江）验证迁移成功、`pg_indexes` 能查到两索引且重复执行幂等。
 - [ ] 9.2 在 `src/scheduling/scheduling-event-repository.ts` 新增 `pruneExpiredEvents(input: { cutoff: Date; batchSize: number }): Promise<{ deleted: number; batches: number }>`：以参数化 `DELETE ... WHERE event_id IN (SELECT event_id FROM seat_control.scheduling_events WHERE ts < $1 ORDER BY event_id LIMIT $2)` 分批循环直到本批删除 0 行，返回总行数与批次数；不提供通用 delete/update，append/list 语义不变；预期用 fake QueryRunner 的单元测试断言 SQL 含固定子查询与 LIMIT、cutoff/批次参数传递、循环终止与计数，本地 `npm test` 绿；真实 PG 删行与保留边界用例补入 `test/integration/scheduling-event-repository.test.ts`（构造新旧事件，只删 cutoff 之前，九江运行）。
 - [ ] 9.3 装配事件清理器：随派发栈创建独立 `setInterval` 循环（风格对齐任务 5.2：unref、try/catch、stop 纳入关停序列，不与对账单飞锁共用），按 `SCHEDULING_EVENT_PRUNE_INTERVAL_MS` 周期运行；`SCHEDULING_EVENT_RETENTION_ENABLED=false`（默认）时不创建定时器/不执行 DELETE；开启后 cutoff=`now - SCHEDULING_EVENT_RETENTION_DAYS 天`、batch=`SCHEDULING_EVENT_PRUNE_BATCH_SIZE`，每轮删除行数累加 `jupiter_dispatch_event_prune_total` 并输出含 cutoff/批次数/行数的结构化日志，单轮失败 catch 后下轮重试；预期假定时器 + fake repository 单测覆盖默认关闭零删除、开启分批删除、repository reject 不杀定时器三个场景，本地 `npm test` 绿。
 - [ ] 9.4 真机数据库项（九江）：迁移后用 `EXPLAIN`/`EXPLAIN ANALYZE` 验证 `GET /admin/v1/scheduling/events` 的 identity/kind 过滤分页查询命中两索引之一；在用户确认的维护窗口临时开启保留清理并手工插入超期事件，验证分批删除、保留期内事件不动与指标增长，验证后恢复既定配置；结果与 EXPLAIN 摘要回填验证报告。

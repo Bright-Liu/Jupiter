@@ -8,7 +8,7 @@
 
 ### Requirement: 池节点反亲和分布与主节点排除
 
-seat-agent 多副本工作负载 SHALL 以硬节点反亲和与拓扑分布约束保证同一时刻每个池节点至多运行一个副本。M5.1 副本数 MUST 固定为 2，并经 `requiredDuringScheduling` 的 `podAntiAffinity`（拓扑键 `kubernetes.io/hostname`）与 `topologySpreadConstraints`（maxSkew=1、whenUnsatisfiable=DoNotSchedule）把两个 Pod 分散到 cpu-worker-1 与 cpu-worker-2。节点选择 SHALL 用 nodeAffinity 枚举自带标签 `kubernetes.io/hostname`，MUST NOT 依赖尚未创建的专用池标签；seat-agent Pod MUST NOT 被调度到三个 master 节点。在专用池标签与污点经用户批准前，系统 MUST NOT 自动给 master 或 worker 打标签或污点。
+seat-agent 多副本工作负载 SHALL 以硬节点反亲和与拓扑分布约束保证同一时刻每个池节点至多运行一个副本。M5.1 副本数 MUST 固定为 2，并经 `requiredDuringScheduling` 的 `podAntiAffinity`（拓扑键 `kubernetes.io/hostname`）与 `topologySpreadConstraints`（maxSkew=1、whenUnsatisfiable=DoNotSchedule）把两个 Pod 分散到两个池 worker 节点（M5.1 为 cpu-worker-1/2，具体节点清单以 tasks 与部署 README 为准）。节点选择 SHALL 用 nodeAffinity 枚举自带标签 `kubernetes.io/hostname`，MUST NOT 依赖尚未创建的专用池标签；seat-agent Pod MUST NOT 被调度到 master 节点。在专用池标签与污点经用户批准前，系统 MUST NOT 自动给 master 或 worker 打标签或污点。
 
 #### Scenario: 两副本分散到两个 worker
 
@@ -32,7 +32,7 @@ seat-agent 多副本工作负载 SHALL 以硬节点反亲和与拓扑分布约�
 
 ### Requirement: 跨节点身份唯一属主与亲和路由
 
-系统 SHALL 保证同一 identityId 的回合在任一时刻只被派给一个 seat-agent 执行属主 Pod。调度层 MUST 以 Redis 原子占用槽（`acquireInflightSlot`，跨全部 seat-router 副本全局生效）限制同一身份的在途回合数，并 MUST 把每个回合的 HTTP 请求定向到该身份的执行属主 Pod（稳定 Pod 名与每 Pod 基址解析），MUST NOT 经单一 ClusterIP 在多个 seat-agent 副本间随机分摊。身份执行属主 MUST 记录在身份状态的 `pod` 归属字段，其语义为 seat-agent Pod 名；seat-router 自身的 Downward POD_ID MUST NOT 被写成执行属主。属主无法解析或属主 Pod 不可达时调度 MUST fail closed 返回可重试 503，MUST NOT 改派给其他 seat-agent Pod 造成双活。
+系统 SHALL 保证同一 identityId 的回合在任一时刻只被派给一个 seat-agent 执行属主 Pod。调度层 MUST 以 Redis 原子占用槽（跨全部 seat-router 副本全局生效）限制同一身份的在途回合数，并把每个回合定向到执行属主 Pod 的稳定基址，MUST NOT 经单一 ClusterIP 在多副本间随机分摊。执行属主 MUST 记录在身份状态 `pod` 字段（语义为 seat-agent Pod 名），seat-router 自身 POD_ID MUST NOT 写入该字段。属主解析 SHALL 区分两态：`SEAT_AGENT_OWNER_MAP` 整体未配置=单节点兼容回退，仅限副本数为 1，多副本未配完整映射 MUST NOT 进入多节点模式；映射已配置但身份缺条目或属主不可达=MUST fail closed 返回可重试 503 且不发起 agent 调用，MUST NOT 改派造成双活。
 
 #### Scenario: 跨副本并发抢槽唯一
 
@@ -44,10 +44,15 @@ seat-agent 多副本工作负载 SHALL 以硬节点反亲和与拓扑分布约�
 - **WHEN** 身份 identity-a 的属主解析为 seat-agent-0，一个派发回合占用成功
 - **THEN** HTTP 请求发往 seat-agent-0 的稳定每 Pod 基址，Redis 状态 busy 条目的 `pod` 等于 seat-agent-0，不出现对 seat-agent-1 的回合调用
 
-#### Scenario: 无属主映射时 fail closed
+#### Scenario: 属主映射整体未配置时单节点兼容回退
 
-- **WHEN** 身份未配置属主映射，或属主 Pod 不在就绪端点
-- **THEN** seat-router 返回 503 `model_dispatch_unavailable` 与 Retry-After，不随机选择其他 seat-agent Pod，也不产生跨 Pod 的同一身份双进程
+- **WHEN** `SEAT_AGENT_OWNER_MAP` 整体未配置且 seat-agent 副本数为 1
+- **THEN** 回退单一 `SEAT_AGENT_URL` 与不区分属主的既有单节点行为，已验收派发路径不被破坏；该回退仅限 replicas=1，多副本下映射未配置的组合被部署/启动校验拒绝，不进入多节点模式
+
+#### Scenario: 映射缺条目或属主不可达时 fail closed
+
+- **WHEN** `SEAT_AGENT_OWNER_MAP` 已配置但请求身份缺条目，或属主 Pod 不在就绪端点
+- **THEN** seat-router 返回 503 `model_dispatch_unavailable` 与 Retry-After 且不发起 agent 调用，不随机选择其他 seat-agent Pod，也不产生跨 Pod 的同一身份双进程
 
 #### Scenario: 归属字段语义为执行 Pod
 

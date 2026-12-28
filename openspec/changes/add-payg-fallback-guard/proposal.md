@@ -1,6 +1,6 @@
 # Proposal: add-payg-fallback-guard（官方 API 付费兜底守卫：显式开关、分组授权与预算硬闸）
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。涉及 GCP 账单、API key、预算与真实付费调用的步骤必须由用户本人决策与操作；默认配置 MUST 保持永不产生付费兜底流量。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过（ge-refresh 第 0 组路线裁决、payg 第 6 组真实付费门、multinode 现场验收均未解除）；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -11,7 +11,7 @@
 - 通道一为 assistant-adapter 的 GE streamAssist 坐席 Assistant 日池（按次 query_count 计量），通道二为 seat-router 经 seat-agent 到 agy 坐席 Developer tools 周池（token 计量）。
 - 通道二在池耗尽时由 `services/seat-router/src/routes/chat-dispatch.ts` 把 `SchedulingUnavailableError` 映射为 503 `model_dispatch_unavailable`；上游 429/403 经 DispatchService 故障处置后映射为 502 `model_dispatch_upstream_error`，超时映射为 504 `model_dispatch_timeout`。全部是拒绝，不存在付费切换。
 - 仓库内没有 `generativelanguage.googleapis.com` 或 `aiplatform.googleapis.com` 的 provider 适配器，没有 PAYG 开关、预算计数或预算告警。
-- `web/console/src/pages/alerts/data.ts:31` 的告警原型已列「PAYG 开关：超额按量付费被打开」规则，同文件还有「quotatype 出现按量」规则；`complete-capacity-runtime/proposal.md:31` 把含 PAYG 类在内的 14 条告警规则划归尚为空脚手架的 `add-observability-stack`。本 change 需要产出指标与规则需求与之对接。
+- `web/console/src/pages/alerts/data.ts:31` 的告警原型已列「PAYG 开关：超额按量付费被打开」规则，同文件还有「quotatype 出现按量」规则；`complete-capacity-runtime/proposal.md:31` 把含 PAYG 类在内的 14 条告警规则划归 `add-observability-stack`（该 change 已立项完整四工件，PAYG 开关告警规则已在其 tasks 登记为 blocked 待本 change 指标）。本 change 需要产出指标与规则需求与之对接。
 - 契约侧 `shared/contracts/src/ledger-event.ts` 的台账联合只有 `channel1`/`channel2` 两个判别值，没有 `family`/`fallback` 字段；`shared/contracts/src/error-codes.ts` 没有预算拒绝码；`shared/contracts/src/metrics.ts` 没有 PAYG 指标。任何新增标签与错误码 MUST 先走契约正本、生成工件与黄金向量。
 
 本 change 的目标是在不改变「默认拒绝、绝不静默付费」现状的前提下，提供一套默认关闭、逐 caller 显式授权、独立分组预算、跨副本计数、可即时 kill switch、全链路审计与对账的官方 Gemini API 兜底能力，作为两池之外受控的族一 A 通道。
@@ -37,7 +37,7 @@
 - 不在本 change 实现 GCP Billing Budget Pub/Sub 接收端点（只在 design 给方案、鉴权与任务占位）；不实现 PrometheusRule/Alertmanager 规则文件本身，规则需求交付 `add-observability-stack` 合并。
 - 不做控制台 PAYG 页面与两段式确认 UI：本 change 只交付管理 API 契约、`confirm_enable` 字段与对接说明；页面接线归 `complete-console-operations` 或经用户批准的后续 change，本 change 目录外文件一律不改。
 - 不在本 change 为通道一 assistant-adapter 内置官方 provider；通道一保持自身 fail-closed，若未来需要通道一兜底，须让其流量经 seat-router 守卫或另立 change 复用契约。
-- 不在立项批准前执行 apply、创建 worktree/分支、修改 services/web/deploy 真实代码、操作 GCP/集群/凭据；本阶段只产出 openspec 四工件。
+- 立项评审通过（2026-12-28，见本目录 review-notes.md）放行的是契约与代码实施（真实外部调用一律 mock）；第 6 组真机与任何真实付费调用仍 BLOCKED-ON-USER，操作 GCP/集群/凭据一律由用户本人执行。
 
 ## Capabilities
 
@@ -49,7 +49,7 @@
 
 - 主要代码（apply 批准后）：新增 `services/seat-router/src/payg/`（config、provider 端口、gemini-dev/vertex 适配器、canonical 翻译与 SSE、policy/settings 仓库、budget-store Lua、fallback-orchestrator、admin payg-routes、payg-metrics）；修改 `services/seat-router/src/routes/chat-dispatch.ts`（失败分支接编排器，成功兜底经同一 sink 回程）、`server.ts`（装配与关停）、`config.ts`（PAYG_* 环境变量）、`errors.ts`（新错误码）、`observability/metrics.ts` 与 `observability/redact.ts`、`callers/validation.ts`+`caller-repository.ts`+`callers/service.ts`（三字段与审计快照）、`admin/routes.ts` 或新 `admin/payg-routes.ts`、`db/migrate.ts` 扫描的新迁移 `migrations/<时间戳>_payg_fallback.js`；`package.json` 增加 `@jupiter/ledger-client` workspace 依赖。
 - 契约正本：`shared/contracts/src/error-codes.ts`、`src/metrics.ts`、`src/ledger-event.ts`、`src/index.ts`、`openapi/admin-api.yaml`、`data/*.json`、`schemas/*.json`、`fixtures/vectors/*` 与 `scripts/generate-artifacts.ts`（如需新 schema 工件）；`shared/ledger-client/src/events.ts` 的 channel 联合同步扩展。契约变更 MUST 跑 `npm run gen:artifacts` 与全部契约测试。
-- 测试现状注意：`shared/contracts/test/error-codes.test.ts` 在当前检出上并非全绿——`add-seat-dispatch` 已把 `model_dispatch_unavailable`/`model_dispatch_upstream_error`/`model_dispatch_timeout` 写入 seat-router `errors.ts`，但契约目录尚未登记，精确集合断言失败 2 项。apply 本 change 时 MUST 先按 rebase 后现状对齐：若 add-seat-dispatch 已补齐则只加 `payg_budget_exceeded`；若仍失配，本 change 的契约任务一并把三个已实现码登记为非 draft（HTTP 与 retry 语义以 `errors.ts` 为准），draft 预留码（`daily_quota_exhausted` 等）保持不动，并在验证报告记录。
+- 测试现状（2026-12-28 核实）：master f5d7022 已把 `model_dispatch_unavailable`/`model_dispatch_upstream_error`/`model_dispatch_timeout` 三个码登记进 `shared/contracts` 契约目录，`shared/contracts/test/error-codes.test.ts` 7 个用例全绿，不存在「实现与目录失配」前提。apply 本 change 时只需新增 `payg_budget_exceeded` 并走三处锁步（contracts 正本、seat-router `errors.ts`、生成工件）；draft 预留码（`daily_quota_exhausted` 等）保持不动。
 - 部署：`deploy/k8s/seat-router.yaml` 增量（ConfigMap 的 `PAYG_FALLBACK_ENABLED` 默认 `"false"`、provider/project/location/阈值；Secret 的 `GEMINI_API_KEY`/`VERTEX_SA_JSON` 占位与 env 引用；如需出口代理则补 `HTTPS_PROXY`/`NO_PROXY`/`NODE_USE_ENV_PROXY`，与 assistant-adapter.yaml 同款）；`deploy/k8s/README.md` 替换清单与 `docs/auth-and-billing.md` runbook。
-- 并行 change 边界：与 `complete-ledger-pipeline` 潜在冲突于 `shared/contracts/src/ledger-event.ts`、`shared/ledger-client` 与台账写入装配，MUST 串行合并并以重新生成产物为准；指标规则与 `add-observability-stack`（目录当前仅 `.openspec.yaml`，14 条规则为其规划内容）对接；出口域名与 `harden-egress-network` 的 NetworkPolicy 矩阵合并；控制台 UI 与 `complete-console-operations` 协调。本 change 不修改上述 change 目录。
+- 并行 change 边界：与 `complete-ledger-pipeline` 潜在冲突于 `shared/contracts/src/ledger-event.ts`、`shared/ledger-client` 与台账写入装配，MUST 串行合并并以重新生成产物为准；指标规则与 `add-observability-stack` 对接（该 change 已立项完整四工件，PAYG 开关告警规则 `JupiterPaygFallbackEnabled` 已在其 tasks 登记为 blocked-by 本 change，预算与 kill 告警需求待本 change 交付 PromQL 后按其 blocked 规则流程并入）；出口域名与 `harden-egress-network` 的 NetworkPolicy 矩阵合并；控制台 UI 与 `complete-console-operations` 协调。本 change 不修改上述 change 目录。
 - 计费与用户门：默认配置永不产生付费流量。真实 GCP 项目开通 Gemini/Vertex API、创建 API key 或服务账号、设定预算金额与告警邮箱、把真值写入集群 Secret、以及任何真实付费冒烟调用，全部 BLOCKED-ON-USER，由用户本人决策与操作；tasks 第 6 组逐项列出门禁与书面确认要求。

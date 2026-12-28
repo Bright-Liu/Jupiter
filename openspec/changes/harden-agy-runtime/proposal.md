@@ -1,6 +1,6 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -17,7 +17,7 @@
 - #17 模型目录缓存按身份隔离：`src/server.ts` 中 `new AgyModelCatalog({ cacheDir: undefined })` 改为从 `AGY_SHELL_IDENTITY_ROOT` 派生每身份缓存目录（`<identityRoot>/cache/model-catalog/`），消除多身份共享 `~/.dsh/cache/dsh-agy-native-catalog.json`。
 - #18 健康熔断语义：`/healthz` 的 `ok` 改为反映 `ChannelBreaker` 冻结/冷却状态（HTTP 仍 200），保留 breaker 快照；seat-agent 侧消费见 B 组。
 - #19 JSON-RPC 写入容错：`src/vendor/acp-client.ts` 四个 `#writeJsonRpc` 调用点（取消、权限响应、未支持方法响应、请求帧）统一在写入边界捕获异常并归类为传输失败，复用既有 fatal-close 与 pending reject，不击穿进程。
-- #20 图像输入：`src/openai-translate.ts` 把 user 消息的 `image_url`（https 与白名单 data URI）翻译为 vendor 图像块；不支持的 MIME/URL 返回 400 与新错误码 `image_input_unsupported`，错误码经 shared/contracts 扩展登记并同步 seat-router 一致性测试。
+- #20 图像输入：`src/openai-translate.ts` 把 user 消息的 `image_url`（仅白名单 data URI；远程 http(s) URL 一律返回 400 并注明抓取与 SSRF 防护归 add-multimodal-image-input）翻译为 vendor 图像块；不支持的 MIME/非法 data URI 返回 400 与新错误码 `image_input_unsupported`，错误码经 shared/contracts 扩展登记并同步 seat-router 一致性测试。
 - #21 工具结果防注入：`src/vendor/session-sync.ts` 工具结果回灌（`<tool_result id=...>`）补属性转义与正文分隔/转义，使工具输出无法伪造闭合标签或 harness 指令。
 - #22 挂起工具回合独立 TTL：`src/vendor/worker-pool.ts` + `mcp-bridge.ts` 为等待工具续接的挂起回合增加独立 TTL（`AGY_SHELL_TOOL_PENDING_TTL_MS`，缺省 600000ms），到期取消挂起调用与 ACP prompt、释放槽位并计 `jupiter_agy_mcp_timeouts_total`。
 - #23 人设清洗作用域回归：复核 `cleanSystemPromptText` 仅作用于 `trajectory-db.ts` 回放拼接与 `session-sync.ts` 增量拼接的内部副本；现状不篡改租户原始 system，任务以回归测试固定该作用域。

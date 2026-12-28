@@ -1,6 +1,6 @@
 # Design
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Context
 
@@ -218,7 +218,7 @@ config 行为 null 时 `active_target/threshold` 为 null、计数仍真实返�
 - `drain_conflict`（409）是管理面专属带外码，**不加入** `shared/contracts/src/error-codes.ts` 的 `ERROR_CODE_CATALOG`：该目录的非 draft 条目与 seat-router 平台错误注册表/准入错误码一致性测试绑定，管理码按 `admin-api.yaml` 头部既定先例留在 OpenAPI 层。
 - 新增 `shared/contracts/openapi/capacity-api.yaml`（不把容量路径塞进 admin-api.yaml：现有 `admin-api-routes.test.ts` 的路由源只解析 `admin/routes.ts`，塞入 capacity 路径会触发双向不一致；扩展源文件列表又会牵出尚未文档化的 `scheduling-routes.ts`）。新文件镜像 admin-api.yaml 纪律：鉴权、关联 ID、错误响应说明、`x-error-codes`、`x-allowed-roles`、snake_case 响应 DTO。覆盖八端点：GET `/capacity`、GET `/capacity/recommendations`、PATCH `/capacity/config`、POST `/capacity/drain`、GET `/capacity/drain`、POST `/capacity/drain/{drainId}/cancel`、GET `/capacity/events`、POST `/capacity/pod-scale-events`。
 - 新增 `shared/contracts/test/capacity-api-routes.test.ts`（或在现有测试文件内增加独立 describe 与源/规格对）：文本解析 `capacity-routes.ts` 的 `/admin/` 注册与 YAML 双向比对；错误码集合与 `code: '...'` 字面量（含 `drain_conflict`、`drain_not_found`、`identity_not_found`、`invalid_capacity_params`、`invalid_capacity_query`、`admin_unauthorized`、`admin_forbidden`、`invalid_request_body`、`internal_error`）双向比对。
-- 指标契约：`shared/contracts/src/metrics.ts` 的 `METRIC_CATALOG` 追加 `jupiter_drain_excluded_total`（type counter、labels `[]`、description 写明「DrainExclusionSelector 每次 select 移除的排空候选数累计」、source `complete-capacity-runtime #32`），随后在 `shared/contracts` 跑 `pnpm gen:artifacts` 重新生成 `data/` 与 `schemas/` 工件，并跑 `pnpm test`（含工件漂移与 metricNameSchema 用例）。
+- 指标契约：`shared/contracts/src/metrics.ts` 的 `METRIC_CATALOG` 追加 `jupiter_drain_excluded_total`（type counter、labels `[]`、description 写明「DrainExclusionSelector 每次 select 移除的排空候选数累计」、source `complete-capacity-runtime #32`），随后在 `shared/contracts` 跑 `npm run gen:artifacts` 重新生成 `data/` 与 `schemas/` 工件，并跑 `npm test`（含工件漂移与 metricNameSchema 用例）。
 
 ### D8 控制台边界与 complete-console-operations 接口核对
 
@@ -234,8 +234,9 @@ add-seat-dispatch 与本 change 串行修改同一装配段：`server.ts` 的 `a
 
 1. 等 add-seat-dispatch 代码合入 master（其九江真机任务 4-5 可与本 change 文档/单测并行，但合入以代码评审通过为准）。
 2. 本 change 按全局 worktree 纪律建 `.worktrees/complete-capacity-runtime` 与同名分支，rebase 到最新 master。
-3. 解冲突后重跑 services/seat-router `npx vitest run`、`node_modules/.bin/tsc --noEmit`、shared/contracts `pnpm test`、两个 `openspec validate --strict`。
-4. 合并回 master、清理 worktree 与分支的步骤按用户全局 AGENTS.md 收尾纪律执行；立项闸门未解除前不得执行其中任何写操作。
+3. 解冲突后重跑 services/seat-router `npx vitest run`、`node_modules/.bin/tsc --noEmit`、shared/contracts `npm test`、两个 `openspec validate --strict`。
+4. 合并回 master、清理 worktree 与分支的步骤按用户全局 AGENTS.md 收尾纪律执行，绝不 git push。
+5. 与 `harden-dispatch-state-machine` 互相串行：harden 先合并、本 change 在其合入 master 后 rebase 再合；`shared/contracts` 契约注册表（`METRIC_CATALOG` 等）同名条目以先合者为准。
 
 ## Risks / Trade-offs
 
@@ -260,7 +261,7 @@ add-seat-dispatch 与本 change 串行修改同一装配段：`server.ts` 的 `a
 ## Test Plan
 
 - 单元（本地必跑，services/seat-router）：配置锁 SQL/交错、排空去重与 cancel 状态机（fake tx 扩展现有 `capacity-drain.test.ts` 或新文件）、DrainExclusionSelector 注入 provider/sink、DispatchService draining 粘滞不重绑定、reporter 周期/stop/容错、`/metrics` 文本断言、两个新 config 变量、turnover 评估与 warning、slot 守卫与投影。
-- 契约（shared/contracts）：`pnpm test` 与 `pnpm gen:artifacts` 后无漂移；新 OpenAPI 双向一致性。
+- 契约（shared/contracts）：`npm test` 与 `npm run gen:artifacts` 后无漂移；新 OpenAPI 双向一致性。
 - 集成（DEFERRED 九江）：并发 PATCH、重复 drain 409 + 索引兜底、cancel 全流程与事件审计、迁移 CHECK/索引/去重、`/metrics` 容量序列、turnover/slot 端点字段。
 - OpenSpec：`npx openspec validate complete-capacity-runtime --strict`；若执行 D6.1 修订，再跑 `npx openspec validate add-capacity-control --strict`。不使用 `--all`。
 

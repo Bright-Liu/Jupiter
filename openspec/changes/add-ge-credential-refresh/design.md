@@ -1,6 +1,6 @@
 # Design
 
-> 立项闸门同样适用于本文件：以下是待批准的设计草案，不是实施指令。路线未由用户书面拍板前，不得按本设计改代码、建 worktree 或操作集群。
+> ✅ 立项评审已通过（2026-12-28，见本目录 review-notes.md）：本文件为经评审的设计，实施会话可据此建 worktree 推进；路线裁决等 BLOCKED-ON-USER 硬门不变，真实凭据操作仍只由用户执行。
 
 ## Context
 
@@ -62,7 +62,7 @@
 
 形态：从 agy 二进制 strings 提取 `884354919052-…` 客户端 ID 与 GOCSPX 密钥并配对，从钥匙串条目 `gemini` / `antigravity-unified` 或兜底文件取 agy refresh_token，在 adapter 内复刻刷新与授权流。
 
-合规：明确排除。Virgo §3.5 与调研结论篇把复刻该消费者 OAuth 流（取用硬编码客户端凭据、模拟客户端指纹）归为条款禁止项一「令牌外用」，编号 T5；生产设计篇明确不吸收这类实现；§3.1 指出该客户端凭据不属于任何账号，吊销它会让所有复刻第三方项目一起失效，是族级风险。本 change 的规格「路线合规门」要求：未出现用户书面承担合规风险、且 Virgo T5 裁决被正式更新的记录前，系统 MUST NOT 提供该路线的代码、提取脚本、部署模板或实测任务；立项闸门也明令严禁提取/使用 agy refresh_token 或二进制内 client_secret 做实测。
+合规：明确排除。Virgo §3.5 与调研结论篇把复刻该消费者 OAuth 流（取用硬编码客户端凭据、模拟客户端指纹）归为条款禁止项一「令牌外用」，编号 T5；生产设计篇明确不吸收这类实现；§3.1 指出该客户端凭据不属于任何账号，吊销它会让所有复刻第三方项目一起失效，是族级风险。本 change 的规格「路线合规门」要求：未出现用户书面承担合规风险、且 Virgo T5 裁决被正式更新的记录前，系统 MUST NOT 提供该路线的代码、提取脚本、部署模板或实测任务；本 change 评审纪律同样明令严禁提取/使用 agy refresh_token 或二进制内 client_secret 做实测。
 
 成本与风险：表面材料现成、起步最快；实际风险最高，包括合规禁止、客户端指纹/UA 与 scope 变化（agy 令牌 scope 不含 `auth/aicode`，配对需真实试错）、客户端轮换或吊销的族级失效、agy 自升级（五天三版的历史）带来的不可预告变更。
 
@@ -143,6 +143,7 @@ RBAC（仅轮换回写启用时需要）：新增 Namespaced ServiceAccount `ass
 
 - 进程内：`refreshInFlight: Promise<TokenSet> | null`，所有并发 `getBearerToken` 共享同一 Promise；成功/失败后清空，失败按退避窗口拒绝过早重试。
 - 跨副本：adapter 已有 Redis（准入限流）。轮换场景下两副本若并用同一 refresh_token，Google 可能轮换使旧值失效，造成互踩 `invalid_grant`。刷新前用 `SET jupiter:ge-oauth:refresh-lock <random-owner> NX PX <ttl>` 取锁；锁值是随机 owner 标识，不含任何令牌；刷新加回写完成后用 Lua 比较 owner 释放。未取锁的副本不直接刷新，短暂等待（例如 2 秒轮询，上限到 TTL）后重读 Secret 卷/文件缓存；若仍无新 access token，则允许以只读刷新（不回写）或在锁超时后接管。
+- 互斥保证的边界（与 spec 场景「两副本并发轮换互斥」同一口径）：锁的可测不变量是「非持锁副本 MUST NOT 与持锁副本并发用同一 refresh_token 刷新」；持锁副本回写前崩溃的兜底（锁超时接管、只读刷新、`invalid_grant` 失效态告警与 runbook）不属本互斥场景保证，由 D5 回写失败语义与 D6 降级路径承接。
 - 不把 access token 或 refresh_token 写入 Redis：Redis 只存短期互斥锁，遵守 ADR-007「数据库不存 OAuth 明文/refresh token」红线的精神（Redis 是持久化/可审计的数据存储，不存令牌值）。
 - 若部署确认单副本或客户端不轮换，跨副本锁可由配置关闭；v1 模板为 2 副本，默认启用。
 
@@ -209,7 +210,7 @@ Google 对部分客户端类型/策略会在刷新响应中返回新的 `refresh
 - `jupiter_ge_credential_refresh_consecutive_failures`（gauge，无敏感标签）。
 - `jupiter_ge_credential_state`（gauge，标签 `state` 取 D2 状态枚举名）。
 
-审计事件 schema 放 `shared/contracts/src/` 新模块（如 `credential-lifecycle-event.ts`）并从 `index.ts` 导出；zod schema 拒绝令牌形态字段（复用/扩充禁存字段测试）。告警规则（连续失败阈值、`invalid_grant` 立即告警、到期 gauge 异常）归 add-observability-stack 的 14 条规则体系；该 change 目录当前仅有 `.openspec.yaml` 占位，本 change 先在 contracts 与 adapter 交付原始指标/事件，并在 tasks 4.3 登记向其移交规则草案的任务，不替它写规则文件。
+审计事件 schema 放 `shared/contracts/src/` 新模块（如 `credential-lifecycle-event.ts`）并从 `index.ts` 导出；zod schema 拒绝令牌形态字段（复用/扩充禁存字段测试）。告警规则（连续失败阈值、`invalid_grant` 立即告警、到期 gauge 异常）归 add-observability-stack 的规则体系（该 change 已立项完整四工件，`JupiterGeTokenRefreshFailing` 已在其 tasks 3.16 登记为 blocked-by 本 change）；本 change 先在 contracts 与 adapter 交付原始指标/事件，并在 tasks 4.3 登记向其移交规则草案的任务，不替它写规则文件。
 
 ## Risks / Trade-offs
 
@@ -240,5 +241,5 @@ Google 对部分客户端类型/策略会在刷新响应中返回新的 `refresh
 - 路线 A 的 OAuth client 类型选 Installed（loopback/PKCE）还是 Web（需重定向 URI 与服务端回调）：倾向 Installed 加本机一次性授权，实施组 0 根据用户 GCP 项目与组织策略确认。
 - 路线 A consent screen 发布状态（Internal / External Testing / Production）与 refresh_token 有效期：组 0 以 Google 官方当前文档取证，Testing 模式 7 天有效期的说法需复核后写入 README。
 - 所选客户端是否实际轮换 refresh_token：组 5 真机观察后决定 D5 回写与 `refresh_token_previous` 策略是否默认启用。
-- 告警规则落地节奏：依赖 add-observability-stack 从占位目录进入实施；在此之前 adapter 侧指标与日志先就位，告警可先用现有集群告警手段临时承接（由用户/运维决定，不属本 change 实施动作）。
+- 告警规则落地节奏：依赖 add-observability-stack 实施落地（已立项完整四工件，GE 凭据告警已在其 tasks 登记 blocked）；在此之前 adapter 侧指标与日志先就位，告警可先用现有集群告警手段临时承接（由用户/运维决定，不属本 change 实施动作）。
 - 凭据登记是否需要控制面数据库表：v1 用 Secret 标签/注解加 README 清单；多身份池化立项时再决定表结构，且仍只存身份 ID 与卷引用。

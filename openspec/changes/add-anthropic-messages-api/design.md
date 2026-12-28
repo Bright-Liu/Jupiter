@@ -51,7 +51,7 @@ canonical messages 定义为与 chat completions 相同的 OpenAI 形状：`{rol
 
 | Anthropic 请求字段 | 一期处理 | canonical/派发去向 |
 |---|---|---|
-| `model` | 必须是非空字符串，缺失在准入后由处理器 400 | `DispatchRoundRequest.model`，并用于会话指纹 |
+| `model` | 缺失或非字符串由准入层 `modelAuthGuard` 直接 403 `model_not_allowed`（`shared/admission/src/admission/pipeline.ts:89-91`，fail closed），Anthropic 面按 D8 映射表转 `permission_error`；处理器仅留防御断言，不承诺 400 分支 | `DispatchRoundRequest.model`，并用于会话指纹 |
 | `messages[].role` | 仅接受 user/assistant；其他 role 若出现按 400 `invalid_request` 拒绝 | 同名 role |
 | `messages[].content` 字符串 | 原样 | `content` |
 | content 块 `text` | 取 `text`；同消息多块按序以 `\n` 拼接 | `content` |
@@ -71,7 +71,7 @@ canonical messages 定义为与 chat completions 相同的 OpenAI 形状：`{rol
 | `tools`/`tool_choice` | 一期显式忽略（不报错、不转发；dispatch 白名单本就丢弃未知字段），与 D5 历史降级配套 | 丢弃 |
 | 其他未知字段 | 前向兼容：忽略，不返回 400 | 丢弃 |
 
-守卫顺序与 chat 一致：Fastify 先解析 body，preHandler 跑完整准入，处理器内再做 `messages` 非空数组、`model`、`max_tokens`、版本与块类型校验。因此坏 body 不会绕过鉴权，且 400 与 chat 路径一样消耗 RPM 计数（同一准入语义，不特殊处理）。
+守卫顺序与 chat 一致：Fastify 先解析 body，preHandler 跑完整准入（`model` 缺失/非字符串在准入层即 403 `model_not_allowed`），处理器内再做 `messages` 非空数组、`max_tokens`、版本与块类型校验，并仅对 `model` 留防御断言。因此坏 body 不会绕过鉴权，且 400 与 chat 路径一样消耗 RPM 计数（同一准入语义，不特殊处理）。
 
 ### D4 `anthropic-version` 裁决
 
@@ -176,6 +176,7 @@ canonical messages 定义为与 chat completions 相同的 OpenAI 形状：`{rol
 
 - 上游字节可能在任意位置分包。用 `TextDecoder({stream:true})` 解码，按 `\n\n` 切分 SSE 事件，保留最后一个不完整段到下次 `write`；每个事件解析 `data:` 行，`[DONE]` 为终止哨兵（若 finish 帧已处理则幂等忽略）。
 - OpenAI chunk 映射：`delta.content` 走文本；`delta.reasoning_content` 一期丢弃（不发 thinking 块，仅计数）；`delta.tool_calls` 丢弃结构化字段（D5）；`usage` 对象缓存到终帧；帧内 `error` 对象按错误分类走 ERROR 路径。
+- 零文本增量终态：上游回合以 2xx 正常终态收敛（finish 帧/[DONE]/sink.end）而状态机仍处 INIT（整个流零 text delta）时，不得静默结束或让客户端挂到超时；此时响应头尚未写出（懒启动），sink 先完成 hijack 与响应头写出，再按最小合法序列补发 message_start→ping→content_block_start→content_block_stop→message_delta→message_stop（空文本回合，content_block_delta 零个）后正常结束。
 - 写客户端一律经 `writableEnded`/`destroyed` 防护；取消/超时截断与 `ReplyContentSink` 同法。
 - 响应帧线格式固定为 `event: <name>\ndata: <JSON 单行>\n\n`，JSON 键顺序按本文示例，快照测试逐字节固定（空白差异也会被捕获）。
 
@@ -232,7 +233,7 @@ Anthropic 作用域错误处理器渲染：
 2. 双头归一：仅 x-api-key、仅 Bearer、双头 precedence、无头、空头五类。
 3. 版本头：缺失回退、正确版本、不支持版本 400、beta 容忍。
 4. 非流式 inject：200 信封键集合、`msg_` 前缀、stop_reason 三分支、usage 完整/缺字段/无 usage 三例。
-5. 流式 inject：解析 SSE 帧并断言事件名序列严格等于 `[message_start, ping, content_block_start, content_block_delta×N, content_block_stop, message_delta, message_stop]`；每帧 data 的 `type` 与事件名一致；夹具覆盖跨字节分包、usage 帧、上游 error 帧、`[DONE]` 重复。
+5. 流式 inject：解析 SSE 帧并断言事件名序列严格等于 `[message_start, ping, content_block_start, content_block_delta×N, content_block_stop, message_delta, message_stop]`；每帧 data 的 `type` 与事件名一致；夹具覆盖跨字节分包、usage 帧、上游 error 帧、`[DONE]` 重复、空文本回合（上游正常结束但零 text delta，按 D7 最小合法序列闭合）。
 6. 错误映射表驱动快照：D8 表每个内部码一例，断言 HTTP 状态、Anthropic type、Retry-After、响应体无 `code`/堆栈、三头存在。
 7. 准入与租约：用既有 admission 测试桩参数化打到 `/v1/messages`，断言 401/403/429 与 chat 同口径；并发租约终态释放复用现有 concurrency 测试。
 8. 取消：FakeSeatAgent pending 脚本 + inject 中断，断言 signal abort、cancelled 收尾、租约释放、粘滞不变。

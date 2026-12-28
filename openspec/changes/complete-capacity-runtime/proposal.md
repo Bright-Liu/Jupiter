@@ -1,6 +1,6 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -47,7 +47,7 @@ add-capacity-control 已合并 manual 组 1-3+5（master `2b8c7cb` 及后续）�
   - 新迁移 `migrations/20261228000001_capacity_drain_cancel.js`（仅 up，续接 `20261224000002` 编号）。
   - 测试：`test/unit/` 新增配置锁、取消/去重、选择器接线、指标上报、turnover 用例；`test/integration/capacity-admin-api.test.ts` 与 `capacity-repositories.test.ts` 补用例（真机执行）。
   - `shared/contracts/`：`src/metrics.ts` 目录增补、`data/` 与 `schemas/` 重新生成、新增 `openapi/capacity-api.yaml` 与一致性测试扩展。
-- 合并顺序：与 add-seat-dispatch 串行。两者都改 `src/server.ts` 的 `assembleDispatchStack`（add-seat-dispatch tasks 1-3 已勾选但真机验收未完成，装配段可能仍有修订），并可能同时触碰 `dispatch-service.ts` 与 `observability/metrics.ts`。本 change 的 apply 分支 MUST 在 add-seat-dispatch 代码合入最新 master 后 rebase，冲突解决后重跑单测、typecheck 与两个 `openspec validate --strict`。
+- 合并顺序：与 add-seat-dispatch 串行。两者都改 `src/server.ts` 的 `assembleDispatchStack`（add-seat-dispatch tasks 1-3 已勾选但真机验收未完成，装配段可能仍有修订），并可能同时触碰 `dispatch-service.ts` 与 `observability/metrics.ts`。本 change 的 apply 分支 MUST 在 add-seat-dispatch 代码合入最新 master 后 rebase，冲突解决后重跑单测、typecheck 与两个 `openspec validate --strict`。与 `harden-dispatch-state-machine` 互相串行：harden 先合、本 change rebase 后合；`shared/contracts` 契约注册表（`METRIC_CATALOG` 等）同名条目以先合者为准。
 - 数据库：需要一次前向迁移（CHECK 约束替换 + partial unique index + 存量重复 active 行的确定性收尾）；迁移在九江真机执行，本地不启容器。
 - 控制台：本 change 零 web 改动；complete-console-operations 的容量页任务依赖本 change 的八端点与 `data_quality` 字段稳定。
-- 闸门：本 proposal/design/tasks/spec 均为草案，用户明确批准前不得进入 apply。
+- 闸门：立项评审已通过（2026-12-28，结论见 review-notes.md），实施放行；BLOCKED-ON-USER/现场/E4/E7/E8 与真实凭据项仍是硬门。

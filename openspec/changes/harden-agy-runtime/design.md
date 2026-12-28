@@ -74,7 +74,7 @@
 
 ### D8. #20 错误码走 contracts 转正，接受 seat-router 小同步
 
-- 现状 contracts 可用码只有 platform 组 11 个，channel2 三个码均为 draft 且服务不得使用；agy-shell 现有 `invalid_request`、`round_timeout` 等是服务本地码，未进 contracts。
+- 现状 contracts 非 draft 共 13 个（含 channel2 三个 model_dispatch 派发码，master f5d7022 登记）；agy-shell 现有 `invalid_request`、`round_timeout` 等是服务本地码，未进 contracts。
 - 本 change 按任务指示走契约扩展：`error-codes.ts` 新增 `image_input_unsupported`（400 / retry none / channel2 / draft:false）。`error-codes.test.ts` 强制非 draft 集合与 `services/seat-router/src/errors.ts` 的 `AppErrorCode` 联合 + `STATUS_BY_CODE` 完全一致，因此同一 apply 必须在 seat-router errors.ts 联合类型与状态表补该码（400），RETRYABLE_CODES 不动。seat-router 不产生该码，仅是契约一致性镜像；这是测试设计的既有纪律，不是跨服务功能改动。
 - 若评审不希望本 change 触碰 seat-router，则退路是把错误码留在 agy-shell 本地码（如 `image_input_unsupported` 作为本地 OpenAI error code，不进 contracts），并在 proposal/spec 降级该要求；当前草案按「缺码走契约扩展」的任务指示取前者。
 

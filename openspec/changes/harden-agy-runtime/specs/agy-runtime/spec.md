@@ -44,17 +44,17 @@ agy-shell vendor ACP 客户端的全部 JSON-RPC 写调用（会话取消通知�
 
 ### Requirement: 图像输入翻译与明确拒绝
 
-agy-shell OpenAI 翻译层 SHALL 把 user 消息内容块中的 `image_url` 映射为 vendor 支持的图像输入块，覆盖 http(s) URL 与 data URI 中白名单图片 MIME（至少 image/png、image/jpeg、image/webp、image/gif）。缺失 URL、非字符串 URL、不支持的 MIME 或无法解码的 data URI MUST 返回 HTTP 400 与稳定错误码 `image_input_unsupported`；该错误码 SHALL 经 shared/contracts 错误码目录扩展登记为可用码并保持错误码一致性测试通过。图片 MUST NOT 被静默丢弃后按纯文本回合返回成功。
+agy-shell OpenAI 翻译层 SHALL 只接受 `data:` URI 形态的 `image_url`（白名单 MIME：image/png、image/jpeg、image/webp、image/gif，base64 数据），映射为 vendor 基于 base64 的图像输入块（与 vendor `AcpPromptPart` image 块语义对齐）。远程 http(s) URL 一律返回 HTTP 400 与稳定错误码 `image_input_unsupported`，message 注明远程 URL 抓取与 SSRF 防护由 add-multimodal-image-input 后续承接；缺失 URL、非白名单 MIME 或无法解码的 data URI 同样返回该 400。该错误码 SHALL 经 shared/contracts 登记为可用码并保持一致性测试通过。图片 MUST NOT 被静默丢弃后按纯文本回合返回成功。
 
-#### Scenario: image_url 翻译为图像块
+#### Scenario: data URI 图像翻译为图像块
 
-- **WHEN** 请求的 user 消息含合法 `image_url`（https 或白名单 data URI）
-- **THEN** 翻译后的内部消息含对应图像块，回合正常进入 ACP 流程且不返回 400
+- **WHEN** 请求的 user 消息含合法 `image_url`（`data:image/png;base64,…` 等白名单 MIME）
+- **THEN** 翻译后的内部消息含对应 base64 图像块，回合正常进入 ACP 流程且不返回 400
 
-#### Scenario: 不支持的图像类型被拒绝
+#### Scenario: 远程 URL 与非法输入被拒绝
 
-- **WHEN** 图像块指向不支持的 MIME、非法 data URI 或非 http(s) 协议
-- **THEN** agy-shell 返回 HTTP 400 与 `image_input_unsupported` 错误码及一句话原因，不发起 ACP 回合，不静默丢弃
+- **WHEN** 图像块为远程 http(s) URL，或缺失 URL、MIME 不在白名单、data URI 无法解码
+- **THEN** agy-shell 返回 HTTP 400 与 `image_input_unsupported` 错误码（远程 URL 的 message 注明抓取与 SSRF 防护归 add-multimodal-image-input），不发起 ACP 回合，不静默丢弃
 
 ### Requirement: 工具结果回灌分隔与转义
 

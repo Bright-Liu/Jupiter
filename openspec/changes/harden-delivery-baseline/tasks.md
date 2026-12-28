@@ -1,6 +1,6 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/真机 apply 与用户凭证项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 > 执行约定（用户批准 apply 后生效）：按全局 worktree 纪律建 `.worktrees/harden-delivery-baseline` 与分支 `harden-delivery-baseline`，全程在 worktree 内小步提交。本地验证：仓库根 `bash scripts/verify-all.sh`、根 `npm run lint`、`npx openspec validate harden-delivery-baseline --strict`（不用 `--all`）；seat-router 目录 `npx vitest run` 与 `node_modules/.bin/tsc --noEmit`。镜像构建/推送、`docker buildx imagetools inspect` 联网取 digest、`kubectl apply --dry-run=server` 与集群 apply 均为批准后的实施/真机项，未执行不得勾选或标注为已验证。C5 补测必须在 add-seat-dispatch 与 complete-capacity-runtime 合入 master 后 rebase 再做。
 

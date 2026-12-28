@@ -1,8 +1,8 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
-> 实施纪律：本 change 与 add-anthropic-messages-api 同占 `services/seat-router/` 且可能同改 `shared/admission/`，MUST 串行合并，开工前先确认对方状态。本地验证只跑 vitest 单测与 fastify inject fake 集成；真实链路验收 BLOCKED-ON add-seat-dispatch 九江现场轮（其 tasks 4.2-4.5 未完成）与用户烧额度确认。
+> 实施纪律：本 change 与 add-anthropic-messages-api 同占 `services/seat-router/`，MUST 串行合并（messages 先合、本 change rebase 后合），开工前先确认对方状态。本地验证只跑 vitest 单测与 fastify inject fake 集成；真实链路验收 BLOCKED-ON add-seat-dispatch 5.2 通过（New API 渠道「璇坐席」真机绿）与用户烧额度确认。
 
 ## 1. 请求归一化与契约
 
@@ -31,7 +31,7 @@
 ## 4. 准入/错误/取消
 
 - [ ] 4.1 准入复用钉测：`/v1/responses` 以 `{ preHandler: deps.admission }` 挂载同一 `createAdmissionHook`；集成测试覆盖无 Bearer→401 `caller_api_key_required`、坏 key→401 `caller_api_key_invalid`、未授权模型→403 `model_not_allowed`、RPM→429 `caller_rpm_limit_exceeded`+`Retry-After`、并发→429 `caller_concurrency_limit_exceeded`；所有拒绝断言 `dispatchRound` 零调用且错误信封为 `{error:{message,type,code,param,request_id}}`。
-- [ ] 4.2 错误信封增量（推荐方案，design D9）：`shared/admission/src/errors.ts` 的 `AppErrorInit`/`AppError` 增可选 `param`；`error-handler.ts` 信封输出 `param`（无值为 null），默认 type 推导细化为 401 `authentication_error`、429 `rate_limit_error`、其余 4xx `invalid_request_error`、5xx `service_error`；显式 `type` 仍优先。预期 shared/admission 单测与 `sync-with-seat-router` 钉测更新通过；若评审选路由级退路，则在 `routes/responses-dispatch.ts` 注册路由级 errorHandler 并复用同一码表/头逻辑，不得复制准入链。
+- [ ] 4.2 路由级 errorHandler（默认方案，design D8）：在 `/v1/responses` 路由注册路由级 errorHandler，覆盖该路由含 preHandler 抛出的错误；复用共享 `AppError` 的 code/status/retryAfter、correlation 响应头与 `rejectionCode`/日志逻辑（抽公共函数或薄包装，不得复制准入链），仅在路由内完成 type 表（401 `authentication_error`、429 `rate_limit_error`、其余 4xx `invalid_request_error`、5xx `service_error`，显式 `type` 仍优先）与 `param` 字段输出。shared/admission 全局信封增量（`param` 键、默认 type 细化）移出本期，登记为后续可选任务，实施时须独立评审并跑 shared/admission 与 assistant-adapter 回归。预期 4.1/4.3 的信封断言全绿，`shared/admission` 与 assistant-adapter 既有测试零改动通过。
 - [ ] 4.3 平台码映射钉测：无候选身份→503 `model_dispatch_unavailable`+`Retry-After`（断言不使用 draft 码 `identity_unavailable`）；上游 HTTP 429 outcome→Responses 回程 429 + `type:"rate_limit_error"` + code `model_dispatch_upstream_error`（显式 statusCode/type 覆盖，若 outcome 带 Retry-After 则透传）；上游 400→400 `invalid_request`；超时→504 `model_dispatch_timeout`；其余上游错误→502 `model_dispatch_upstream_error`；未预期异常→500 `internal_error` 且不泄堆栈。预期表驱动测试逐行覆盖。
 - [ ] 4.4 用量映射：实现 `mapUsageToResponses(wireOrFive)` 双入口——回程 chat usage（`prompt_tokens`/`completion_tokens`/`total_tokens`/`prompt_tokens_details.cached_tokens`/`completion_tokens_details.reasoning_tokens`）直映；台账五项（prompt/candidates/thoughts/cached/total）按 design D6 组合（output=candidates+thoughts、reasoning=thoughts）；`input_tokens_details.cached_tokens` 与 `output_tokens_details.reasoning_tokens` 仅在 >0 时出现；无 usage（undefined/全零，沿用 agy `normalizeUsage` missing 口径）→`null`，禁止填零。预期数值样例与缺失样例单测（含 120/50/10/20/180 黄金例）。
 - [ ] 4.5 取消传播：处理器复用 chat 同款三信号 AbortController 并把 `signal` 传入 `dispatchRound`；集成测试用挂起 FakeSeatAgent 注入 reply 断连，断言 dispatch 收到 abort、outcome `cancelled`、租约释放（第二次请求可立即获租约）、粘滞绑定不变；派发前 abort 断言不选身份不占用。
@@ -40,9 +40,9 @@
 ## 5. 测试与真机验收
 
 - [ ] 5.1 运行 seat-router 全量测试：`cd services/seat-router && npx vitest run`（预期全部通过，含新增 `test/unit/responses-*.test.ts` 与 `test/integration/responses-dispatch.test.ts`）；`npx tsc --noEmit`（或仓内既有 typecheck 脚本）零错误。
-- [ ] 5.2 共享包回归：若执行 4.2 共享增量，运行 `shared/admission` 与 `services/assistant-adapter` 测试及 seat-router `test/unit/errors.test.ts`，更新精确信封快照（仅允许新增 `param` 键与 401/429 type 修正相关差异），预期无行为类断言失败。
+- [ ] 5.2 共享包回归：本 change 默认路由级 errorHandler、不修改 `shared/admission`，运行 `shared/admission` 与 `services/assistant-adapter` 测试及 seat-router `test/unit/errors.test.ts`，预期全部零改动通过（信封快照无 diff）；若后续可选任务承接共享信封增量，须另立 change 并按其评审执行回归与快照更新。
 - [ ] 5.3 契约一致性：确认未新增未注册错误码（`@jupiter/contracts` 错误码测试通过）；一期不登记推理面 OpenAPI（现有集合仍为 `{admin-api.yaml, ledger-api.yaml}`，中立化测试不改）；若 apply 期决定登记 `responses-api.yaml`，必须同步新增双向路由/字段一致性测试并更新 OpenAPI 文件集合断言（参考 add-contracts-neutral-artifacts）。
 - [ ] 5.4 `openspec validate add-openai-responses-api --strict` 通过（预期输出 `Change 'add-openai-responses-api' is valid`，exit 0）。
-- [ ] 5.5 BLOCKED-ON add-seat-dispatch 现场轮：其 tasks 4.2-4.5 完成、九江集群有 ≥1 ready 身份后，经用户明确批准并确认烧额度，执行真机冒烟——非流式单轮、流式事件序列、`store:true` 400、未授权模型 403、取消各一次；预期非流式返回真实文本与 usage（或如实 null），流式事件序列与快照一致，`X-Request-Id` 与 seat-router 日志 correlation_id 逐字一致。
+- [ ] 5.5 BLOCKED-ON add-seat-dispatch 5.2 通过（New API 渠道「璇坐席」真机绿）：九江集群有 ≥1 ready 身份后，经用户明确批准并确认烧额度，执行真机冒烟——非流式单轮、流式事件序列、`store:true` 400、未授权模型 403、取消各一次；预期非流式返回真实文本与 usage（或如实 null），流式事件序列与快照一致，`X-Request-Id` 与 seat-router 日志 correlation_id 逐字一致。
 - [ ] 5.6 真机结果回填本 change（验证报告或 tasks 勾选证据）：记录 agy 流式终帧是否带 usage（决定是否需要后续「seat-agent 透传 stream_options/agy 终帧带量」change）、真实 SSE 事件与快照差异、New API Responses 渠道兼容性结论；未实测项保持 BLOCKED 标注，不得勾掉。
 - [ ] 5.7 合并纪律：与 add-anthropic-messages-api 串行合并；归档走 openspec-archive-change，规格合入 `openspec/specs/openai-responses-api/spec.md`；若 5.5/5.6 未完成，归档前在 proposal/design 保留 BLOCKED 状态与未验证清单。

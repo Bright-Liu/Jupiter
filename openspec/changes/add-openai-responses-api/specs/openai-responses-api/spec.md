@@ -8,7 +8,7 @@
 
 ### Requirement: 无状态文本响应
 
-seat-router SHALL 在 `/v1/responses` 提供无服务端状态的文本响应：请求通过与 chat completions 相同的完整准入链后，由 Responses 适配处理器复用 `DispatchService.dispatchRound` 派发（同一派发链与 model/messages/stream/sessionKey 白名单），MUST NOT 另建派发链。非流式请求 MUST 返回 HTTP 200 与 Responses 对象：`id` 以 `resp_` 开头、`object:"response"`、`created_at` 为秒级时间戳、`status:"completed"`、回显 `model`，`output` 含一个 `type:"message"` 项（`id` 以 `msg_` 开头、`role:"assistant"`），其 `content[0]` 为 `type:"output_text"` 且 `text` 等于上游回传文本；响应 MUST 含 `store:false` 与 `X-Request-Id` 头。
+seat-router SHALL 在 `/v1/responses` 提供无服务端状态的文本响应：经与 chat completions 相同的完整准入链后，由 Responses 适配处理器复用 `DispatchService.dispatchRound` 派发（同一派发链与字段白名单），MUST NOT 另建派发链。非流式请求 MUST 返回 HTTP 200 与 Responses 对象：`id` 以 `resp_` 开头、`object:"response"`、`created_at` 为秒级时间戳、终态 `status` 为 `completed`（正常结束）或 `incomplete`（截断，见下场景）、回显 `model`，`output` 含一个 `type:"message"` 项（`id` 以 `msg_` 开头、`role:"assistant"`），其 `content[0]` 为 `type:"output_text"` 且 `text` 等于上游回传文本；响应 MUST 含 `store:false` 与 `X-Request-Id` 头。
 
 #### Scenario: 非流式文本回合成功
 

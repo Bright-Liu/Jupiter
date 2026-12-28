@@ -1,6 +1,6 @@
 # Proposal
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。路线选择（gcloud 官方客户端 vs 自有 OAuth 客户端 vs 借用 agy 凭据）必须由用户书面拍板后才能进入实施；严禁提取/使用 agy refresh_token 或二进制内 client_secret 做实测。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过（ge-refresh 第 0 组路线裁决、payg 第 6 组真实付费门、multinode 现场验收均未解除）；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## Why
 
@@ -22,7 +22,7 @@
 - refresh_token 轮换安全：Google 返回新 refresh_token 时经 Kubernetes API 乐观锁回写指定 Secret（最小 RBAC），写失败保留旧值、不丢态、重试并告警；多副本用进程内单飞加 Redis 短锁互斥，锁内不存令牌。
 - 新增部署形态与迁移路径：独立 `assistant-adapter-ge-oauth` Secret、只读卷挂载、专用 ServiceAccount 与仅对该 Secret 的 get/update/patch 授权；新 provider 与静态 `GE_BEARER_TOKEN` 并存可回滚；手动四步续期保留为降级 runbook。
 - 补齐吊销与员工离职生命周期：Google revoke 或管理台撤销、删除 Secret 并重启、停用 caller 与冻结调用方、凭据登记只存身份 ID 与卷引用；生命周期审计事件与指标名先在 `shared/contracts` 登记，不私造事件名。
-- 明确外部依赖：告警规则对接 add-observability-stack（该 change 目前只有占位目录）；出海经现有 `HTTPS_PROXY` 访问 `oauth2.googleapis.com:443`，harden-egress-network 实施后迁入其 egress 代理与 NetworkPolicy；通道二 agy 身份授权态归 add-identity-state-store，边界不重叠。
+- 明确外部依赖：告警规则对接 add-observability-stack（该 change 已立项完整四工件，`JupiterGeTokenRefreshFailing` 告警需求已在其 tasks 登记为 blocked-by 本 change，指标名与阈值以本 change 契约登记为准）；出海经现有 `HTTPS_PROXY` 访问 `oauth2.googleapis.com:443`，harden-egress-network 实施后迁入其 egress 代理与 NetworkPolicy；通道二 agy 身份授权态归 add-identity-state-store，边界不重叠。
 - 验收以 mock OAuth 端点单测与 fastify inject 为主；真实 Google 刷新、作废演练标 BLOCKED-ON-USER，由用户选定路线并提供凭据后在批准的实施阶段执行，任何代理与会话不得自动提取凭据或实测。
 
 ## Non-goals
@@ -30,7 +30,7 @@
 - 通道二 agy 身份授权态、身份目录树与 MinIO 存储：归 add-identity-state-store。
 - 服务账号与 Workload Identity Federation（WIF）路线的验证与实现：E2 实测服务账号挂三角色仍被许可层拒绝；显式分证与 WIF 是 Virgo 附录 B.4 阶段二 P5 的后续候选，本 change 只在 design 登记。
 - R10 法务评审、Google Cloud 条款 3.3(c)/API 条款 4b 适用性结论、GE 许可 2027-01-15 续期：属组织与用户行动，本 change 最终报告登记，不立实施任务。
-- 任何真实凭据操作：不读取、不打印钥匙串，不提取 agy refresh_token 或二进制内 client_secret，不操作集群，直到用户书面批准路线并解除立项闸门。
+- 任何真实凭据操作：不读取、不打印钥匙串，不提取 agy refresh_token 或二进制内 client_secret，不操作集群，直到用户书面批准路线（立项评审已通过，路线裁决仍 BLOCKED-ON-USER）。
 - 多身份池化调度、按身份轮换出票与管理控制台页面：归 add-seat-pool-scheduling 等在途 change 与 add-admin-console；本 change v1 只服务当前单通道一身份。
 - 新增集群内凭证管理服务或专用 UI：v1 用 Secret 加 runbook 加结构化审计日志；专用吊销端点与控制台页面后续另立。
 

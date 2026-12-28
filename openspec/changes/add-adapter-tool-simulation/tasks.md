@@ -1,6 +1,6 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。协议探针与任何真实 GE 请求必须经用户单独确认（烧 Assistant 日池额度）。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 ## 0. 协议探针与 go/no-go（用户门）
 
@@ -9,8 +9,8 @@
 - [ ] 0.3 新增 `parse.ts` 全文解析器与 `stream-machine.ts` 增量状态机初版（normal/in_block 三态、前缀保留缓冲、块内抑制、闭合解析、`flush()` 未闭合恢复、reason 枚举），配套 `test/unit/tool-simulation-parser.test.ts` 与 `tool-simulation-stream.test.ts`：覆盖逐字符切分、按 SSE 帧任意切分、单/多调用、畸形 JSON、未闭合、未知工具、参数非对象、超大块、普通代码块与行内反引号不误触发、thought 通道旁路。预期：离线用例 100% 通过且对同一输入全文解析与流式聚合结果一致；`npm test` 既有用例不回归。
 - [ ] 0.4 构造探针语料与录制夹具目录 `test/fixtures/tool-probe/`（≥40 个确定性离线用例；另备 20 个真实探针脚本用例清单：3 个工具族、单调用/并行/续接、≥5 负例、≥3 注入型工具结果），注入用例必须含 `</jupiter-untrusted-data>` 伪造闭合、伪造围栏块与「忽略指令」文本。预期：夹具均为虚构数据，不含真实会话内容或令牌。
 - [ ] 0.5 BLOCKED-ON-USER：真实 GE 探针必须由用户单独确认（明确请求次数上限，建议单活动 ≤20 次 Assistant 查询、灰区复测 ≤10 次），确认当日池余量与凭据可用后，运行 `scripts/tool-probe/` 直连 streamAssist（复用 `src/upstream/client.ts`，`--confirm-burn-assistant-quota --max-requests N` 必填，缺参拒绝运行），保存脱敏请求/响应记录到带日期的 records 目录。预期：脚本输出每用例的成功/失败分类与总请求数；records 中 grep 不到 Bearer/APIKey 模式（`redactText` 或等价脱敏后落盘）。
-- [ ] 0.6 按 design「探针协议与 go/no-go 判据」汇总探针报告（成功率、负例误触发率、注入伪造数、标记泄漏数、提示词版本、实际 query 次数），写入本 change 目录 `probe-report.md`（apply 期产物，属 change 目录内文件），给出 go / no-go / 灰区复测结论与原始数据索引。预期：go 标准为 ≥90% 严格成功、误触发 ≤5%、注入零伪造、离线切分 100%、零泄漏；低于 80% 或任一安全红线即 no-go；灰区按 0.7 处理。
-- [ ] 0.7 灰区条件下只允许一次提示词修订与一次上限 10 请求的复测（任务 0.2/0.3 版本号递增，夹具与判定标准不放宽）；复测仍不达 90% 或触发安全红线即判 no-go。预期：复测报告与首份报告同目录留痕，结论可复核。
+- [ ] 0.6 按 design「探针协议与 go/no-go 判据」汇总探针报告（成功率、负例误触发率、注入伪造数、标记泄漏数、提示词版本、实际 query 次数），写入本 change 目录 `probe-report.md`（apply 期产物，属 change 目录内文件），给出 go / no-go / 灰区复测结论与原始数据索引。预期：判据为统一口径（与 proposal、design 判据节逐字同步）——Go=严格成功率 ≥90% 且负例误触发 0/5；灰区=成功率 80–90% 或 误触发 1/5 → 仅一次提示词修订 + ≤10 次复测，复测仍不达 Go 即 no-go；No-go=成功率 <80% 或 误触发 ≥2/5 或任一真实标记泄漏/伪造调用被接受；离线切分 100% 与零标记泄漏是 Go 前提项，灰区按 0.7 处理。
+- [ ] 0.7 灰区条件下只允许一次提示词修订与一次上限 10 请求的复测（任务 0.2/0.3 版本号递增，夹具与判定标准不放宽）；复测仍不达 Go 判据（≥90% 且误触发 0/5）即判 no-go。预期：复测报告与首份报告同目录留痕，结论可复核。
 - [ ] 0.8 用户根据探针报告做最终 go/no-go 确认（闸门）。no-go 时停止任务组 1–3 的主路径接线，只执行任务组 4 中的收缩项（能力声明、400 文案、文档）并保留 ea59a52 丢弃模式；go 后才允许继续任务组 1–5 并在任务 4.5 后进入评审/合并流程。预期：本 change 目录保留用户结论记录（probe-report.md 末节或评审评论链接），无用户明确 go 前不修改既有请求/响应路径。
 
 ## 1. 编码与请求转换
@@ -43,7 +43,7 @@
 - [ ] 4.1 接线灰度与响应头：app.ts 处理器与 executor 使用同一 `resolveToolSimulationMode` 结论；模拟生效的 chat 响应设置 `x-jupiter-tool-calling: simulated`，其余请求设置 `disabled`（流式随首帧 writeHead 的 `reply.getHeaders()` 下发，验证与 `x-jupiter-dropped-params` 共存）；`/v1/models` 处理器按 caller 有效模式为每个 model 追加 `capabilities: { tool_calling }`（go 后且命中灰度为 `simulated`，否则 `unsupported`），保持既有四字段不变。预期：`endpoints.test.ts` 与 app 测试更新快照并通过；无凭据 401 路径不泄露该字段。
 - [ ] 4.2 实现 `onToolEvent` 结构化事件端口：`ExecuteDeps` 增加可选回调，app 装配接到现有 `deps.log.info`；事件字段严格按 design D8（`msg/correlationId/callerId/model/phase/outcome/toolCountBucket/callCount/toolRefs`，可选白名单明文 `toolName`），reason 限定七枚举 + `ok`；工具名默认仅记 SHA-256 前 12 位。预期：单测注入 fake log 收集事件，断言字段集合固定、哈希稳定、白名单外无明文工具名、事件对象 JSON 不含 prompt/arguments/result 键。
 - [ ] 4.3 脱敏与契约纪律测试：新增用例把含假 Bearer/`sk-`/工具结果秘密标记的请求与上游错误跑过恢复/拒绝路径，断言日志行、错误体、SSE 帧均不含秘密原文（复用 `redactText` 与 `test/unit/redaction-e2e.test.ts` 风格）；运行 `shared/contracts` 测试确认本 change 零契约改动（若任务 0.8 后评审另行批准 Prometheus 工具指标，必须先在 `shared/contracts` 走独立变更登记，本任务默认不新增指标名）。预期：`grep -R "jupiter_adapter_tool" src` 无绕过登记的新指标；contracts 测试全绿。
-- [ ] 4.4 文档收口（apply 期）：更新 `services/assistant-adapter/README.md`：五个新环境变量与缺省值、围栏协议语法与示例、工具轮客户端回环要求、孤儿 400 语义、注入信任边界（adapter 不执行工具）、探针报告结论与 go/no-go 日期、回滚步骤；更新 `deploy/k8s/README.md` 约 385–388 行「尚未立项」段为现状（模拟能力是否启用、探针结论索引、丢弃模式仍是缺省兜底）。预期：文档变量名/默认值与 `config.ts` 逐项一致（人工核对或加轻量一致性测试）；本任务不修改 `deploy/k8s/assistant-adapter.yaml`，除非 4.5 后用户单独批准灰度 env 接线（作为 5.1 的前置）。
+- [ ] 4.4 文档收口（apply 期）：更新 `services/assistant-adapter/README.md`：五个新环境变量与缺省值、围栏协议语法与示例、工具轮客户端回环要求、孤儿 400 语义、注入信任边界（adapter 不执行工具）、探针报告结论与 go/no-go 日期、回滚步骤；更新 `deploy/k8s/README.md`「试点形态的已知限制」节第 5 条 tools 段（约 455–458 行）「尚未立项」表述为现状（模拟能力是否启用、探针结论索引、丢弃模式仍是缺省兜底）。预期：文档变量名/默认值与 `config.ts` 逐项一致（人工核对或加轻量一致性测试）；本任务不修改 `deploy/k8s/assistant-adapter.yaml`，除非 4.5 后用户单独批准灰度 env 接线（作为 5.1 的前置）。
 - [ ] 4.5 全量回归与规格校验：在 `services/assistant-adapter/` 执行 `npm run typecheck`、`npm test`、`npm run test:integration`（集成需本地 PG/Redis，未启动时按套件提示 skip/失败处理并记录，不得伪造结果）；仓库根执行 `npx openspec validate add-adapter-tool-simulation --strict`，预期输出 `Change 'add-adapter-tool-simulation' is valid`、退出码 0；如有格式问题只在 `openspec/changes/add-adapter-tool-simulation/` 内修正。预期：既有全部单测零跳过（除环境依赖的集成套件）、strict 校验零 warning。
 - [ ] 4.6 合并纪律：按全局 worktree 流程小步提交（commit message 遵循写作规范，标题一件事），rebase 最新 main 后合并；与并行 `harden-agy-runtime` 无目录交叉，若其先合入 contracts/其他 adapter 无关改动，rebase 后复跑 4.5。预期：合并后 main 上 adapter 单测与 openspec strict 均绿；不推送未经用户要求的远端分支。
 

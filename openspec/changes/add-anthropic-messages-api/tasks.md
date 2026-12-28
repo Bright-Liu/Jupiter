@@ -1,6 +1,6 @@
 # Tasks
 
-> ⛔ **立项闸门（2026-12-28）**：本 change 仅完成立项（提案/设计/任务/规格草案），方案尚未经用户最终确认。任何巡检自动化、子代理或会话在用户明确批准前，不得进入 apply、不得创建 worktree/分支、不得修改 services/、web/、deploy/ 代码或操作集群/凭据。评审与修订只在本 change 目录内进行。
+> ✅ **立项评审通过（2026-12-28，受用户委托代评）**：四工件经独立评审并完成 P1 修订（结论见本目录 review-notes.md）。实施放行：巡检自动化/子代理可创建 worktree 实施本 change，但必须遵守——任务内 BLOCKED-ON-USER/BLOCKED-ON-现场/烧额度与真实凭据项仍是硬门不得绕过；真实外部调用一律 mock；同文件串行合并纪律照 proposal 执行；绝不 git push。
 
 > 合并纪律：apply MUST 在 add-seat-dispatch 合并 main 后于 `.worktrees/add-anthropic-messages-api` 独立 worktree 进行并先 rebase 最新 main；与在途 seat-router change 串行。本地验证只跑单测、类型检查与 fastify inject；真实 Redis/PG 集成、集群与烧额度冒烟按组 5 的阻塞项执行。每条任务完成的判据是「预期」描述可被命令或测试直接观察。
 
@@ -16,7 +16,7 @@
 - [ ] 2.1 实现 `anthropicCredentialNormalizer` preHandler：`authorization` 已为字符串时保持不动；缺失且 `x-api-key` 为非空字符串时改写 `request.headers.authorization = 'Bearer <key>'`；两头皆无或 x-api-key 为空时放行给既有 callerAuth。预期单测覆盖仅 x-api-key、仅 Bearer、双头并存（Authorization 优先且不读第二个 key）、两头皆无（后续 401）、空白 x-api-key 五种情况，且归一后请求能通过既有 `createCallerAuthHook` 的形态校验。
 - [ ] 2.2 实现 Anthropic → canonical 纯转换函数并覆盖字段映射：顶层 `system`（字符串或 text 块数组，拼接后提升为首条 system 消息）、`messages` 多轮（content 字符串或块数组，text 段按序以 `\n` 拼接）、`model`、`max_tokens`、`temperature`、`top_p`、`stop_sequences → stop`、`stream`；`metadata` 与未知字段丢弃不抛错，`anthropic-beta` 不影响行为。预期黄金输入/输出夹具单测逐字段一致，转换结果可直接作为 `DispatchRoundRequest.messages`。
 - [ ] 2.3 实现工具块与多模态降级（design D5 固定格式）：assistant `tool_use` 序列化为 `[tool_use id="<id>" name="<name>"] <minified-json>`，user `tool_result` 序列化为 `[tool_result id="<id>" is_error=<bool>] <文本拼接>`，同消息多块按序拼接；`thinking`/`redacted_thinking` 块丢弃，整条丢空保留 `content:''`；`image`/`document`/未知块类型抛 `unsupported_content` 400。预期含完整 tool_use/tool_result 历史的多轮夹具转换后为合法 canonical 数组且占位字符串与快照逐字一致，image 与未知块夹具分别返回 400 `unsupported_content`，断言转发对象与日志参数中不含占位以外的块原文。
-- [ ] 2.4 实现请求守卫与版本裁决：`messages` 必须是非空数组、`model` 必须是非空字符串、`max_tokens` 必须是正整数（缺失即 400 `invalid_request_error`）；`anthropic-version` 缺失回退 `2023-06-01`，等于该值放行，其他值（含 `2099-01-01` 与无法解析值）返回 400 并在消息中列出支持版本；任意 `anthropic-beta` 不触发拒绝。预期 fastify inject 对缺 max_tokens、max_tokens 为 0/字符串、空 messages、坏版本、未知 beta 五类请求分别得到正确 400/放行结果，错误体为 Anthropic 信封。
+- [ ] 2.4 实现请求守卫与版本裁决：`messages` 必须是非空数组、`max_tokens` 必须是正整数（缺失即 400 `invalid_request_error`）；`model` 缺失/非字符串由准入层 `modelAuthGuard` 返回 403 `model_not_allowed`，处理器仅留防御断言不承诺 400 分支；`anthropic-version` 缺失回退 `2023-06-01`，等于该值放行，其他值（含 `2099-01-01` 与无法解析值）返回 400 并在消息中列出支持版本；任意 `anthropic-beta` 不触发拒绝。预期 fastify inject 对缺 max_tokens、max_tokens 为 0/字符串、空 messages、坏版本、未知 beta 五类请求分别得到正确 400/放行结果，错误体为 Anthropic 信封。
 - [ ] 2.5 完成路由装配：在 `app.ts` 让 `/v1/messages` 走封装插件作用域，preHandler 链为 `[anthropicCredentialNormalizer, deps.admission]`，作用域错误处理器为 1.3 的 Anthropic handler；`INFERENCE_ROUTE_PATHS` 仍含三条路径；`server.ts` 复用现有 `createAdmissionHook` 与 `assembleDispatchStack` 产物注入同一 dispatch 工厂，不新增 Redis/PG 连接。预期未带凭据 inject `/v1/messages` 返回 Anthropic 形状 401（而非 OpenAI 信封或 501），`/v1/chat/completions` 既有测试全部不回归。
 
 ## 3. 非流式/流式响应
