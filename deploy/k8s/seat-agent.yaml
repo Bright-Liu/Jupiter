@@ -473,6 +473,7 @@ spec:
 # 每 Pod 稳定 DNS：seat-agent-0/1.seat-agent-headless.<ns>.svc.cluster.local。
 # SEAT_AGENT_POD_URL_TEMPLATE 据此拼每属主基址；现有 ClusterIP Service（上方）
 # 保留给单节点回退与非定向访问，两者 selector 对齐、互不影响。
+apiVersion: v1
 kind: Service
 metadata:
   name: seat-agent-headless
@@ -496,6 +497,7 @@ spec:
 # minAvailable: 1 = 两副本期间至少保一个执行域；排空走 capacity drain
 # （调度面排除）+ SIGTERM 排空（Pod 优雅终止），不靠 PDB 强制；PDB 只约束
 # 自发驱逐（节点压力/eviction API）。M5.1 试点不配 maxUnavailable 百分比。
+apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: seat-agent
