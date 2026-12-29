@@ -166,6 +166,14 @@ export function buildStartInsert(records: StartRecord[]): { sql: string; params:
   return { sql, params };
 }
 
+/**
+ * ms 字段取整兜底（列是 integer）：生产方若送来浮点（如 performance.now()
+ * 差值）原样入参会 22P02 整批 500，这里统一 round，null 保持 null。
+ */
+function roundMsOrNull(value: number | null | undefined): number | null {
+  return value == null ? null : Math.round(value);
+}
+
 /** 结束事件 → 单条多 VALUES INSERT，唯一仲裁键 (correlation_id, attempt_no)（见 Ruling-10）。 */
 export function buildEndInsert(events: LedgerEvent[]): { sql: string; params: unknown[] } {
   const columns = [
@@ -233,8 +241,8 @@ export function buildEndInsert(events: LedgerEvent[]): { sql: string; params: un
       event.result.error_class,
       event.result.switched_identity,
       event.result.attempt_no,
-      event.result.first_chunk_ms,
-      event.result.total_ms,
+      roundMsOrNull(event.result.first_chunk_ms),
+      roundMsOrNull(event.result.total_ms),
       isChannel1 ? 1 : null,
       usageFull?.prompt_tokens ?? null,
       usageFull?.candidates_tokens ?? null,

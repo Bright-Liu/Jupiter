@@ -170,10 +170,37 @@ describe('ingest 批量成功与事务语义（tasks 1.6）', () => {
     const endInsert = fake.executed.find((entry) => entry.sql.includes('DO UPDATE'));
     expect(endInsert).toBeDefined();
     const params = endInsert?.params ?? [];
-    // buildEndInsert 的列序：query_count(18) 后是 token 五列(19-23) 与 quotatype(24)。
+    // buildEndInsert 的列序：first_chunk_ms(16) 为 null，query_count(18) 后是 token 五列(19-23) 与 quotatype(24)。
+    expect(params[15]).toBeNull();
     for (const position of [18, 19, 20, 21, 22, 23]) {
       expect(params[position], `第 ${position + 1} 个参数应为 null`).toBeNull();
     }
+  });
+
+  it('浮点 ms 字段取整落库（integer 列兜底），null 保持 null（fix-ledger-float-ms）', async () => {
+    // 真机事故形态：performance.now() 差值浮点直插 integer 列报 22P02 整批 500。
+    const finish = validFinishItem({
+      channel: 'channel1',
+      result: {
+        status: 'success',
+        error_class: null,
+        switched_identity: false,
+        attempt_no: 1,
+        first_chunk_ms: 386.4,
+        total_ms: 6929.672101999633,
+      },
+      usage: { query_count: 1 },
+    });
+    const { response, fake } = await injectEvents({ events: [finish] });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ accepted: 1, rejected: [] });
+
+    const endInsert = fake.executed.find((entry) => entry.sql.includes('DO UPDATE'));
+    expect(endInsert).toBeDefined();
+    const params = endInsert?.params ?? [];
+    // buildEndInsert 列序：first_chunk_ms(16) 与 total_ms(17)（1-based）。
+    expect(params[15]).toBe(386);
+    expect(params[16]).toBe(6930);
   });
 
   it('attempt_id 缺省时服务端回填 att_ 形态', async () => {
