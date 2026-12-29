@@ -52,6 +52,21 @@ export interface WriterCounters {
 /** 坏记录死信交付：字段路径可安全进日志，原始 payload 绝不整体入日志（D4）。 */
 export type DeadLetterCallback = (info: { kind: 'start' | 'end'; field_paths: string[] }) => void;
 
+/**
+ * ingest 端点返回非 2xx：携带状态码供调用方区分确定性失败（4xx 死信不重试，
+ * D4）与可重试失败（5xx 与网络错误退避重试）。评审修复引入——此前所有非 2xx
+ * 都是裸 Error，flush 无法分流。
+ */
+export class LedgerIngestHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`ledger ingest failed with HTTP ${status}`);
+    this.name = 'LedgerIngestHttpError';
+    this.status = status;
+  }
+}
+
 export interface LedgerEventWriterOptions {
   /** 台账服务基地址（LEDGER_URL）；ingest 路径固定拼在后面。缺省时 writer 降级为空实现。 */
   endpoint?: string;
@@ -201,10 +216,19 @@ export class LedgerEventWriter {
       this.counters.writeSuccess += batch.length;
       this.counters.retries = 0;
     } catch (error) {
-      failed = true;
-      this.counters.writeFailure += 1;
-      this.options.onError?.(error);
-      this.queue.restore(batch);
+      if (error instanceof LedgerIngestHttpError && error.status >= 400 && error.status < 500) {
+        // 确定性 4xx（401 token 配错、413 体积超限、422 校验拒绝）重试必然原地失败：
+        // 按 D4「只对 5xx/网络错误重试」直接死信整批——计 writeRejected（服务端拒收
+        // 口径）、报 onError，不回队、不安排退避（评审修复：旧逻辑把 4xx 也拖进
+        // 指数退避，白耗重试预算并连坐后续批次）。
+        this.counters.writeRejected += batch.length;
+        this.options.onError?.(error);
+      } else {
+        failed = true;
+        this.counters.writeFailure += 1;
+        this.options.onError?.(error);
+        this.queue.restore(batch);
+      }
     } finally {
       this.processing = false;
     }
@@ -250,7 +274,12 @@ export class LedgerEventWriter {
         await this.postBatch(batch);
         this.counters.writeSuccess += batch.length;
       } catch (error) {
-        this.counters.writeFailure += 1;
+        if (error instanceof LedgerIngestHttpError && error.status >= 400 && error.status < 500) {
+          // 确定性 4xx：与 flush 同口径死信整批（不重试，close 本就不退避，仅换计数）。
+          this.counters.writeRejected += batch.length;
+        } else {
+          this.counters.writeFailure += 1;
+        }
         this.options.onError?.(error);
         break;
       }
@@ -338,7 +367,7 @@ export class LedgerEventWriter {
     if (!response.ok) {
       // 响应体不读进内存展开：状态码足够定位（错误消息不含令牌与事件内容）。
       await response.arrayBuffer();
-      throw new Error(`ledger ingest failed with HTTP ${response.status}`);
+      throw new LedgerIngestHttpError(response.status);
     }
     const body = (await response.json()) as { accepted?: number; rejected?: Array<{ index: number }> };
     const rejectedCount = body.rejected?.length ?? 0;

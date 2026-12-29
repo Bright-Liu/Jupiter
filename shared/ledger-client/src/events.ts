@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 
 import {
   ATTEMPT_ID_PREFIX,
+  attemptIdSchema,
   correlationIdSchema,
   ledgerEventSchema,
   newApiRequestIdSchema,
@@ -142,7 +143,9 @@ const START_RECORD_KEYS: ReadonlySet<string> = new Set([
  *
  * 用 contracts schema 校验 correlation_id 与 new_api_request_id，
  * 拒绝未知键；非法抛 LedgerValidationError。
- * attempt_id 显式传入即复用（缺省新生成），received_at 缺省补当前时间。
+ * attempt_id 显式传入即复用（缺省新生成；显式值补形态校验——HTTP 路径有
+ * attemptStartItemSchema 同款 `att_<uuid>` 校验，直连路径此前缺这道闸，
+ * 任意字符串可作 attempts 主键撞 23505 成毒批，评审修复），received_at 缺省补当前时间。
  */
 export function buildStartRecord(input: StartAttemptInput): StartRecord {
   const issues: string[] = [];
@@ -152,6 +155,12 @@ export function buildStartRecord(input: StartAttemptInput): StartRecord {
 
   if (!correlationIdSchema.safeParse(input.correlation_id).success) {
     issues.push('correlation_id');
+  }
+
+  if (input.attempt_id !== undefined) {
+    if (!attemptIdSchema.safeParse(input.attempt_id).success) {
+      issues.push('attempt_id');
+    }
   }
 
   if (input.new_api_request_id !== undefined) {

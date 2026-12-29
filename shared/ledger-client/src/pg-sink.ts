@@ -116,7 +116,12 @@ export async function persistEventBatch(
   }
 }
 
-/** start 记录 → 单条多 VALUES INSERT（重复开始幂等：命中 attempt_id 什么都不做）。 */
+/**
+ * start 记录 → 单条多 VALUES INSERT（重复开始幂等：命中 attempt_id 什么都不做）。
+ * 同批出现同 (correlation_id, attempt_no) 的两行是安全的：DO NOTHING 没有
+ * 「同一行被影响第二次」的 21000 限制（那是 DO UPDATE 专属），第二行只按冲突
+ * 跳过，不需要去重（评审 3 复核结论）。
+ */
 export function buildStartInsert(records: StartRecord[]): { sql: string; params: unknown[] } {
   const columns = [
     'attempt_id',
@@ -174,8 +179,19 @@ function roundMsOrNull(value: number | null | undefined): number | null {
   return value == null ? null : Math.round(value);
 }
 
-/** 结束事件 → 单条多 VALUES INSERT，唯一仲裁键 (correlation_id, attempt_no)（见 Ruling-10）。 */
+/**
+ * 结束事件 → 单条多 VALUES INSERT，唯一仲裁键 (correlation_id, attempt_no)（见 Ruling-10）。
+ * 同批先按该键去重、保留最后一条（评审 3）：单条 INSERT ... VALUES 多行 +
+ * ON CONFLICT DO UPDATE 命中同一行两次时 PG 抛 21000（cardinality_violation），
+ * 整批确定性失败并随重试反复发生。保留最后一条与逐行 DO UPDATE 的顺序覆盖
+ * 语义一致：最终状态 = 最晚的终态事件。
+ */
 export function buildEndInsert(events: LedgerEvent[]): { sql: string; params: unknown[] } {
+  const deduped = new Map<string, LedgerEvent>();
+  for (const event of events) {
+    deduped.set(`${event.correlation.correlation_id}\n${event.result.attempt_no}`, event);
+  }
+  const uniqueEvents = [...deduped.values()];
   const columns = [
     'attempt_id',
     'correlation_id',
@@ -208,7 +224,7 @@ export function buildEndInsert(events: LedgerEvent[]): { sql: string; params: un
   ] as const;
   const values: string[] = [];
   const params: unknown[] = [];
-  events.forEach((event, index) => {
+  uniqueEvents.forEach((event, index) => {
     const base = index * columns.length;
     values.push(`(${columns.map((_, i) => `$${base + i + 1}`).join(', ')})`);
     const isChannel1 = event.channel === 'channel1';

@@ -183,8 +183,40 @@ describe('批量发送（tasks 2.1 客户端面）', () => {
   });
 });
 
-describe('5xx 退避重试（tasks 2.2）', () => {
-  it('首次 500、退避后重试成功', async () => {
+describe('确定性 4xx 死信不重试（D4：只对 5xx/网络错误重试，评审修复）', () => {
+  it('401 整批死信：不回队、不退避、计 writeRejected，第二次 flush 不再发送', async () => {
+    const errors: unknown[] = [];
+    const { writer, calls } = createWriter(
+      { onError: (error: unknown) => errors.push(error) },
+      () => Promise.resolve(errorResponse(401)),
+    );
+    writer.appendStart(START_INPUT);
+    await writer.flush();
+    const counters = countersOf(writer);
+    expect(counters.writeRejected).toBe(1);
+    expect(counters.writeFailure).toBe(0);
+    expect(counters.writeDropped).toBe(0);
+    expect(writer.pending).toBe(0);
+    expect(calls.length).toBe(1);
+    // 无退避定时器：再 flush 也不会二次发送（队列已空）。
+    await writer.flush();
+    await sleep(30);
+    expect(calls.length).toBe(1);
+    expect(errors.some((error) => error instanceof Error && /HTTP 401/.test(error.message))).toBe(true);
+  });
+
+  it('413 体积超限同口径死信，不拖退避预算', async () => {
+    const { writer, calls } = createWriter({ baseBackoffMs: 2 }, () => Promise.resolve(errorResponse(413)));
+    writer.appendEnd(FINISH_EVENT);
+    await writer.flush();
+    await sleep(40);
+    expect(countersOf(writer).writeRejected).toBe(1);
+    expect(countersOf(writer).retries).toBe(0);
+    expect(calls.length).toBe(1);
+  });
+});
+
+describe('5xx 退避重试（tasks 2.2）', () => {  it('首次 500、退避后重试成功', async () => {
     let attempt = 0;
     const { writer } = createWriter({ baseBackoffMs: 2 }, () => {
       attempt += 1;

@@ -65,7 +65,7 @@ client.completeAttempt({
 
 约定要点：
 
-- `attempt_id` 由 SDK 生成（`att_` 前缀），调用方从 `startAttempt` 返回值取，禁止自带复用；入参里带了也会被新生成的值覆盖。
+- `attempt_id` 由 SDK 生成（`att_` 前缀），调用方从 `startAttempt` 返回值取。入参显式携带时原样复用（不覆盖），并补 `att_<uuid>` 形态校验；直连 PG 与 HTTP 两条路径口径一致。
 - 结束事件按 contracts 的 zod schema（schema 即数据校验规则）按通道判别校验：通道一（channel1）按查询次数计量，只接受 `query_count`；通道二（channel2）必须带六个 token 字段与 `quotatype`。非法事件抛 `LedgerValidationError`，不进队列。
 - 换身份重试：同一 `correlation_id` 再调一次 `startAttempt`，`attempt_no` 加 1，`switched_identity` 置 `true`。
 - 事件里禁止携带员工邮箱、New API 原始令牌、提示词正文与员工计费金额，校验会拒绝；校验错误只报字段路径，绝不回显字段值。

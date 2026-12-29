@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'pg';
 
-import { ATTEMPT_ID_PATTERN } from '@jupiter/contracts';
+import { ATTEMPT_ID_PATTERN, type LedgerEvent } from '@jupiter/contracts';
 
 import { LedgerValidationError, type StartAttemptInput } from '../../src/events.js';
 import {
   LedgerClient,
+  buildEndInsert,
   type AffectedKey,
   type LedgerClientOptions,
 } from '../../src/writer.js';
@@ -273,6 +274,57 @@ describe('LedgerClient.flush 写入成功', () => {
     expect(defaultPool.queries.some((q) => q.sql.includes('INSERT INTO identity_usage_weekly'))).toBe(true);
     plainClient.close();
     client.close();
+  });
+});
+
+describe('buildEndInsert 同批 (correlation_id, attempt_no) 去重（评审修复：防 PG 21000 毒批）', () => {
+  /** 最小合法 channel2 终态事件；overrides 便于构造同键不同值。 */
+  const endEvent = (overrides: { correlationId: string; errorClass: string | null }): LedgerEvent => ({
+    channel: 'channel2',
+    correlation: {
+      caller_id: 'caller-a',
+      correlation_id: overrides.correlationId,
+      model: 'gemini-4-carbon-medium',
+    },
+    seat: {
+      identity_id: 'agy-a',
+      scope: 'proj-x',
+      pod: 'seat-agent-1',
+      slot: 0,
+      internal_session_id: 'sess-1',
+    },
+    result: {
+      status: 'failed',
+      error_class: overrides.errorClass,
+      switched_identity: false,
+      attempt_no: 1,
+      first_chunk_ms: null,
+      total_ms: 100,
+    },
+    time: {
+      received_at: '2026-12-29T00:00:00.000Z',
+      started_at: '2026-12-29T00:00:00.000Z',
+      finished_at: '2026-12-29T00:00:01.000Z',
+      window_reset_at: null,
+    },
+    usage: { status: 'missing', reason: 'upstream_error' },
+  });
+
+  it('同键重复 end 事件只保留最后一条：VALUES 组数=1，参数取后写入的值', () => {
+    const first = endEvent({ correlationId: 'corr-dup-001', errorClass: 'upstream_error' });
+    const last = endEvent({ correlationId: 'corr-dup-001', errorClass: 'rate_limit' });
+    const { sql, params } = buildEndInsert([first, last]);
+    // 单条多 VALUES 语句里每行一个括号组；去重后只剩一组（两个事件 → 一组）。
+    expect(sql.match(/\(\$\d+(?:, \$\d+)*\)/g)).toHaveLength(1);
+    // 保留最后一条：error_class 是第 13 列（0-based index 12），值取后写入的 rate_limit。
+    expect(params[12]).toBe('rate_limit');
+  });
+
+  it('不同键的事件互不去重：两行各保留', () => {
+    const a = endEvent({ correlationId: 'corr-aaa-001', errorClass: 'upstream_error' });
+    const b = endEvent({ correlationId: 'corr-bbb-001', errorClass: null });
+    const { sql } = buildEndInsert([a, b]);
+    expect(sql.match(/\(\$\d+(?:, \$\d+)*\)/g)).toHaveLength(2);
   });
 });
 
