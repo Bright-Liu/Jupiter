@@ -85,11 +85,11 @@ COPY --from=build /srv/services/agy-shell/dist ./dist
 # 不依赖 ledger-client，命中不存在（2026-12-29 真机实锤 ERR_MODULE_NOT_FOUND）。
 # 物化后运行树自包含，不依赖宿主镜像布局；ledger-client 的运行时依赖 pg 已由
 # service npm ci hoist 到本服务 node_modules 顶层，随 cp 一并带走。
-RUN rm /srv/services/agy-shell/node_modules/@jupiter/contracts \\
- && rm /srv/services/agy-shell/node_modules/@jupiter/ledger-client \\
- && cp -rL /srv/shared/contracts /srv/services/agy-shell/node_modules/@jupiter/contracts \\
- && cp -rL /srv/shared/ledger-client /srv/services/agy-shell/node_modules/@jupiter/ledger-client \\
- && rm -rf /srv/services/agy-shell/node_modules/@jupiter/contracts/node_modules \\
+RUN rm /srv/services/agy-shell/node_modules/@jupiter/contracts \
+ && rm /srv/services/agy-shell/node_modules/@jupiter/ledger-client \
+ && cp -rL /srv/shared/contracts /srv/services/agy-shell/node_modules/@jupiter/contracts \
+ && cp -rL /srv/shared/ledger-client /srv/services/agy-shell/node_modules/@jupiter/ledger-client \
+ && rm -rf /srv/services/agy-shell/node_modules/@jupiter/contracts/node_modules \
  && rm -rf /srv/services/agy-shell/node_modules/@jupiter/ledger-client/node_modules
 # 冒烟：seed 物化树形态下依赖可解析（不依赖任何 symlink）。
 RUN cd /srv/services/agy-shell && node --input-type=module -e "await import('@jupiter/ledger-client'); await import('@jupiter/contracts'); await import('pg'); console.log('agy-shell seed-selfcontained OK')"
