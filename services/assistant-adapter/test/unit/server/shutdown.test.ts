@@ -30,6 +30,8 @@ function createFakeTargets(overrides: {
   poolEnd?: (calls: string[]) => Promise<void>;
   /** 注入台账 writer（tasks 2.4 的 ledger.close 步骤）及其可选故障。 */
   ledgerWriter?: { closeError?: Error };
+  /** 注入 OAuth 刷新运行时（add-ge-credential-refresh tasks 2.6 的 oauth.close 步骤）。 */
+  oauth?: { closeError?: Error };
 } = {}): FakeTargets {
   const calls: string[] = [];
   const targets: ShutdownTargets = {
@@ -57,6 +59,18 @@ function createFakeTargets(overrides: {
                 throw overrides.ledgerWriter.closeError;
               }
               calls.push('ledger.close');
+            },
+          },
+        }
+      : {}),
+    ...(overrides.oauth !== undefined
+      ? {
+          oauth: {
+            close: async () => {
+              if (overrides.oauth?.closeError !== undefined) {
+                throw overrides.oauth.closeError;
+              }
+              calls.push('oauth.close');
             },
           },
         }
@@ -218,6 +232,41 @@ describe('shutdownAdapter 台账步骤（complete-ledger-pipeline tasks 2.4）',
       step: 'ledger.close',
       ok: false,
       error: 'ledger drain timeout',
+    });
+    expect(results.find((r) => r.step === 'redis.close')?.ok).toBe(true);
+    expect(results.find((r) => r.step === 'pool.end')?.ok).toBe(true);
+  });
+});
+
+describe('shutdownAdapter OAuth 停机步骤（add-ge-credential-refresh tasks 2.6）', () => {
+  it('注入 oauth：六步顺序 server → app → ledger → oauth → redis → pool（oauth 在 redis 之前）', async () => {
+    const { targets, calls } = createFakeTargets({ ledgerWriter: {}, oauth: {} });
+
+    const results = await shutdownAdapter(targets);
+
+    expect(calls).toEqual([
+      'server.close',
+      'app.close',
+      'ledger.close',
+      'oauth.close',
+      'redis.close',
+      'pool.end',
+    ]);
+    expect(results.every((r) => r.ok)).toBe(true);
+  });
+
+  it('oauth.close 抛错不阻断后续：redis 与 pool 照常关闭，该步 ok=false', async () => {
+    const { targets, calls } = createFakeTargets({
+      oauth: { closeError: new Error('provider close failed') },
+    });
+
+    const results = await shutdownAdapter(targets);
+
+    expect(calls).toEqual(['server.close', 'app.close', 'redis.close', 'pool.end']);
+    expect(results.find((r) => r.step === 'oauth.close')).toEqual({
+      step: 'oauth.close',
+      ok: false,
+      error: 'provider close failed',
     });
     expect(results.find((r) => r.step === 'redis.close')?.ok).toBe(true);
     expect(results.find((r) => r.step === 'pool.end')?.ok).toBe(true);
