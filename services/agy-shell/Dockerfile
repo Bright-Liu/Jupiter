@@ -35,13 +35,18 @@ WORKDIR /srv
 COPY package.json package-lock.json ./
 COPY shared/contracts/package.json shared/contracts/tsconfig.json shared/contracts/
 COPY shared/contracts/src shared/contracts/src
-RUN npm ci --no-audit --no-fund --workspace @jupiter/contracts && npm run build --workspace @jupiter/contracts
+# ledger-client 同法构建（complete-ledger-pipeline 后 agy-shell 依赖它；漏拷会让
+# 本服务 tsc 报 TS2307——2026-12-29 首次重建实锤）
+COPY shared/ledger-client/package.json shared/ledger-client/tsconfig.json shared/ledger-client/
+COPY shared/ledger-client/src shared/ledger-client/src
+RUN npm ci --no-audit --no-fund --workspace @jupiter/contracts --workspace @jupiter/ledger-client && npm run build --workspace @jupiter/contracts && npm run build --workspace @jupiter/ledger-client
 
 FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 WORKDIR /srv/services/agy-shell
 # contracts-build 的产物先落位：npm ci 建立的相对 symlink 指向 /srv/shared/contracts，
 # 不先放好会让本层 tsc 报 TS2307（Cannot find module '@jupiter/contracts'）。
 COPY --from=contracts-build /srv/shared/contracts /srv/shared/contracts
+COPY --from=contracts-build /srv/shared/ledger-client /srv/shared/ledger-client
 COPY services/agy-shell/package.json services/agy-shell/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY services/agy-shell/tsconfig.json ./
@@ -54,7 +59,8 @@ FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6
 WORKDIR /srv
 COPY package.json package-lock.json ./
 COPY shared/contracts/package.json shared/contracts/
-RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts
+COPY shared/ledger-client/package.json shared/ledger-client/
+RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts --workspace @jupiter/ledger-client
 WORKDIR /srv/services/agy-shell
 COPY services/agy-shell/package.json services/agy-shell/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
@@ -63,6 +69,7 @@ FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6
 WORKDIR /srv/services/agy-shell
 COPY --from=runtime-deps /srv /srv
 COPY --from=contracts-build /srv/shared/contracts/dist /srv/shared/contracts/dist
+COPY --from=contracts-build /srv/shared/ledger-client/dist /srv/shared/ledger-client/dist
 COPY --from=build /srv/services/agy-shell/dist ./dist
 # fixtures/fake-agy.mjs 仅宿主机测试经源码相对路径使用，不进生产镜像。
 
@@ -70,7 +77,7 @@ ENV NODE_ENV=production
 USER node
 # 冒烟：验证运行层依赖可解析。期望输出「agy-shell runtime deps OK」；
 # 报 ERR_MODULE_NOT_FOUND 即 contracts symlink 或生产依赖树断了，构建必须判失败。
-RUN node --input-type=module -e "await import('@jupiter/contracts'); await import('zod'); await import('@deepseek-ai/dsh-llm'); await import('@deepseek-ai/dsh-attachment'); console.log('agy-shell runtime deps OK')"
+RUN node --input-type=module -e "await import('@jupiter/contracts'); await import('@jupiter/ledger-client'); await import('zod'); await import('@deepseek-ai/dsh-llm'); await import('@deepseek-ai/dsh-attachment'); console.log('agy-shell runtime deps OK')"
 
 # agy-shell 实际监听地址硬编码 127.0.0.1（services/agy-shell/src/server.ts listen 调用），
 # EXPOSE 只是文档声明；跨容器/宿主访问需先改监听地址，见 runbook 遗留事项。

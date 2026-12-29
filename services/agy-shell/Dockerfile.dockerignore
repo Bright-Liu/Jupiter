@@ -12,3 +12,7 @@
 !shared/contracts/package.json
 !shared/contracts/tsconfig.json
 !shared/contracts/src/**
+# 台账上游（complete-ledger-pipeline）：@jupiter/ledger-client = file:../../shared/ledger-client
+!shared/ledger-client/package.json
+!shared/ledger-client/tsconfig.json
+!shared/ledger-client/src/**
