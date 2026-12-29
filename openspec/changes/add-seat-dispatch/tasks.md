@@ -33,7 +33,7 @@
 - [ ] 5.2 BLOCKED-ON-5.1：New API 渠道「璇坐席」测试。预期渠道测试返回成功，New API 侧 `request_id` 与 seat-router 侧 `correlation_id` 逐字一致。
 - [ ] 5.3 真机抽验取消路径：中断一次流式回合。预期 seat-agent 日志回合终止、并发租约计数回落、粘滞绑定不变。
 - [ ] 5.4 验证报告回填本 change：逐任务预期/实际/结论、e6 判据演进注记（501 历史判据保留）、未实测项状态更新（运行树灌入与真实 agy 链路首次实测结论）。预期报告落盘且 README 验证状态节同步。
-- [ ] 5.5 `openspec validate add-seat-dispatch --strict` 通过；本地 `scripts/verify-all.sh` 全绿（单测与类型检查）。
+- [x] 5.5 `openspec validate add-seat-dispatch --strict` 通过；本地 `scripts/verify-all.sh` 全绿（单测与类型检查）。（2026-12-29 勾选：strict=valid；verify-all 于 master c409c3e 干净树后台跑完 EXIT=0）
 
 ## Workflow follow-up
 
