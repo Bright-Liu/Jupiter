@@ -39,7 +39,19 @@ export interface BuildAppOptions {
   health?: HealthCheckers;
   /** 指标注册表；提供时注册 /metrics 与请求可观测钩子（请求日志 + 指标埋点）。 */
   metrics?: ServiceMetrics;
+  /**
+   * 请求体上限（字节）。缺省 32 MiB——Fastify 自身默认 1 MiB 会把长上下文请求
+   * 整体 413（/v1/messages 面向 Claude Code 直连，每轮重放全量上下文，历史稍大
+   * 即超 1 MiB，评审 P1）。env 接线（REQUEST_BODY_LIMIT_BYTES）由 server.ts/config.ts
+   * 传入；直接调 buildApp 的测试不传即取本缺省。
+   */
+  bodyLimit?: number;
+  /** 可信代理网段（TRUSTED_PROXY_CIDRS）：请求日志 source_ip 与鉴权/审计同口径解析。 */
+  trustedProxyCidrs?: readonly string[];
 }
+
+/** 请求体缺省上限：32 MiB（buildApp 注释见 BuildAppOptions.bodyLimit）。 */
+export const DEFAULT_REQUEST_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 
 /** 组装 Fastify 应用：先挂关联 ID 钩子，再挂错误处理器、健康检查与路由。 */
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
@@ -48,13 +60,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     // 请求日志由 attachRequestObservability 的 onResponse 钩子统一输出（带 caller_id 与关联 ID）。
     loggerInstance: options.logger,
     disableRequestLogging: options.logger !== undefined,
+    // 覆盖框架默认 1 MiB（评审 P1）：长上下文直连面按 32 MiB 起，超限走 413。
+    bodyLimit: options.bodyLimit ?? DEFAULT_REQUEST_BODY_LIMIT_BYTES,
   });
   app.addHook('onRequest', correlationHook);
   app.setErrorHandler(errorHandler);
   registerHealthRoutes(app, options.health);
   if (options.metrics) {
     registerMetricsRoute(app, options.metrics);
-    attachRequestObservability(app, { metrics: options.metrics, logger: options.logger });
+    attachRequestObservability(app, {
+      metrics: options.metrics,
+      ...(options.logger !== undefined ? { logger: options.logger } : {}),
+      ...(options.trustedProxyCidrs !== undefined ? { trustedProxyCidrs: options.trustedProxyCidrs } : {}),
+    });
   }
   return app;
 }

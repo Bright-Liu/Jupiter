@@ -6,7 +6,7 @@ import type { AppConfig } from '../config.js';
 import { LedgerClient, createLedgerPool } from '@jupiter/ledger-client';
 
 import { BudgetStore } from './budget-store.js';
-import { PaygConfigSnapshot } from './config-snapshot.js';
+import { PAYG_CONFIG_CHANGED_CHANNEL, PaygConfigSnapshot } from './config-snapshot.js';
 import { GeminiDevProvider } from './gemini-dev-provider.js';
 import { FallbackOrchestrator } from './fallback-orchestrator.js';
 import { PaygLedgerSink } from './payg-ledger-sink.js';
@@ -42,8 +42,9 @@ import { SchedulingEventRepository } from '../scheduling/scheduling-event-reposi
  * 台账池 end；两条 Redis 连接与池的 quit 由 server.ts 关停序列统一处理
  * （payg 组件置于 capacity Redis 之后、pool 之前）。
  *
- * 管理面桥：adminBridge 携带 payg 管理路由（独立波次接线，admin/payg-routes.ts）
- * 需要的运行时组件（预算存储/快照/指标/两个仓库），server.ts 不展开消费。
+ * 管理面桥：adminBridge 携带 payg 管理路由（admin/payg-routes.ts）需要的运行时
+ * 组件（预算存储/快照/指标/两个仓库/配置失效广播）；server.ts 在 PAYG 启用时用
+ * registerPaygAdminRoutes 消费（评审 P2：此前只装配编排器、管理面从未注册）。
  */
 
 /** 关停所需的 Redis 最小结构面（与 server.ts ShutdownRedis 同形，结构化满足）。 */
@@ -65,13 +66,19 @@ export interface PaygFallbackComponents {
 /** 装配产物：编排器（注入 chat handler deps.fallback）+ 关停组件 + 管理面桥。 */
 export interface PaygFallbackAssembly extends PaygFallbackComponents {
   orchestrator: FallbackOrchestrator;
-  /** payg 管理路由的运行时组件桥（独立波次接线，本装配不注册路由）。 */
+  /**
+   * payg 管理路由的运行时组件桥（server.ts 接线 registerPaygAdminRoutes 的数据源；
+   * 评审 P2：此前从未接线，settings/policies/budget/kill-switch 四组管理 API
+   * 只存在于代码与测试，线上不可达）。
+   */
   adminBridge: {
     budget: BudgetStore;
     snapshot: PaygConfigSnapshot;
     metrics: PaygMetrics;
     settings: PaygSettingsRepository;
     policies: PaygPolicyRepository;
+    /** kill/settings 写后的配置失效广播（发布走 budget 同款连接；订阅连接只读）。 */
+    notifyConfigChange: () => Promise<void>;
   };
 }
 
@@ -185,6 +192,24 @@ export function assemblePaygFallback(deps: AssemblePaygFallbackDeps): PaygFallba
     logger,
   });
 
+  // kill switch 持久轨重播（评审 P2）：Redis kill 键无持久化保证，Redis 清空/重启后
+  // PG payg_settings.kill_switch 的全停意图会静默失效。每拍（含装配后首轮）单向
+  // 补位——PG=true 而 Redis 未置位即 setKill；PG=false/行缺失绝不主动 clear（撤销
+  // 只走管理 API 显式路径，避免误清应急全停）。失败只 warn，不影响 gauge 主流程。
+  const replayPersistedKill = async (): Promise<void> => {
+    try {
+      const record = await settingsRepository.get();
+      if (record?.killSwitch !== true) return;
+      const kill = await budget.getKill();
+      if (!kill.active) {
+        await budget.setKill('restored from persistent kill_switch (redis track lost)');
+        logger.warn({}, 'payg kill switch restored from pg kill_switch; redis track was inactive');
+      }
+    } catch (error) {
+      logger.warn({ err: error }, 'payg kill switch pg-track replay failed');
+    }
+  };
+
   // 周期 gauge 刷新（tasks 4.5）：enabled 取快照，kill 走强读（失败记 0 并 warn——
   // gauge 只服务告警规则，与逐请求判定互不影响）。
   let refreshTimer: NodeJS.Timeout | undefined;
@@ -193,6 +218,7 @@ export function assemblePaygFallback(deps: AssemblePaygFallbackDeps): PaygFallba
     if (refreshInFlight) return;
     refreshInFlight = true;
     try {
+      await replayPersistedKill();
       metrics.setEnabled(await snapshot.getEnabledGaugeValue());
       try {
         metrics.setKillSwitch((await budget.getKill()).active ? 1 : 0);
@@ -214,7 +240,19 @@ export function assemblePaygFallback(deps: AssemblePaygFallbackDeps): PaygFallba
   let stopped = false;
   return {
     orchestrator,
-    adminBridge: { budget, snapshot, metrics, settings: settingsRepository, policies: policyRepository },
+    adminBridge: {
+      budget,
+      snapshot,
+      metrics,
+      settings: settingsRepository,
+      policies: policyRepository,
+      // 配置失效广播（评审 P2 管理面接线配套）：路由写成功后调用，各副本快照收
+      // 到消息即失效缓存（TTL 兜底不变）。发布走 budget 同款连接——订阅连接纪律
+      // 是「只 subscribe + message 监听，绝不发布」，不能共用。
+      notifyConfigChange: async (): Promise<void> => {
+        await paygRedis.publish(PAYG_CONFIG_CHANGED_CHANNEL, 'payg_config_changed');
+      },
+    },
     redis: paygRedis,
     subscriberRedis,
     stop: async (): Promise<void> => {

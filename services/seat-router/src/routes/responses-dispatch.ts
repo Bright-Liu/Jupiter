@@ -44,7 +44,12 @@ import { extractPromptFingerprint, type ChatDispatchPort, type DispatchReply } f
 
 /** 非流式回程 sink：缓冲上游 JSON 字节，不劫持响应、不写客户端（AnthropicJsonSink 同构）。 */
 class ResponsesBufferSink implements RoundContentSink {
+  /** 非流式缓冲上限（字节，评审修复）：超限置 bufferExceeded、丢弃后续，内存有界。 */
+  static readonly MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
+
   private readonly chunks: Uint8Array[] = [];
+  private bufferedBytes = 0;
+  private exceeded = false;
   private headersSeen = false;
   private ended = false;
 
@@ -53,7 +58,13 @@ class ResponsesBufferSink implements RoundContentSink {
   }
 
   write(chunk: Uint8Array): void {
+    if (this.exceeded) return; // 超限丢弃：处理器按 bufferExceeded 走上游错误路径
     this.chunks.push(chunk);
+    this.bufferedBytes += chunk.byteLength;
+    if (this.bufferedBytes > ResponsesBufferSink.MAX_BUFFERED_BYTES) {
+      this.exceeded = true;
+      this.chunks.length = 0; // 超限即放掉缓冲本体
+    }
   }
 
   end(): void {
@@ -63,6 +74,11 @@ class ResponsesBufferSink implements RoundContentSink {
   /** 上游响应头是否已到达（2xx 必达；completed 但 false 属上游实现异常）。 */
   get upstreamSeen(): boolean {
     return this.headersSeen;
+  }
+
+  /** 缓冲是否超上限（处理器据此拒绝解析、按上游错误收尾）。 */
+  get bufferExceeded(): boolean {
+    return this.exceeded;
   }
 
   /** 缓冲字节解码为文本（终态后调用）。 */
@@ -215,6 +231,14 @@ export function createResponsesDispatchHandler(
       const buffer = sink as ResponsesBufferSink;
       if (!buffer.upstreamSeen) {
         throw upstreamContractError('upstream completion never arrived');
+      }
+      // 缓冲超上限（评审修复）：拒绝解析按上游错误收尾，内存不随上游体积无界。
+      if (buffer.bufferExceeded) {
+        request.log.warn(
+          { correlation_id: correlationId, model: normalized.model },
+          'responses non-stream upstream body exceeded buffered cap',
+        );
+        throw upstreamContractError('upstream completion exceeded buffered cap');
       }
       let parsed: unknown;
       try {

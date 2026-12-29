@@ -10,7 +10,9 @@ import type { CapacityDrainRecord, CapacityDrainRepository } from './capacity-dr
  * 1. drains.list() 取全部任务行；
  * 2. scope='identity' 且 status='draining' 的 targetId 直接入集合；
  * 3. scope='pod' 且 status='draining' 的 targetId 构成 drainingPods；非空时 identities.list()
- *    枚举身份并逐个 store.getState，凡 state.pod 命中 drainingPods 的 identityId 入集合；
+ *    枚举身份：先按静态属主映射（ownerMap[identityId] 命中即入集合，reserve 身份
+ *    state.pod=null 的权威归属），无映射再逐个 store.getState，凡 state.pod 命中
+ *    drainingPods 的 identityId 入集合；
  * 4. 返回集合（ReadonlySet，调用方不得改写）。
  *
  * 读次纪律：逐身份 getState 与 collectPodPending / deriveHealthyPodsFromStates 同型
@@ -27,6 +29,13 @@ export interface DrainingIdentityProviderDeps {
   identities: Pick<IdentityRepository, 'list'>;
   /** Redis 身份状态读面（state.pod 归属判定）。 */
   store: Pick<IdentityStateStore, 'getState'>;
+  /**
+   * 静态属主映射（SEAT_AGENT_OWNER_MAP，add-pool-multinode 2.3）；单节点回退缺省。
+   * Pod 排空的排除名单必须并入它：reserve 身份的 Redis state.pod 为 null（对账
+   * 播种 pod=null，busy 才写属主），只按运行态匹配会漏掉「属主=排空中 Pod」的
+   * 储备身份，新会话照常派上正在下线的 Pod（评审 P2）。
+   */
+  ownerMap?: Record<string, string>;
 }
 
 /** 排空任务行的最小结构面（测试可用窄对象替代完整仓库行）。 */
@@ -48,8 +57,16 @@ export function createDrainingIdentityProvider(
       }
     }
     if (drainingPods.size > 0) {
+      const ownerMap = deps.ownerMap ?? {};
       const records = await deps.identities.list();
       for (const record of records) {
+        // 静态归属优先（ownerMap 有映射即判）：reserve 身份 state.pod=null，靠它
+        // 才能把「属主=排空中 Pod」的储备身份拦在候选外；无映射回退运行态匹配。
+        const ownerPod = ownerMap[record.identityId];
+        if (ownerPod !== undefined) {
+          if (drainingPods.has(ownerPod)) drainingIdentityIds.add(record.identityId);
+          continue;
+        }
         const state = await deps.store.getState(record.identityId);
         if (state === null || state.pod === null) continue;
         if (drainingPods.has(state.pod)) drainingIdentityIds.add(record.identityId);

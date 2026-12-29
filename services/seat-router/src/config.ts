@@ -12,6 +12,12 @@ export interface AppConfig {
   /** 各 Pod 物理槽位容量（SLOT_CAPACITY_PODS 解析产物，podId → 槽位数）；未配置为空 map。 */
   slotCapacityPods: Record<string, number>;
   port: number;
+  /**
+   * 请求体上限（字节）（REQUEST_BODY_LIMIT_BYTES，缺省 32 MiB，最小 1 MiB）。
+   * 覆盖 Fastify 默认 1 MiB——/v1/messages 面向 Claude Code 直连，每轮重放全量
+   * 上下文，1 MiB 必然 413（评审 P1）。
+   */
+  requestBodyLimitBytes: number;
   nodeEnv?: string;
   /**
    * seat-agent 服务基址（SEAT_AGENT_URL）。与 seatAgentToken 同时配置时启用
@@ -224,6 +230,8 @@ const EnvSchema = z.object({
   TRUSTED_PROXY_CIDRS: z.string().optional(),
   SLOT_CAPACITY_PODS: z.string().optional(),
   PORT: z.coerce.number().int().positive().optional(),
+  // 请求体上限（评审 P1）：Fastify 默认 1 MiB 卡死长上下文，允许部署侧按需放宽。
+  REQUEST_BODY_LIMIT_BYTES: z.coerce.number().int().min(1024 * 1024).optional(),
   NODE_ENV: z.string().optional(),
   SEAT_AGENT_URL: z.string().trim().min(1).optional(),
   SEAT_AGENT_SERVICE_TOKEN: z.string().trim().min(1).optional(),
@@ -268,6 +276,9 @@ const EnvSchema = z.object({
 
 /** 本地回合超时缺省值（毫秒）：默认续期开启时 90s < 120s TTL，升级即兼容。 */
 export const DEFAULT_DISPATCH_ROUND_TIMEOUT_MS = 90_000;
+
+/** 请求体缺省上限（字节）：与 app.ts DEFAULT_REQUEST_BODY_LIMIT_BYTES 同值（32 MiB，评审 P1）。 */
+export const DEFAULT_REQUEST_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 
 /** 并发租约 TTL 缺省值（毫秒）：dispatch-service DEFAULT_LEASE_TTL_MS 同值（配置显式化）。 */
 export const DEFAULT_DISPATCH_LEASE_TTL_MS = 120_000;
@@ -373,6 +384,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     trustedProxyCidrs: splitEnvList(values.TRUSTED_PROXY_CIDRS),
     slotCapacityPods: parseSlotCapacityPods(values.SLOT_CAPACITY_PODS),
     port: values.PORT ?? 3000,
+    requestBodyLimitBytes: values.REQUEST_BODY_LIMIT_BYTES ?? DEFAULT_REQUEST_BODY_LIMIT_BYTES,
     nodeEnv: values.NODE_ENV,
     seatAgentUrl: values.SEAT_AGENT_URL,
     seatAgentToken: values.SEAT_AGENT_SERVICE_TOKEN,

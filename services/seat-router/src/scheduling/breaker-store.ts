@@ -165,16 +165,24 @@ export class SchedulingBreakerStore {
    * restored_by=actor。无行或本就 inactive 返回 false 且不写任何东西（幂等：重复恢复
    * 只生效一次）。事件 kind=channel_restored（恢复唯一 kind，见类头注释），reason 沿用
    * 熔断时的 reason_class，恢复人另见 actor 与 details.scope。
+   *
+   * 并发守卫（评审 P2）：UPDATE 带 `AND active = true` 条件并以 RETURNING 判定——
+   * readRow 与 UPDATE 之间并发落下的 freeze（如 hv 整池熔断/通道冻结）不再被恢复
+   * 无条件覆盖回 inactive；并发双 restore 也只在第一个生效分支写事件与指标。
    */
   async restore(scope: BreakerScope, input: BreakerRestoreInput): Promise<boolean> {
     const existing = await this.readRow(scope);
     if (!existing || !existing.active) return false;
-    await this.runner.query(
+    const updated = await this.runner.query(
       `UPDATE seat_control.scheduling_breakers
        SET active = false, restored_at = now(), restored_by = $2
-       WHERE scope = $1`,
+       WHERE scope = $1 AND active = true
+       RETURNING scope`,
       [scope, input.actor]
     );
+    // 0 行=读到的 active 行已被并发 freeze 翻回 true 之外的其他方动过（或已恢复）：
+    // 按幂等 no-op 返回 false，不写事件、不计数。
+    if (updated.rows.length === 0) return false;
     await this.events.append({
       kind: 'channel_restored',
       reason: existing.reason_class ?? undefined,

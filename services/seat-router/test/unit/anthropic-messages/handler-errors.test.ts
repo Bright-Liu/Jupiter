@@ -108,8 +108,9 @@ describe('终态映射矩阵（tasks 4.1）', () => {
     expect(events.at(-1)).toBe('error');
     expect(result.payload).not.toContain('message_stop');
     // 上游 502 断流按 api_error 分类（429/过载才归 overloaded_error）。
+    // 评审修复：对外只出固定文案，上游原文不透传（脱敏纪律与 chat/responses 面对齐）。
     expect(result.payload).toContain('api_error');
-    expect(result.payload).toContain('upstream stream failed');
+    expect(result.payload).toContain('upstream stream error');
   });
 });
 

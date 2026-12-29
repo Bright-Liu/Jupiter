@@ -209,7 +209,8 @@ describe('流中错误路径（tasks 4.4）', () => {
     ]);
     expect(events.find((e) => e.event === 'error')?.data).toEqual({
       type: 'error',
-      error: { type: 'api_error', message: '上游流中错误演示' },
+      // 评审修复：上游原文（上游流中错误演示）只进服务端日志，事件帧出固定文案。
+      error: { type: 'api_error', message: 'upstream stream error' },
     });
     expect(result.payload).not.toContain('message_stop');
     expect(result.payload).not.toContain('message_delta');
@@ -228,7 +229,8 @@ describe('流中错误路径（tasks 4.4）', () => {
     expect(result.headers['content-type']).toContain('application/json');
     expect(result.json()).toEqual({
       type: 'error',
-      error: { type: 'overloaded_error', message: '上游过载演示' },
+      // 评审修复：上游原文（上游过载演示）只进服务端日志，信封出固定文案。
+      error: { type: 'overloaded_error', message: 'upstream service overloaded' },
     });
     // 结构化错误路径也带三关联头。
     const correlationId = result.headers['x-request-id'];
@@ -250,7 +252,8 @@ describe('流中错误路径（tasks 4.4）', () => {
     const events = parseSse(result.payload);
     expect(events.find((e) => e.event === 'error')?.data).toEqual({
       type: 'error',
-      error: { type: 'overloaded_error', message: 'upstream rate limit hit (演示)' },
+      // 评审修复：分类仍按上游原文判定（rate limit → overloaded），文案固定。
+      error: { type: 'overloaded_error', message: 'upstream service overloaded' },
     });
   });
 });

@@ -4,6 +4,8 @@ import { findMetricDefinition, metricNameSchema } from '@jupiter/contracts';
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { resolveSourceIp } from '../admission/source-ip.js';
+
 /**
  * 指标注册表与请求可观测钩子（specs/platform-operations「可观测与敏感信息保护」、brief Task 8 Step 2）。
  *
@@ -169,13 +171,27 @@ export function registerMetricsRoute(app: FastifyInstance, metrics: ServiceMetri
  */
 export function attachRequestObservability(
   app: FastifyInstance,
-  deps: { metrics: ServiceMetrics; logger?: { info(obj: object, msg: string): void } }
+  deps: {
+    metrics: ServiceMetrics;
+    logger?: { info(obj: object, msg: string): void };
+    /**
+     * 可信代理网段（TRUSTED_PROXY_CIDRS）；提供时 source_ip 经 resolveSourceIp 解析，
+     * 与鉴权/管理审计口径一致（评审修复：旧 request.ip 在代理后恒记 LB 地址，
+     * 「鉴权失败日志」归因失真）；缺省保持旧行为（直连对端）。
+     */
+    trustedProxyCidrs?: readonly string[];
+  }
 ): void {
   app.addHook('onResponse', async (request: FastifyRequest, reply: FastifyReply) => {
     // 路由标签用模板（routeOptions.url），未匹配路由固定记 unmatched，防止 404 路径打爆标签基数。
     const route = request.routeOptions?.url ?? 'unmatched';
     const durationMs = Math.round(reply.elapsedTime * 100) / 100;
     const callerId = request.caller?.callerId;
+    // 来源 IP 与鉴权同口径：可信代理网段内才采信 X-Forwarded-For（resolveSourceIp）。
+    const sourceIp =
+      deps.trustedProxyCidrs !== undefined
+        ? resolveSourceIp(request.ip, request.headers['x-forwarded-for'], deps.trustedProxyCidrs)
+        : request.ip;
     const observation: ResponseObservation = {
       route,
       statusCode: reply.statusCode,
@@ -190,7 +206,7 @@ export function attachRequestObservability(
         duration_ms: durationMs,
         caller_id: callerId ?? ANONYMOUS_CALLER_ID,
         correlation_id: request.correlationId,
-        source_ip: request.ip,
+        source_ip: sourceIp,
         ...(request.rejectionCode !== undefined ? { error_code: request.rejectionCode } : {}),
         ...(request.admittedModel !== undefined ? { model: request.admittedModel } : {}),
       },

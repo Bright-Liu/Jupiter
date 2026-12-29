@@ -88,6 +88,13 @@ export type SeatDispatchResult =
       /** 上游错误文本（截断后），供错误分类器做模式匹配；不进调用方响应体。 */
       message?: string;
       retryable: boolean;
+      /**
+       * 上游 429 携带的重置时刻（epoch 毫秒；缺省=上游未提供）。来源为防御式提取
+       * （Retry-After 响应头秒值 / 错误体 reset_time ISO 串或 epoch、retry_after_ms），
+       * 评审修复：fault-handler 的 resetTime 形参已就绪但此前无任何调用点传入，
+       * 服务端 reset 明确时身份被多冻（兜底最长 7 天），白白收缩池容量。
+       */
+      upstreamResetTimeMs?: number;
     };
 
 /** seat-agent 客户端端口：调度侧只依赖本接口，不感知上游通道实现（真实 agent / fake）。 */

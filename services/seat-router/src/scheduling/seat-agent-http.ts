@@ -68,6 +68,48 @@ function extractErrorCode(bodyText: string | undefined): string | undefined {
   return undefined;
 }
 
+/**
+ * 429 的服务端重置时刻提取（评审修复，防御式可空）：
+ * - Retry-After 响应头：秒数（数字）或 HTTP-date；
+ * - 错误体 JSON 的 reset_time（epoch 秒/毫秒或 ISO 串）与 retry_after_ms（毫秒）。
+ * 任一可解析即返回 epoch 毫秒；全不可解析返回 undefined（调用方走默认兜底推算）。
+ */
+function extractResetTimeMs(retryAfterHeader: string | null, bodyText: string | undefined): number | undefined {
+  if (retryAfterHeader !== null) {
+    const seconds = Number(retryAfterHeader.trim());
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Date.now() + seconds * 1000;
+    }
+    const asDate = Date.parse(retryAfterHeader.trim());
+    if (!Number.isNaN(asDate)) return asDate;
+  }
+  if (bodyText === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(bodyText);
+    if (typeof parsed !== 'object' || parsed === null) return undefined;
+    const source = parsed as Record<string, unknown>;
+    const error = typeof source.error === 'object' && source.error !== null ? (source.error as Record<string, unknown>) : source;
+    for (const key of ['reset_time', 'resetTime', 'reset_at']) {
+      const raw = error[key];
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        // 10^12 以上按毫秒，以下按秒（两形态都防误判）。
+        return raw > 1e12 ? raw : raw * 1000;
+      }
+      if (typeof raw === 'string' && raw.length > 0) {
+        const asDate = Date.parse(raw);
+        if (!Number.isNaN(asDate)) return asDate;
+      }
+    }
+    const retryAfterMs = error['retry_after_ms'] ?? error['retryAfterMs'];
+    if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+      return Date.now() + retryAfterMs;
+    }
+  } catch {
+    // 非 JSON 错误体：无重置时刻可提取。
+  }
+  return undefined;
+}
+
 export interface HttpSeatAgentOptions {
   /** seat-agent 服务基址（如 `http://seat-agent.jupiter.svc:8790`），不带尾斜杠。 */
   baseUrl: string;
@@ -137,6 +179,11 @@ export class HttpSeatAgent implements SeatAgentClient {
       if (!upstream.ok) {
         const rawText = await upstream.text().catch(() => undefined);
         const message = truncateMessage(rawText);
+        // 429 的服务端重置时刻（评审修复）：缺省走各处置分支默认兜底推算。
+        const resetTimeMs =
+          upstream.status === 429
+            ? extractResetTimeMs(upstream.headers.get('retry-after'), rawText)
+            : undefined;
         return {
           ok: false,
           outcome: 'upstream_error',
@@ -145,6 +192,7 @@ export class HttpSeatAgent implements SeatAgentClient {
           ...(message !== undefined ? { message } : {}),
           // 429 与 5xx 视为暂态（重试有意义）；4xx 配置/输入类问题不可重试。
           retryable: upstream.status === 429 || upstream.status >= 500,
+          ...(resetTimeMs !== undefined ? { upstreamResetTimeMs: resetTimeMs } : {}),
         };
       }
 

@@ -139,6 +139,12 @@ export type UpstreamFaultDisposition = (input: {
   message?: string;
   model: string;
   correlationId: string;
+  /**
+   * 上游 429 携带的重置时刻（epoch 毫秒；缺省=上游未提供）。评审修复接线：
+   * HttpSeatAgent 防御式提取（Retry-After 头/错误体字段），handle429 的
+   * resetTime 优先语义自本字段生效，此前唯一调用点从不传入、承诺成死路径。
+   */
+  upstreamResetTimeMs?: number;
 }) => Promise<void>;
 
 /** 首次派发成功后的绑定 reason（无既有绑定时 StickyManager.bind 不记事件）。 */
@@ -363,9 +369,31 @@ export class DispatchService {
     // 占用成功 → 属主解析（多节点查表；fail-closed=映射缺条目/模板缺失 → 503 不发起
     // agent 调用，design D4），CAS busy（pod=执行属主；单节点=本实例）。
     // 迁移失败不阻断派发：租约已持有，照常进行。
-    const owner = this.resolveOwner?.(identityId) ?? null;
-    if (owner === null && this.resolveOwner !== undefined) {
-      throw new SchedulingUnavailableError('dispatch owner unresolved for identity', 30);
+    // 属主解析的两条失败路径（resolver 抛错/返回 null）都必须先释放刚占到的租约再拒绝：
+    // 此处尚在租约续期 try/finally 之前，直接抛会把并发坑占满 TTL（maxConcurrency=1 时
+    // 即整身份锁死，评审 P0）。拒绝走 dispatch_unavailable 事件 reason=owner_unresolved
+    // （seat-agent-directory 头注释承诺、此前从未落地）。
+    let owner: { podName: string; baseUrl: string } | null = null;
+    if (this.resolveOwner !== undefined) {
+      let resolveFailure: unknown = null;
+      try {
+        owner = this.resolveOwner(identityId);
+      } catch (error) {
+        resolveFailure = error;
+      }
+      if (resolveFailure !== null || owner === null) {
+        await this.store.releaseInflightLease(identityId, leaseId);
+        await this.events.append({
+          identityId,
+          callerId: req.callerId,
+          kind: 'dispatch_unavailable',
+          reason: 'owner_unresolved',
+          correlationId: req.correlationId,
+          details: { model: req.model, stage: 'owner', retryAfterSeconds: 30, leaseId },
+        });
+        if (resolveFailure !== null) throw resolveFailure;
+        throw new SchedulingUnavailableError('dispatch owner unresolved for identity', 30);
+      }
     }
     await this.casTransition(identityId, () => this.busyEntry(owner?.podName ?? null));
 
@@ -580,15 +608,24 @@ export class DispatchService {
       return this.finishCancelledOrTimeout(req, identityId, leaseId, 'timeout');
     }
 
-    // upstream_error：释放租约 + 记事件，不换号、不迁移状态；身份级故障处置（429/403
-    // 分类）经装配的 onUpstreamError 回调（FaultHandler 接线点）在此之后执行——租约与
-    // 台账收尾不因处置抛错而缺页。缺省（未装配回调）维持旧行为：只释放不处置。
+    // upstream_error：释放租约 + 记事件，不换号；CAS 回 warm_idle（与取消/超时同款
+    // RELEASE_BLOCKING_STATES 守卫，故障处置态不被盲写回）——否则 server_5xx/未知
+    // 429/model_deny_403 等无状态迁移的失败类让身份停在 busy，Pod 排空的 busy 判据
+    // 随之永远等不到 completed（评审 P1）。身份级故障处置（429/403 分类）经装配的
+    // onUpstreamError 回调（FaultHandler 接线点）在此之后执行——状态先回 warm_idle、
+    // 处置再按自身语义迁移；租约与台账收尾不因处置抛错而缺页。缺省（未装配回调）
+    // 维持旧行为：只释放不处置。
     await this.store.releaseInflightLease(identityId, leaseId);
     await this.appendFinished(req, identityId, 'upstream_error', {
       leaseId,
       errorClass: result.errorClass,
       httpStatus: result.httpStatus,
     });
+    await this.casTransition(
+      identityId,
+      (current) => this.warmIdleEntry(current),
+      (current) => this.abandonReleaseOnFaultState(current)
+    );
     if (this.onUpstreamError !== undefined) {
       await this.onUpstreamError({
         identityId,
@@ -597,6 +634,9 @@ export class DispatchService {
         message: result.message,
         model: req.model,
         correlationId: req.correlationId,
+        ...(result.upstreamResetTimeMs !== undefined
+          ? { upstreamResetTimeMs: result.upstreamResetTimeMs }
+          : {}),
       });
     }
     return {

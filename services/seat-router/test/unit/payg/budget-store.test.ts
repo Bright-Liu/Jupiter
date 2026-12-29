@@ -34,7 +34,23 @@ import {
 /** 基准时刻：2026-12-28T10:00:00Z（周一；月内、非窗口边界，断言好算）。 */
 const T0 = Date.UTC(2026, 11, 28, 10, 0, 0);
 
+/** 跨窗口结算用结算时刻：次日 00:30 UTC（跨日/跨月，评审修复用例）。 */
+const T1_NEXT_WINDOW = Date.UTC(2026, 11, 29, 0, 30, 0);
+
 const POLICY = 'pol-test-policy';
+
+/**
+ * settle 现按预留键内的 atMs 还原窗口（评审修复）：测试需先种预留键。
+ * 值形态与 reserve() 写入一致：{policyId, tokens, atMs}。
+ */
+async function seedReserve(
+  fake: FakeBudgetRedis,
+  attemptId: string,
+  atMs: number,
+  tokens = 100
+): Promise<void> {
+  await fake.set(`payg:reserve:${attemptId}`, JSON.stringify({ policyId: POLICY, tokens, atMs }));
+}
 
 // ---------------------------------------------------------------------------
 // 决策表（decideReserve）
@@ -399,6 +415,7 @@ describe('BudgetStore 脚本注册与 KEYS/ARGV 组装', () => {
   it('settle 组装三键与 reserved/used/TTL ARGV；applied=1 → settled=true', async () => {
     const { store, fake } = buildStore();
     const attemptId = 'att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff';
+    await seedReserve(fake, attemptId, T0);
     const outcome = await store.settle({ policyId: POLICY, attemptId, reservedTokens: 100, usedTokens: 77 }, T0);
     expect(outcome).toEqual({ settled: true });
     const { keys, argv } = fake.paygSettleCalls[0]!;
@@ -413,21 +430,44 @@ describe('BudgetStore 脚本注册与 KEYS/ARGV 组装', () => {
     expect(argv[3]).toBe(PAYG_MONTH_TTL_SECONDS);
   });
 
+  it('跨窗口结算按预留时刻还原窗口键（评审修复）：23:59 预留、次日结算仍释放旧窗口', async () => {
+    const { store, fake } = buildStore();
+    const attemptId = 'att_1f1e2d3c-4b5a-6987-8899-aabbccddeeff';
+    await seedReserve(fake, attemptId, T0);
+    // 结算时刻已跨日/跨月：窗口键必须仍指向预留时的 2026-12-28 / 2026-12，
+    // 否则释放钳制打在新窗口（release=0，旧窗口 reserved_tokens 残留到 TTL），
+    // 用量还误记入新窗口。
+    const outcome = await store.settle(
+      { policyId: POLICY, attemptId, reservedTokens: 100, usedTokens: 90 },
+      T1_NEXT_WINDOW
+    );
+    expect(outcome).toEqual({ settled: true });
+    const { keys, argv } = fake.paygSettleCalls[0]!;
+    expect(keys[0]).toBe(`payg:budget:${POLICY}:day:2026-12-28`);
+    expect(keys[1]).toBe(`payg:budget:${POLICY}:month:2026-12`);
+    expect(argv[0]).toBe(100);
+    expect(argv[1]).toBe(90);
+  });
+
   it('settle applied=0（预留键不存在：重复结算或已过期）→ 幂等 no-op 结果', async () => {
     const { store, fake } = buildStore();
     fake.settleReturn = [0];
+    // 预留键已消失（GET 即空）：不进脚本，直接 no_reservation 幂等返回。
     await expect(
       store.settle(
         { policyId: POLICY, attemptId: 'att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff', reservedTokens: 10, usedTokens: 0 },
         T0
       )
     ).resolves.toEqual({ settled: false, reason: 'no_reservation' });
+    expect(fake.paygSettleCalls).toHaveLength(0);
   });
 
   it('attemptId 允许 contracts 形态与 design 5.3 派生 `-payg` 后缀形态', async () => {
     const { store, fake } = buildStore();
+    const attemptId = 'att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff-payg';
+    await seedReserve(fake, attemptId, T0, 1);
     await store.settle(
-      { policyId: POLICY, attemptId: 'att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff-payg', reservedTokens: 1, usedTokens: 0 },
+      { policyId: POLICY, attemptId, reservedTokens: 1, usedTokens: 0 },
       T0
     );
     expect(fake.paygSettleCalls[0]!.keys[2]).toBe('payg:reserve:att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff-payg');
@@ -527,8 +567,9 @@ describe('BudgetStore Redis 抛错不吞（design 6.4 fail closed 的存储层�
   it('settle 脚本抛错 → 原样上抛', async () => {
     const { store, fake } = buildStore();
     fake.settleError = new Error('redis down');
+    await seedReserve(fake, 'att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff', T0, 10);
     await expect(
-      store.settle({ policyId: POLICY, attemptId: base.attemptId, reservedTokens: 10, usedTokens: 0 }, T0)
+      store.settle({ policyId: POLICY, attemptId: 'att_0f1e2d3c-4b5a-6987-8899-aabbccddeeff', reservedTokens: 10, usedTokens: 0 }, T0)
     ).rejects.toThrow('redis down');
   });
 

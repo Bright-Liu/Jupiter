@@ -164,15 +164,36 @@ export interface DispatchReply {
  * 回程 sink：上游响应头/字节到 Fastify 原始响应的直通通道。
  * 首次 onHeaders 劫持响应（此后 Fastify 不再接管），写头带上 correlationHook 已设的
  * 关联响应头；write/end 全部带 writableEnded/destroyed 防护（取消/超时截断安全）。
+ *
+ * 写出上限（评审修复）：慢客户端消费慢于上游产出时，字节积压在 Node 写缓冲只有
+ * 回合超时（90s）兜底；累计写出超上限即回调 onExceeded（处理器 abort 回合截流），
+ * 后续 write 变 no-op，内存有界。
  */
 export class ReplyContentSink implements RoundContentSink {
-  private started = false;
+  /** 累计写出上限（字节）：32 MiB 量级，超限截流（见类注释）。 */
+  static readonly MAX_WRITTEN_BYTES = 32 * 1024 * 1024;
 
-  constructor(private readonly reply: DispatchReply) {}
+  private started = false;
+  private writtenBytes = 0;
+  private exceeded = false;
+
+  /**
+   * 写出超限回调（可选）：处理器接 controller.abort——回合按取消路径收尾
+   * （已发头即截断流），不再继续往慢客户端写。
+   */
+  constructor(
+    private readonly reply: DispatchReply,
+    private readonly onExceeded?: () => void,
+  ) {}
 
   /** 响应头是否已写出（调用方据此区分「可走结构化错误」与「只能截断流」）。 */
   get headersSent(): boolean {
     return this.started;
+  }
+
+  /** 累计写出是否已超上限（超限后 write no-op；观测/日志用）。 */
+  get writeExceeded(): boolean {
+    return this.exceeded;
   }
 
   onHeaders(info: RoundContentHeaders): void {
@@ -186,8 +207,14 @@ export class ReplyContentSink implements RoundContentSink {
   }
 
   write(chunk: Uint8Array): void {
+    if (this.exceeded) return; // 超限后丢弃：回合已被 abort 截流，字节不再进写缓冲
     if (!this.reply.raw.writableEnded && !this.reply.raw.destroyed) {
       this.reply.raw.write(Buffer.from(chunk));
+      this.writtenBytes += chunk.byteLength;
+      if (this.writtenBytes > ReplyContentSink.MAX_WRITTEN_BYTES) {
+        this.exceeded = true;
+        this.onExceeded?.();
+      }
     }
   }
 
@@ -289,7 +316,15 @@ export function createChatCompletionsHandler(
     request.raw.on('aborted', abort);
     request.raw.on('error', abort);
 
-    const sink = new ReplyContentSink(reply);
+    const sink = new ReplyContentSink(reply, () => {
+      // 写出超上限（慢客户端 + 大回程）：abort 回合让派发按取消路径收尾（已发头即
+      // 截断流），并留结构化 warn 供排障（评审修复：内存只在 90s 回合超时兜底下堆积）。
+      request.log.warn(
+        { correlation_id: request.correlationId, model },
+        'chat reply write budget exceeded; aborting round to bound memory',
+      );
+      controller.abort();
+    });
     // PAYG 兜底（add-payg-fallback-guard tasks 3.6）：每次 handler 调用最多触发一次
     // （局部布尔防重入，design 5.3）；三处触发点见下——其余分支（completed/cancelled、
     // 400 透传、其他 upstream 状态码、headersSent 之后）绝不触发。
@@ -472,11 +507,12 @@ export interface FaultDispositionDeps {
  * 处置范围：仅 429/403（其余状态码——含 5xx——不是身份问题，不处置；spec 红线
  * 「Google 5xx MUST NOT 被当作用户额度耗尽」）。429 三类全走 handle429（unknown 只
  * 记事件）；403 仅四类可处置类别走 handle403，unknown 静默跳过（无处置语义）。
- * resetTime 待 E3 给出上游重置时刻形态后接入，当前按各分支默认兜底推算。
+ * resetTime 已接线（评审修复）：HttpSeatAgent 防御式提取 Retry-After 头/错误体
+ * reset_time 字段，上游明确时优先于默认兜底推算；上游未提供仍按各分支默认。
  */
 export function createUpstreamFaultDisposition(deps: FaultDispositionDeps): UpstreamFaultDisposition {
   return async function disposeUpstreamFault(input): Promise<void> {
-    const { identityId, httpStatus, errorClass, message, model, correlationId } = input;
+    const { identityId, httpStatus, errorClass, message, model, correlationId, upstreamResetTimeMs } = input;
     if (httpStatus !== 429 && httpStatus !== 403) return;
 
     let rules = DEFAULT_CLASSIFICATION_RULES;
@@ -492,7 +528,12 @@ export function createUpstreamFaultDisposition(deps: FaultDispositionDeps): Upst
     if (httpStatus === 429) {
       // 分类器对 429 只产出 quota/rate_limit/unknown 三类（类型面收口在此显式收敛）。
       if (kind === 'quota_429' || kind === 'rate_limit_429' || kind === 'unknown') {
-        await deps.handler.handle429(identityId, kind, { correlationId });
+        // resetTime 接线（评审修复）：上游明确重置时刻优先于默认兜底推算，身份不再
+        // 被多冻（quota 默认 7 天、rate_limit 默认退避阶梯）。上游未提供时保持旧行为。
+        await deps.handler.handle429(identityId, kind, {
+          correlationId,
+          ...(upstreamResetTimeMs !== undefined ? { resetTime: new Date(upstreamResetTimeMs) } : {}),
+        });
       }
       return;
     }

@@ -35,7 +35,13 @@ import { mapOpenAiUsage, mapStopReason } from './anthropic-translate.js';
 /** 流中错误的渲染载荷（tasks 4.4：api_error / overloaded_error 二分类）。 */
 export interface ResolvedStreamError {
   type: 'api_error' | 'overloaded_error';
+  /**
+   * 对外固定文案（评审修复）：不透传上游原文——outcome/错误帧携带的上游文本
+   * 可能含端点、配额与内部细节，chat/responses 面均为固定文案，本面对齐。
+   */
   message: string;
+  /** 上游原文（仅服务端日志排障）：绝不进响应体或事件帧。 */
+  upstreamMessage?: string;
 }
 
 /** 上游 OpenAI SSE 逻辑事件（由 chunk JSON 归一）。 */
@@ -58,7 +64,10 @@ class UpstreamSseParser {
 
   /** 喂入上游原始字节，返回本次完整到达的 SSE 事件 data 载荷列表。 */
   push(chunk: Uint8Array): string[] {
-    this.buffer += this.decoder.decode(chunk, { stream: true });
+    // CRLF 归一（评审修复，与 protocol/responses-translate 同款）：SSE 规范允许
+    // \r\n 行尾，上游用 CRLF 时找不到 '\n\n' 边界、所有帧被静默丢弃，客户端拿到
+    // 空回复且无错误信号。
+    this.buffer = (this.buffer + this.decoder.decode(chunk, { stream: true })).replace(/\r\n/g, '\n');
     return this.drain();
   }
 
@@ -121,18 +130,26 @@ function toStreamEvent(data: string): UpstreamStreamEvent | 'done' | null {
 export function classifyStreamError(error: unknown): ResolvedStreamError {
   if (typeof error === 'object' && error !== null) {
     const source = error as Record<string, unknown>;
-    const message =
-      typeof source.message === 'string' && source.message !== '' ? source.message : 'upstream stream error';
+    const raw =
+      typeof source.message === 'string' && source.message !== '' ? source.message : undefined;
     const declared = typeof source.type === 'string' ? source.type : '';
-    const overloaded = declared === 'overloaded_error' || /overload|rate.?limit/i.test(message);
-    return { type: overloaded ? 'overloaded_error' : 'api_error', message };
+    const overloaded = declared === 'overloaded_error' || (raw !== undefined && /overload|rate.?limit/i.test(raw));
+    // 分类用上游原文（overload 判定），对外只出固定文案（脱敏纪律，见接口注释）。
+    return overloaded
+      ? { type: 'overloaded_error', message: 'upstream service overloaded', ...(raw !== undefined ? { upstreamMessage: raw } : {}) }
+      : { type: 'api_error', message: 'upstream stream error', ...(raw !== undefined ? { upstreamMessage: raw } : {}) };
   }
   return { type: 'api_error', message: 'upstream stream error' };
 }
 
 /** 非流式回程 sink：缓冲上游 JSON 字节，不劫持响应、不写客户端。 */
 export class AnthropicJsonSink implements RoundContentSink {
+  /** 非流式缓冲上限（字节，评审修复）：超限置 bufferExceeded、丢弃后续，内存有界。 */
+  static readonly MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
+
   private readonly chunks: Uint8Array[] = [];
+  private bufferedBytes = 0;
+  private exceeded = false;
   private headersSeen = false;
   private ended = false;
 
@@ -141,7 +158,13 @@ export class AnthropicJsonSink implements RoundContentSink {
   }
 
   write(chunk: Uint8Array): void {
+    if (this.exceeded) return; // 超限丢弃：处理器按 bufferExceeded 走上游错误路径
     this.chunks.push(chunk);
+    this.bufferedBytes += chunk.byteLength;
+    if (this.bufferedBytes > AnthropicJsonSink.MAX_BUFFERED_BYTES) {
+      this.exceeded = true;
+      this.chunks.length = 0; // 超限即放掉缓冲本体
+    }
   }
 
   end(): void {
@@ -151,6 +174,11 @@ export class AnthropicJsonSink implements RoundContentSink {
   /** 上游响应头是否已到达（2xx 必达；completed 但 false 属上游实现异常）。 */
   get upstreamSeen(): boolean {
     return this.headersSeen;
+  }
+
+  /** 缓冲是否超上限（处理器据此拒绝解析、按上游错误收尾）。 */
+  get bufferExceeded(): boolean {
+    return this.exceeded;
   }
 
   /** 缓冲字节解码为文本（终态后调用）。 */
@@ -196,6 +224,12 @@ export class AnthropicTranslateSink implements RoundContentSink {
     private readonly reply: DispatchReply,
     private readonly model: string,
     private readonly correlationId: string,
+    /**
+     * 上游错误帧观测回调（评审修复配套）：sink 内部捕获流中错误时带上分类结果
+     * （含仅日志用途的 upstreamMessage）调用一次；处理器接 request.log 落服务端
+     * 日志。缺省不回调（测试可直接 3 参构造）。
+     */
+    private readonly onUpstreamError?: (resolved: ResolvedStreamError) => void,
   ) {}
 
   onHeaders(_info: RoundContentHeaders): void {
@@ -270,6 +304,7 @@ export class AnthropicTranslateSink implements RoundContentSink {
     if (event.error !== undefined) {
       // 上游 error 帧（tasks 4.4）：已发头 → ERROR 路径发 error 帧；未发头 → 记录待转 JSON。
       const resolved = classifyStreamError(event.error);
+      this.onUpstreamError?.(resolved);
       if (this.clientStarted) {
         this.failStream(resolved);
       } else if (this.streamError === null) {

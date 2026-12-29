@@ -517,10 +517,30 @@ export class BudgetStore {
     assertNonNegativeInt(input.reservedTokens, 'reservedTokens');
     assertNonNegativeInt(input.usedTokens, 'usedTokens');
 
+    // 跨窗口结算（评审 P2）：两窗口键必须按预留时刻（reserveValue.atMs）还原，而非
+    // 结算时刻——23:59 预留、00:00 结算时按结算时刻构键，释放钳制打在毫无预留的新
+    // 窗口（release=0，旧窗口 reserved_tokens 残留到 TTL），用量还误记入新窗口。
+    // 预留值写入后不可变，先 GET 再 EVAL 不破坏原子性：两步之间键过期时 EVAL 的
+    // EXISTS 检查照常按 no_reservation 幂等收敛。
+    const reserveK = this.reserveKey(input.policyId, input.attemptId);
+    const reserveRaw = await this.redis.get(reserveK);
+    if (reserveRaw === null) {
+      return { settled: false, reason: 'no_reservation' };
+    }
+    let windowBaseMs = nowMs;
+    try {
+      const parsed = JSON.parse(reserveRaw) as { atMs?: unknown };
+      if (typeof parsed.atMs === 'number' && Number.isFinite(parsed.atMs)) {
+        windowBaseMs = parsed.atMs;
+      }
+    } catch {
+      // 预留值形态异常（理论不可达）：退回结算时刻窗口，不阻断结算。
+    }
+
     const result = await this.redis.paygSettle(
-      this.dayKey(input.policyId, nowMs),
-      this.monthKey(input.policyId, nowMs),
-      this.reserveKey(input.policyId, input.attemptId),
+      this.dayKey(input.policyId, windowBaseMs),
+      this.monthKey(input.policyId, windowBaseMs),
+      reserveK,
       input.reservedTokens,
       input.usedTokens,
       PAYG_DAY_TTL_SECONDS,

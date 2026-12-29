@@ -10,6 +10,7 @@ import { ConcurrencyLimiter } from './admission/concurrency-limiter.js';
 import { attachLeaseReleaseHooks, createAdmissionHook } from './admission/pipeline.js';
 import { RpmLimiter } from './admission/rpm-limiter.js';
 import { registerAdminRoutes } from './admin/routes.js';
+import { registerPaygAdminRoutes } from './admin/payg-routes.js';
 import { registerSchedulingAdminRoutes } from './admin/scheduling-routes.js';
 import { AuditRepository } from './audit/audit-repository.js';
 import { registerInferenceRoutes, buildApp, type InferenceRouteDeps } from './app.js';
@@ -218,7 +219,15 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
       await redis.ping();
     },
   };
-  const app = buildApp({ logger, metrics, health: healthCheckers });
+  const app = buildApp({
+    logger,
+    metrics,
+    health: healthCheckers,
+    // 请求体上限（评审 P1）：Fastify 默认 1 MiB 卡死长上下文直连面，缺省 32 MiB。
+    bodyLimit: config.requestBodyLimitBytes,
+    // 请求日志来源 IP 与鉴权/审计同口径（评审修复）：可信代理网段内才采信 XFF。
+    trustedProxyCidrs: config.trustedProxyCidrs,
+  });
   registerAdminRoutes(app, {
     adminTokens: config.adminTokens,
     opsTokens: config.opsTokens,
@@ -273,6 +282,23 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
   let paygFallback: ReturnType<typeof assemblePaygFallback> | undefined;
   if (config.paygFallbackEnabled) {
     paygFallback = assemblePaygFallback({ config, pool, logger, registry: metrics.registry });
+    // PAYG 管理面接线（评审 P2：此前只装配编排器，registerPaygAdminRoutes 无调用点，
+    // settings/policies/budget/kill-switch 四组管理 API 线上不可达，二次确认门与
+    // 急停端点全部失效）。PAYG 启用即注册，鉴权口径与其余 admin 面同源。
+    if (paygFallback !== undefined) {
+      const bridge = paygFallback.adminBridge;
+      registerPaygAdminRoutes(app, {
+        adminTokens: config.adminTokens,
+        opsTokens: config.opsTokens,
+        trustedProxyCidrs: config.trustedProxyCidrs,
+        settings: bridge.settings,
+        policies: bridge.policies,
+        budget: bridge.budget,
+        audit,
+        logger,
+        notifyConfigChange: bridge.notifyConfigChange,
+      });
+    }
   }
   let dispatchHandler: ReturnType<typeof assembleDispatchStack> | undefined;
   let schedulingRedis: ShutdownRedis | undefined;
@@ -428,6 +454,8 @@ function assembleDispatchStack(deps: {
   responses: InferenceRouteDeps['responses'];
   background: SchedulingBackgroundComponents;
 } {
+  // 属主映射是否已配置（多节点语义总开关）：排空排除名单与属主目录两处共用。
+  const ownerMapConfigured = Object.keys(deps.seatAgentOwnerMap ?? {}).length > 0;
   const identityRepository = new IdentityRepository(deps.pool);
   const dispatchStore = new IdentityStateStore({ redis: deps.redis, metrics: deps.metrics });
   const schedulingEvents = new SchedulingEventRepository(deps.pool);
@@ -507,6 +535,7 @@ function assembleDispatchStack(deps: {
           drains: new CapacityDrainRepository(deps.pool),
           identities: identityRepository,
           store: dispatchStore,
+          ...(ownerMapConfigured ? { ownerMap: deps.seatAgentOwnerMap } : {}),
         }),
         ...(deps.capacityMetrics !== undefined ? { metrics: deps.capacityMetrics } : {}),
       })
@@ -524,14 +553,22 @@ function assembleDispatchStack(deps: {
       ? { podUrlTemplate: deps.seatAgentPodUrlTemplate }
       : {}),
   });
-  const resolveOwner = (identityId: string): { podName: string; baseUrl: string } | null => {
-    const resolved = seatAgentDirectory.resolve(identityId);
-    if (resolved.mode === 'single-node-fallback') return null;
-    if (resolved.mode === 'fail-closed') {
-      throw new SchedulingUnavailableError(`dispatch owner unresolved (${resolved.reason})`, 30);
-    }
-    return { podName: resolved.podName, baseUrl: resolved.baseUrl };
-  };
+  // 属主映射整体未配置（directory 的 single-node-fallback 态）不注入 resolver：
+  // DispatchService 的 resolveOwner===undefined 才是单节点旧语义（busy 写 router
+  // podId、targetBaseUrl 缺省走 SEAT_AGENT_URL）。此前恒注入让 resolver 在单节点
+  // 分支恒返 null，每个已占租约的回合都 503（评审 P0），与 owner-directed-dispatch.test
+  // 的装配契约（单节点=不注入）冲突。map 已配置才进入多节点语义，缺条目 fail-closed
+  // 由 resolver 抛错承担（DispatchService 侧已保证抛错前释放租约并记事件）。
+  const resolveOwner = ownerMapConfigured
+    ? (identityId: string): { podName: string; baseUrl: string } | null => {
+        const resolved = seatAgentDirectory.resolve(identityId);
+        if (resolved.mode === 'single-node-fallback') return null; // 防御：map 非空时不可达
+        if (resolved.mode === 'fail-closed') {
+          throw new SchedulingUnavailableError(`dispatch owner unresolved (${resolved.reason})`, 30);
+        }
+        return { podName: resolved.podName, baseUrl: resolved.baseUrl };
+      }
+    : undefined;
   const dispatchService = new DispatchService({
     sticky,
     selector: dispatchSelector,

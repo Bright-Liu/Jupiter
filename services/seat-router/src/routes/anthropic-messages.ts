@@ -123,7 +123,18 @@ export function createAnthropicMessagesHandler(
     request.raw.on('error', abort);
 
     const sink = stream
-      ? new AnthropicTranslateSink(reply, model, correlationId)
+      ? new AnthropicTranslateSink(reply, model, correlationId, (resolved) => {
+          // 上游错误帧原文只进服务端日志（脱敏纪律：响应体/事件帧出固定文案，评审修复）。
+          request.log.warn(
+            {
+              correlation_id: correlationId,
+              model,
+              upstream_error_type: resolved.type,
+              ...(resolved.upstreamMessage !== undefined ? { upstream_message: resolved.upstreamMessage } : {}),
+            },
+            'anthropic upstream error frame in stream',
+          );
+        })
       : new AnthropicJsonSink();
     let outcome: DispatchOutcome;
     try {
@@ -175,6 +186,14 @@ export function createAnthropicMessagesHandler(
       if (!(sink instanceof AnthropicJsonSink) || !sink.upstreamSeen) {
         throw new AppError('model dispatch upstream error', { code: 'model_dispatch_upstream_error' });
       }
+      // 缓冲超上限（评审修复）：拒绝解析、按上游错误收尾，内存不随慢/大上游无界。
+      if (sink.bufferExceeded) {
+        request.log.warn(
+          { correlation_id: correlationId, model },
+          'anthropic non-stream upstream body exceeded buffered cap',
+        );
+        throw new AppError('model dispatch upstream error', { code: 'model_dispatch_upstream_error' });
+      }
       const parsed = parseUpstreamCompletion(sink.bodyText());
       if (parsed === null) {
         throw new AppError('model dispatch upstream error', { code: 'model_dispatch_upstream_error' });
@@ -222,6 +241,19 @@ export function createAnthropicMessagesHandler(
       throw new AppError('model dispatch round timed out', { code: 'model_dispatch_timeout' });
     }
     if (outcome.status === 'upstream_error') {
+      // 上游错误原文（outcome.upstreamMessage）只进服务端日志，对外一律固定文案
+      //（与 chat/responses 面脱敏纪律对齐，评审修复）。
+      if (outcome.upstreamMessage !== undefined) {
+        request.log.warn(
+          {
+            correlation_id: correlationId,
+            model,
+            http_status: outcome.httpStatus,
+            upstream_message: outcome.upstreamMessage,
+          },
+          'anthropic round ended with upstream error',
+        );
+      }
       if (stream && sink instanceof AnthropicTranslateSink) {
         if (sink.headersSent) {
           // 已发头：event:error + Anthropic error data 后终止，不补 message_stop（4.4）。
