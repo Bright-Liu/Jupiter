@@ -83,10 +83,11 @@ COPY --from=build /srv/services/agy-shell/dist ./dist
 # symlink（../../../../shared/…），运行树会被 seed-agy-shell 整目录 cp 进 seat-agent
 # Pod 的 emptyDir，symlink 在那边解析到 seat-agent 镜像的 /srv/shared——seat-agent
 # 不依赖 ledger-client，命中不存在（2026-12-29 真机实锤 ERR_MODULE_NOT_FOUND）。
-# 物化后运行树自包含，不依赖宿主镜像布局；ledger-client 的运行时依赖 pg 已由
-# service npm ci hoist 到本服务 node_modules 顶层，随 cp 一并带走。
-RUN rm /srv/services/agy-shell/node_modules/@jupiter/contracts \
- && rm /srv/services/agy-shell/node_modules/@jupiter/ledger-client \
+# 物化后运行树自包含，不依赖宿主镜像布局；# 根 hoist 树（/srv/node_modules：zod/pg 及 pg 传递依赖）整树并入 service
+# node_modules——seed 后 pg 等仍可解析（2026-12-29 二次实锤 pg 缺席）。
+RUN rm -f /srv/services/agy-shell/node_modules/@jupiter/contracts \
+ && rm -f /srv/services/agy-shell/node_modules/@jupiter/ledger-client \
+ && cp -rL /srv/node_modules/. /srv/services/agy-shell/node_modules/ \
  && cp -rL /srv/shared/contracts /srv/services/agy-shell/node_modules/@jupiter/contracts \
  && cp -rL /srv/shared/ledger-client /srv/services/agy-shell/node_modules/@jupiter/ledger-client \
  && rm -rf /srv/services/agy-shell/node_modules/@jupiter/contracts/node_modules \
