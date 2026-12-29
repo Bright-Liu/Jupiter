@@ -85,7 +85,10 @@ data:
   # 等 GE 首 token 期间 caller socket 双向零字节，GE 首 token 超该值的时段会被
   # adapter 自己掐断（2026-12-29 真机实证，dsh 报 do request failed 的根因，
   # 见 docs/troubleshooting.md 案例 2b）——必须保持 ≥ GE 首 token 最坏延迟。
-  ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: "120000"
+  # 取 300000 与 adapter 上游 GE 超时（GE_UPSTREAM_TIMEOUT_MS=300s）对齐：
+  # 查询体积驱动 GE 首 token 延迟（12KB≈7s、81KB>20s、大会话实测 >120s），
+  # 截断上限（ADAPTER_QUERY_TEXT_MAX_BYTES）落地前这是长会话唯一解。
+  ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: "300000"
   # ADAPTER_HTTP_REQUEST_TIMEOUT_MS: "120000"
 ---
 apiVersion: v1
