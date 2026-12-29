@@ -146,9 +146,14 @@ export type Channel2UsageMissing = z.infer<typeof channel2UsageMissingSchema>;
 /** 通道二用量联合：完整六字段用量 | 缺失标记。 */
 const channel2UsageUnion = z.union([channel2Usage, channel2UsageMissingSchema]);
 
-/** 通道一用量组：无 token 数值，一次查询一条事件，query_count 恒为 1。 */
+/**
+ * 通道一用量组：无 token 数值，一次尝试一条事件。query_count 允许 0 或 1：
+ * 1=尝试触达上游（GE 收到并响应请求，含非 2xx）；0=尝试未发出上游请求
+ * （凭证缺失、连接被拒、刷新 fail-closed 等），按次口径不虚计 GE 消耗
+ * （2026-12-29 评审修复，生产端 assistant-adapter 以 upstreamDispatched 判定）。
+ */
 const channel1Usage = z.object({
-  query_count: z.literal(1),
+  query_count: z.union([z.literal(0), z.literal(1)]),
 }).strict();
 
 /** 时间字段组：官方窗口重置时刻拿不到时为 null。 */

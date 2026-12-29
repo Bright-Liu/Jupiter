@@ -369,8 +369,16 @@
           "additionalProperties": false,
           "properties": {
             "query_count": {
-              "const": 1,
-              "type": "number"
+              "anyOf": [
+                {
+                  "const": 0,
+                  "type": "number"
+                },
+                {
+                  "const": 1,
+                  "type": "number"
+                }
+              ]
             }
           },
           "required": [

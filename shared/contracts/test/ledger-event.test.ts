@@ -112,6 +112,14 @@ describe('通道一台账事件', () => {
     };
     expect(channel1LedgerEventSchema.safeParse(broken).success).toBe(false);
   });
+
+  it('query_count=0（未触达上游的尝试）合法，query_count=2 被拒绝', () => {
+    // 2026-12-29 评审修复：通道一用量从恒 1 放宽为 0|1，0=未发出上游请求的失败。
+    const parsed = channel1LedgerEventSchema.parse({ ...CHANNEL1_EVENT, usage: { query_count: 0 } });
+    expect(parsed.usage).toEqual({ query_count: 0 });
+    const broken = { ...CHANNEL1_EVENT, usage: { query_count: 2 } };
+    expect(channel1LedgerEventSchema.safeParse(broken).success).toBe(false);
+  });
 });
 
 describe('统一 schema 与禁存字段', () => {
