@@ -333,6 +333,38 @@ SLOT_CAPACITY_PODS='seat-router-pod-1:4,seat-router-pod-2:4'
 - active_target 回调：`PATCH /config` 调低 `activeTarget`。下调恒放行，不受硬上限与冷却限制。
 - 数据不自动回滚：`capacity_config` 与 `capacity_drains` 是配置与审计留痕，回滚镜像不清表；回退结构变更按「回滚」节的纪律写新的前向迁移。
 
+## 坐席池调度（add-seat-pool-scheduling）
+
+本节覆盖调度面的运维入口：策略配置、状态查看、熔断恢复、冷却语义与策略前置说明。全部管理端点要求 admin 令牌（只读端点 ops 即可），鉴权方式与「管理 API 快速上手」一致。
+
+### 查看调度状态、事件与指标
+
+- 全池七态与占用：`GET /admin/v1/scheduling/state`。预期返回按身份的状态、Pod 归属、并发与粘滞摘要；空池返回空列表（空态即正常，不报错）。
+- 调度事件（含重绑定/冻结/熔断审计）：`GET /admin/v1/scheduling/events?limit=50&offset=0`。分页参数 `limit`/`offset`，未知参数会被 strict 拒绝（400）。
+- 调度面指标（`/metrics`）：`jupiter_identity_state_count{state}`（七态计数 gauge，周期全量覆盖）、`jupiter_identity_rejections_total{identity_id,reason}`、`jupiter_identity_cooldown_total{identity_id,direction}`（enter=判入、exit=到期恢复）、`jupiter_sticky_rebinds_total{reason}`、`jupiter_breaker_transitions_total{scope,direction}`、对账/租约/粘滞续期类 `jupiter_dispatch_*`。状态 gauge 的观测间隔由 `SCHEDULING_STATE_METRICS_INTERVAL_MS` 控制（默认 60000，0=关闭循环）。
+
+### 策略配置
+
+- 查看：`GET /admin/v1/scheduling/policy`。无策略行时返回 null，派发按身份 ID 字典序确定性排序。
+- 修改：`PATCH /admin/v1/scheduling/policy`（admin）。可改并发上限等约束字段；改动落 `scheduling_policy` 表并记审计。
+
+### 熔断与人工恢复
+
+- 熔断范围：`scope=pool`（整池）与 `scope=channel:channel2`（通道）。熔断期间对应范围全部候选被排除（`pool_breaked`/`channel_breaked`）。
+- 人工恢复：`POST /admin/v1/scheduling/breakers/:scope/restore`（admin）。幂等：已 inactive 的 scope 重复恢复返回 false 且不写任何东西；成功恢复计 `jupiter_breaker_transitions_total{scope,direction="restore"}`。
+- 身份级停用/冻结/解冻：`PATCH /admin/v1/identities/:identityId`（admin）。`enabled=false` 或 `tosFrozen=true` 置为 frozen、解除后置回 reserve（PG 持久权威，重启后由对账循环重建 Redis 视图）。注意：该 API 不开放 `cooldown_until`/`quota_exhausted` 写入（故障处置领地）。
+
+### 冷却语义与恢复边界（重要）
+
+- 配额类 429：一次判完。PG 写 `quota_exhausted=true` 与 `cooldown_until`（服务端 reset_time 优先，否则 now+7 天兜底），Redis 七态写 `cooldown`（不占槽位）。
+- 限速类 429：10 分钟窗口内第 2 次才进入限速冷却（第 1 次只计数），退避阶梯 5 分钟→30 分钟；冷却到期后由对账循环自动迁回（`warm_idle`/`reserve`），计 `jupiter_identity_cooldown_total{direction="exit"}`。
+- 配额类冷却当前没有自动恢复路径：到期预热恢复机制属 tasks 5.3（BLOCKED-ON-E3，需 `agy -p /usage` 可用性结论），管理 API 也不开放冷却字段写入。到期后身份仍被 `state_cooldown` 排除（对账规则保留既有状态键、候选过滤按状态键排除）。人工解冻需运维两步：先在 PG 清 `scheduling_identities.quota_exhausted/cooldown_until`，再删除该身份的 Redis 状态键（下轮对账自动重新播种 reserve）。只清 PG 不删键不解冻——陈旧状态键会被规则保留。操作前后用 `GET /admin/v1/scheduling/state` 确认状态变化。
+
+### 额度策略前置说明（E3/E8 未解除）
+
+- 轮换与常驻打分、通道一日池（daily_cap 与窗口重置）、共享储备百分位排序与均衡出票（tasks 5.1–5.6）均为 BLOCKED-ON-E3/E8：E3 = GE 实机 `agy -p /usage` 官方用量端口与周池重置行为，E8 = 通道一日池口径。实验书面结论落地前上述策略不启用、不宣称已验证。
+- 台账用量聚合读面（`LedgerUsageAggregator`，调 seat-ledger `GET /ledger/v1/aggregate/identities`）已交付并可单测验证；其装配点随 5.6 消费方（均衡出票排序）落地，当前不参与任何运行路径。
+
 ## 错误码表
 
 数据面（模型接口，OpenAI 兼容 `error` 对象，含 `code`、`message`、`request_id`）：
