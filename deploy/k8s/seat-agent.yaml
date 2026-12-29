@@ -92,7 +92,7 @@ apiVersion: apps/v1
 # ── 多节点池化（add-pool-multinode M5.1，design D1 方案 C）──
 # Deployment → StatefulSet：Pod 名稳定为 seat-agent-0/1，属主映射
 # （SEAT_AGENT_OWNER_MAP）与 SLOT_CAPACITY_PODS 键跨重建不变；滚动策略
-# RollingUpdate partition:1 = 金丝雀只滚序号 1（tasks 3.3）。身份授权态
+# RollingUpdate partition:0 = 全量滚动（金丝雀期已过，2026-12-29 双副本真机 Ready 后收口）。身份授权态
 # 工作集是 Pod 私有 emptyDir（单向同步到共享 MinIO），单属主由调度层
 # （SEAT_AGENT_OWNER_MAP）+ 运维围栏保证，不依赖 MinIO 锁（design D5）。
 # ⚠️ apply 属 M5.1 范围，须用户书面批准（tasks 0.1，含维护窗口 seat-agent
@@ -107,11 +107,11 @@ metadata:
 spec:
   # M5.1 试点=两 worker（design D2：nodeAffinity 枚举 hostname，不新建标签）。
   replicas: 2
-  # 金丝雀：partition=1 → 只滚序号 1，验证通过后调 0 全量（tasks 3.3）。
+  # partition=0 全量滚动；曾用 1 金丝雀只滚序号 1，2026-12-29 双副本真机 Ready 后收口（tasks 3.3）。
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
-      partition: 1
+      partition: 0
   serviceName: seat-agent-headless
   selector:
     matchLabels:
