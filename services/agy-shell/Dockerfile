@@ -79,6 +79,20 @@ COPY --from=contracts-build /srv/shared/contracts/dist /srv/shared/contracts/dis
 COPY --from=contracts-build /srv/shared/ledger-client/dist /srv/shared/ledger-client/dist
 COPY --from=build /srv/services/agy-shell/dist ./dist
 # fixtures/fake-agy.mjs 仅宿主机测试经源码相对路径使用，不进生产镜像。
+# 物化 @jupiter/{contracts,ledger-client}：service node_modules 里它们是相对路径
+# symlink（../../../../shared/…），运行树会被 seed-agy-shell 整目录 cp 进 seat-agent
+# Pod 的 emptyDir，symlink 在那边解析到 seat-agent 镜像的 /srv/shared——seat-agent
+# 不依赖 ledger-client，命中不存在（2026-12-29 真机实锤 ERR_MODULE_NOT_FOUND）。
+# 物化后运行树自包含，不依赖宿主镜像布局；ledger-client 的运行时依赖 pg 已由
+# service npm ci hoist 到本服务 node_modules 顶层，随 cp 一并带走。
+RUN rm /srv/services/agy-shell/node_modules/@jupiter/contracts \\
+ && rm /srv/services/agy-shell/node_modules/@jupiter/ledger-client \\
+ && cp -rL /srv/shared/contracts /srv/services/agy-shell/node_modules/@jupiter/contracts \\
+ && cp -rL /srv/shared/ledger-client /srv/services/agy-shell/node_modules/@jupiter/ledger-client \\
+ && rm -rf /srv/services/agy-shell/node_modules/@jupiter/contracts/node_modules \\
+ && rm -rf /srv/services/agy-shell/node_modules/@jupiter/ledger-client/node_modules
+# 冒烟：seed 物化树形态下依赖可解析（不依赖任何 symlink）。
+RUN cd /srv/services/agy-shell && node --input-type=module -e "await import('@jupiter/ledger-client'); await import('@jupiter/contracts'); await import('pg'); console.log('agy-shell seed-selfcontained OK')"
 
 ENV NODE_ENV=production
 USER node
