@@ -1244,6 +1244,38 @@ jupiter_multimodal_images_total 等逐 Pod 指标不做聚合改写。执行 Pod
 「请求实际可达性 + kubectl 核对」为准，规则 9 的健康集合仍是 router 心跳（边界如实
 标注，M5.2 再评估 k8s API 权威源）。
 
+### M5.1 apply 顺序清单与窗口排期（2026-12-29 编制，等现场窗口执行）
+
+**前置门状态（tasks 0.1-0.7，未全过不开 apply）：**
+
+- 0.1 用户批准 apply 范围：已获（2026-12-29 用户授权 apply+约窗口）。
+- 0.2 add-seat-dispatch 4.2-5.5 单节点真实闭环（含 ≥1 身份注册与真实回合）：现场项，未完成。
+- 0.3 E1 三项书面结论（容器内 agy 登录、20 身份同机隔离、海外代理 Pod 内生效）：现场项，未完成。
+- 0.4 identity-state-store 5.1/5.2：5.1.1（bucket/独立凭据/Secret/验证 Pod）已完成；授权态初灌与删 Pod 漂移抽验未做。
+- 0.5/0.6：已完成（代码合并与 D12 属主语义裁定）。
+- 0.7 现场只读巡检：未做，列为窗口第 0 步。
+
+**窗口排期建议：**
+
+- 选前置链（0.2/0.3/0.4）完成后的低峰时段，时长 3 小时（含 1 小时缓冲）。
+- 窗口内 seat-agent 容量先降为 0（旧单副本停 → 新 StatefulSet 起 → 身份重新 start）；通道一 assistant-adapter 不受影响。
+- identity-state-store 初灌（0.4）与本窗口合并执行，避免身份重复登录。
+
+**apply 顺序清单（命令经 `ssh 192.169.33.2` 跳板执行，`kubectl -n jupiter`）：**
+
+0. 只读巡检（tasks 0.7）：`kubectl get nodes -o wide`、两 worker `df -h`、`kubectl get sc,pdb,networkpolicy`。预期：两 worker 就绪、磁盘余量满足 `<MINIO_PVC_STORAGE>` 建议、现有 PDB/NP 清单在手。
+1. 快照现状：`kubectl -n jupiter get deployment seat-agent -o yaml > /tmp/seat-agent-pre-m51.yaml` 与 `kubectl -n jupiter get cm,secret,svc -o wide > /tmp/jupiter-pre-m51.txt`。预期：两文件生成。
+2. 确认无在途回合后停旧单副本：`kubectl -n jupiter scale deployment seat-agent --replicas=0`。预期：`deployment.apps/seat-agent scaled`，旧 Pod Terminating 后消失；此刻起坐席容量为 0。
+3. 渲染 `deploy/k8s/seat-agent.yaml`（6 文档：Secret×2、ClusterIP Service、StatefulSet、headless Service、PDB），替换占位符：`<NAMESPACE>`、`<AGENT_SERVICE_TOKEN>`、MinIO 接入三值、`AGENT_MAX_INSTANCES`。执行 `kubectl apply -f seat-agent.yaml`。预期：输出 6 个 `created`（已存在对象为 `unchanged`）。
+4. 等新 Pod Ready：`kubectl -n jupiter get pods -l app.kubernetes.io/name=seat-agent -o wide`。预期：`seat-agent-0`/`seat-agent-1` 均 Running 2/2（含 sidecar），分属 cpu-worker-1/2，master 节点无 seat-agent Pod；init 容器完成 MinIO 前缀拉取。
+5. 清理旧 Deployment 对象：`kubectl -n jupiter delete deployment seat-agent`。预期：`deployment.apps "seat-agent" deleted`；StatefulSet 与双 Service 不受影响。
+6. seat-router 多节点三键：ConfigMap 配 `SEAT_AGENT_OWNER_MAP`（属主映射，上线评审定的放置表）、`SEAT_AGENT_POD_URL_TEMPLATE`（`http://{pod}.seat-agent-headless.<NAMESPACE>.svc.cluster.local:8790`）、`SLOT_CAPACITY_PODS: "seat-agent-0:4,seat-agent-1:4"`，与 seat-agent 实际 `AGENT_MAX_INSTANCES` 同值核对后滚动 `kubectl -n jupiter rollout restart deployment/seat-router`。预期：rollout 完成；`GET /admin/v1/capacity` 的 slot_capacity 总和为 8。
+7. headless DNS 抽验：`kubectl -n jupiter run -it --rm dnscheck --image=busybox --restart=Never -- nslookup seat-agent-0.seat-agent-headless.<NAMESPACE>.svc.cluster.local`。预期：返回 seat-agent-0 Pod IP；seat-agent-1 同理。
+8. 身份放置与 start（tasks 2.5）：对每个身份 `kubectl -n jupiter port-forward pod/<属主Pod> 18790:8790` 后 `POST /v1/identities/:id/start`。预期：返回 202；属主 Pod `GET /healthz` 的 healthy 计数逐一增加。
+9. 验收核对（tasks 4.1 判据）：两 Pod Ready 且分属两 worker、PDB 存在（`kubectl get pdb` 显示 ALLOWED DISRUPTIONS ≥0）、NetworkPolicy 拒绝 router 之外来源访问 8790、两 Pod `/healthz` healthy 之和等于已 start 身份数。全部满足才算 4.1 通过。
+10. 冒烟：经 New API/dsh 发非流式与流式真实回合各一（消耗额度前经用户当场确认）。预期：200 返回真实模型内容；seat-router 日志属主目标与 `state.pod` 正确。
+11. 回滚路径（任一步失败即停）：`kubectl -n jupiter delete statefulset seat-agent` → 恢复 ConfigMap 三键为注释态 → `kubectl -n jupiter scale deployment seat-agent --replicas=1`（对象已删则 `kubectl apply -f /tmp/seat-agent-pre-m51.yaml`）→ 身份在旧 Pod 重新 start。
+
 ## 验证状态（如实标注，未实测不得冒充已验证）
 
 已实测（本机，2026-12-23）：
