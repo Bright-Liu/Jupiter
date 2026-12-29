@@ -394,10 +394,13 @@ describe('live：变更记录接 /capacity/events 服务端分页', () => {
     await user.click(screen.getByRole('button', { name: '排空' }));
     await user.click(screen.getByRole('button', { name: '确认排空' }));
     // chip 与新事件徽标同文案：出现两处即代表表里进了 drain_requested 行。
-    // 超时放宽到 5s：全量并发负载下（verify-all worker 争用）排空后的 events
-    // 重取数会超过 findByText 缺省 1s——verify-all 环境 #32/#33 三次实证的
-    // 时序敏感点，隔离跑恒绿（tasks 4.4 口径的负载容差修正，不放宽判据）。
-    expect((await screen.findAllByText('排空受理', {}, { timeout: 5000 })).length).toBeGreaterThanOrEqual(2);
+    // 必须用 waitFor+计数谓词而非 findAllByText——后者首个匹配（chip）即 resolve，
+    // 永远等不到第二处（events 行），#32/#33 在 verify-all 全量环境三次实证。
+    // 5s 预算只放宽等待窗口，判据（≥2 处）不变。
+    await screen.waitFor(
+      () => expect(screen.getAllByText('排空受理').length).toBeGreaterThanOrEqual(2),
+      { timeout: 5000 },
+    );
     expect(screen.getByText(/共 2 条/)).toBeInTheDocument();
   });
 });
