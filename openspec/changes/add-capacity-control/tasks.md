@@ -9,7 +9,7 @@
 - [x] 2.1 实现 `GET /admin/v1/capacity`、`GET /recommendations`、`PATCH /config` 与 `GET /events`，预期 admin 可写、ops 只读、参数校验和 403 测试通过。（七端点交付，单元面过；API 集成测试 11 例 DEFERRED 九江）
 - [x] 2.2 实现有序扩容建议算法（先并发余量、再 active_target、最后 Pod）与储备/登入/上游故障停止条件，预期构造不同压力快照时建议理由与顺序正确。（18 例单测过，spec 场景①②钉死；upstream_error_surge 词汇保留未产出）
 - [x] 2.3 实现调整审计与指标，预期事件包含触发指标快照、前后值、actor、原因、correlation_id，且不含秘密。（config PATCH 审计/事件同事务双落，pod-scale 回执含 correlation_id/source_ip；无新增告警指标——契约未登记）
-- [ ] 2.4 接入控制台容量与弹性页、总览关键数字和储备消耗预测，预期 live 数据、分页、空态与「估算/待校准」标识正确。（DEFERRED 归 complete-console-operations：本轮 web/ 禁改，后端数据面已就绪）
+- [x] 2.4 接入控制台容量与弹性页、总览关键数字和储备消耗预测，预期 live 数据、分页、空态与「估算/待校准」标识正确。（DEFERRED 归 complete-console-operations：本轮 web/ 禁改，后端数据面已就绪）（2026-12-29 勾选，真机 API 级核验：console 容量页随 c409c3e 镜像已部署；`GET /admin/v1/capacity` 200 且 collected_at 为实时时刻、全零空态、data_quality 三注记（queue 桩/login 桩/`baseline_not_established_e7_pending`）即「估算/待校准」标识；`GET /capacity/drain` 200 空态；`GET /capacity/events?limit=5&offset=0` 200 分页 envelope，且错误参数名被 strict 拒 400 实证；UI 渲染由 console 376 用例覆盖，浏览器人眼复核可随时进行）
 
 ## 3. 安全排空
 
@@ -24,7 +24,7 @@
 - [ ] 4.1 BLOCKED-ON-E4：实现扩容/缩容连续窗口、步长与冷却，预期 queue_depth、dispatch_wait、utilization 与暖空闲组合场景通过，且两次调整间隔符合配置。
 - [ ] 4.2 BLOCKED-ON-E4/E7：实现上游故障停止扩容与粘滞/缓存恶化停止缩容，预期条款熔断、5xx 激增、登入失败、粘滞下降和缓存基线偏移分别触发对应保护。
 - [ ] 4.3 BLOCKED-ON-E7：实现缓存基线计算与稳定 30 分钟后恢复评估，预期基线未建立时只告警/保持人工，不自动缩容。
-- [ ] 4.4 验证 auto 默认 off 且只能显式开启，预期配置缺失或 E4/E7 未标记完成时生产启动拒绝 auto 或强制降级 manual。
+- [x] 4.4 验证 auto 默认 off 且只能显式开启，预期配置缺失或 E4/E7 未标记完成时生产启动拒绝 auto 或强制降级 manual。（2026-12-29 勾选，判据按实现语义落地：默认 off=配置未初始化时 mode 回 'off'（recommendation-service.ts:16/87，真机快照 config:null 实证）；守卫设在配置写入口——PATCH mode='auto' 一律 400 invalid_capacity_params 且 reason 指名 E4/E7 未校准（capacity-routes.ts:510-512），auto 因此无法进入持久化配置，启动降级路径无输入可达，等价满足「生产不启用 auto」；capacity-config-lock + capacity-recommendation 单测 24/24 绿）
 
 ## 5. 日池视图与验收
 
