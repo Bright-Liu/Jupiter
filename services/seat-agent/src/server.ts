@@ -219,6 +219,17 @@ export interface SeatAgentServerOptions {
 /** 回合体上限（字节）：与 agy-shell 的 MAX_BODY_BYTES 同值，转发面不二次设限。 */
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
+/**
+ * rounds 转发超时（review-fix 4）：agy-shell 单回合缺省超时（AGY_SHELL_ROUND_TIMEOUT_MS
+ * 缺省 300s，与 shutdownDrainTimeoutMs 缺省同源）一档之上（+60s）。此前转发无超时，
+ * agy-shell 挂死时 fetch 永久悬挂、身份永久卡 busy；超时经 AbortSignal abort 后按
+ * round_upstream_unreachable 502 回报（既有错误约定）。
+ */
+const ROUND_FORWARD_TIMEOUT_MS = 360_000;
+
+/** cancel 转发超时（review-fix 4）：取消是轻量操作，10s 量级；超时同按 round_upstream_unreachable。 */
+const CANCEL_FORWARD_TIMEOUT_MS = 10_000;
+
 /** 组装内部接口服务：/healthz 聚合 + /v1 全路由（认证 hook 挂 /v1 组）。 */
 export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOptions = {}): FastifyInstance {
   const app = fastify({ logger: false, bodyLimit: MAX_BODY_BYTES });
@@ -456,6 +467,14 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
       const correlationId = body.correlation_id as string;
       const attemptId = body.attempt_id as string;
       const roundId = attemptId; // agy-shell 口径：roundId = attempt-id 头
+      // review-fix 2：同 attempt_id 在途回合存在时拒绝重复派发（409）——旧逻辑 set 覆盖，
+      // 先结算者会删掉后者的登记（cancel 打不中、drain 清单漏计），agy-shell 侧同样拒绝。
+      if (inFlightRounds.has(roundId)) {
+        await reply.code(409).send({
+          error: { code: 'round_conflict', message: `attempt ${roundId} 已有在途回合，拒绝重复派发` },
+        });
+        return;
+      }
       inst.markBusy?.();
       inFlightRounds.set(roundId, { identityId });
 
@@ -491,7 +510,9 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
                 }
               : {}),
           }),
-          signal: abort.signal,
+          // review-fix 4：客户端断开 abort 之外叠加转发超时（AbortSignal.any），agy-shell
+          // 挂死不再悬挂；超时走下方 catch 按 round_upstream_unreachable 502。
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(ROUND_FORWARD_TIMEOUT_MS)]),
         });
 
         const contentType = upstream.headers.get('content-type') ?? 'application/json';
@@ -554,6 +575,9 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
       try {
         const upstream = await fetch(`http://127.0.0.1:${port}/internal/rounds/${encodeURIComponent(roundId)}/cancel`, {
           method: 'POST',
+          // review-fix 4：取消转发加超时（10s 量级），agy-shell 挂死不再悬挂 cancel；
+          // 超时走下方 catch 按 round_upstream_unreachable 502 回报。
+          signal: AbortSignal.timeout(CANCEL_FORWARD_TIMEOUT_MS),
         });
         const payload = Buffer.from(await upstream.arrayBuffer());
         inFlightRounds.delete(roundId); // cancel 即终止：登记注销（chat 侧结算的 delete 幂等）
@@ -586,6 +610,10 @@ export function createServer(registry: InstanceRegistry, opts: SeatAgentServerOp
         // 超时回未完成清单、完成后停实例；路由逻辑（标记/409/200/500）不变。
         const result = await drainFn({ timeoutMs }, drainCtx);
         // spec：completed:false 也回 200（超时 MUST 返回未完成清单，非错误响应）。
+        // review-fix 3：超时路径复位 pod 级 draining 标记（实例级 draining 语义由
+        // drain.ts 保持）——旧逻辑超时不复位，重入 drain 恒 409，与文档「清场归调用方：
+        // 再等完成」矛盾。完成路径标记保持（Pod 随退场，重复 drain 仍 409）。
+        if (result.completed === false) draining = false;
         await reply.code(200).send(result);
       } catch (err) {
         // 执行器异常：复位标记允许重试（排空未完成，Pod 不应退场）。
