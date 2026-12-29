@@ -27,11 +27,11 @@ data:
   # 的 Service）。未填（连同 Secret 令牌）时 /v1/chat/completions 维持 501 占位。
   SEAT_AGENT_URL: "http://seat-agent.<NAMESPACE>.svc.cluster.local:8790"
   # ---- 多节点池化（add-pool-multinode M5.1，tasks 2.2/2.6）----
-  # 属主映射与每 Pod 基址模板：多节点部署时填写；单节点试点不配（空=兼容回退旧行为）。
-  # SEAT_AGENT_OWNER_MAP: "<identityId>:seat-agent-0,<identityId>:seat-agent-1"
-  # SEAT_AGENT_POD_URL_TEMPLATE: "http://{pod}.seat-agent-headless.<NAMESPACE>.svc.cluster.local:8790"
-  # 每 Pod 槽位声明值：MUST 与 seat-agent 实际 AGENT_MAX_INSTANCES 一致（design D6）。
-  # SLOT_CAPACITY_PODS: "seat-agent-0:4,seat-agent-1:4"
+  # 属主映射与每 Pod 基址模板：多节点模式（2026-12-29 起启用，agy-seat-01 属主 pod-0）。
+  SEAT_AGENT_OWNER_MAP: "agy-seat-01:seat-agent-0"
+  SEAT_AGENT_POD_URL_TEMPLATE: "http://{pod}.seat-agent-headless.<NAMESPACE>.svc.cluster.local:8790"
+  # 每 Pod 槽位声明值：MUST 与 seat-agent 实际 AGENT_MAX_INSTANCES 一致（design D6，缺省 4）。
+  SLOT_CAPACITY_PODS: "seat-agent-0:4,seat-agent-1:4"
   # 本地回合超时（毫秒）。租约续期关闭时必须小于 DISPATCH_LEASE_TTL_MS（启动闸门，
   # 违规直接拒绝启动）；续期开启（默认）时可大于 TTL，长回合靠续期保活。
   DISPATCH_ROUND_TIMEOUT_MS: "90000"
