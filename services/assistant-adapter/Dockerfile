@@ -23,10 +23,10 @@
 #                     complete-ledger-pipeline 引入，缺它容器内 tsc 报 TS2307）
 #   build           — 完整依赖 + tsc 编译本服务（typescript 是 devDependency，
 #                     构建层必须含 dev，运行层才 --omit=dev）
-#   runtime-deps    — 生产依赖树。contracts/admission 按根锁 workspace 安装
-#                     （--omit=dev），zod/fastify 等 hoist 到 /build/node_modules
-#                     （运行层随拷 /srv/node_modules）；ledger-client 与本服务按
-#                     各自锁文件 npm ci --omit=dev。
+#   runtime-deps    — 生产依赖树。contracts/admission/ledger-client 三包按根锁
+#                     workspace 一起安装（--omit=dev），依赖全 hoist 到
+#                     /build/node_modules（运行层随拷 /srv/node_modules）；本服务
+#                     按自身锁文件 npm ci --omit=dev。
 #                     npm ci 对 file: 依赖只建 symlink、不安装被链接包自己的依赖
 #                     （seat-agent 实测确认）。shared 三包从构建阶段整树拷入
 #                     （含 dist）；只拷 package.json 的话 dist 不在本层，运行层
@@ -102,16 +102,20 @@ WORKDIR /build
 # 按根 package-lock 锁定安装（workspace 过滤），替代原裸 npm install 浮动解析。
 # shared 三包从各自构建阶段整树拷入（含 dist），随后 --omit=dev 剪掉 devDependencies；
 # 只拷 package.json 的话 dist 不在本层，运行层 @jupiter/*/dist 断链（首次构建实测失败点）。
-# contracts/admission 生产依赖按根锁 workspace 安装并 hoist 到 /build/node_modules
-# （含 @jupiter/* 相对 symlink 与 zod/fastify 等），运行层须随拷 /build/node_modules；
-# ledger-client 按自身锁文件本地安装（pg 落它自己的 node_modules，@types/pg 同处）。
+# contracts/admission/ledger-client 三包生产依赖按根锁 workspace 一起安装并 hoist 到
+# /build/node_modules（ipaddr.js/fastify/ioredis/zod/pg 全在根，@jupiter/* 三 symlink
+# 同层）。不要在 /build/shared/ledger-client 里单独 npm ci：npm 会把 workspace 根
+# /build/node_modules 重装成 ledger-client 单包依赖树，剪掉 admission 的提升依赖
+# （2026-12-29 构建实测：冒烟报 Cannot find package 'ipaddr.js' from
+# shared/admission/dist/ip.js）。
 COPY package.json package-lock.json ./
 COPY --from=contracts-build /build/shared/contracts /build/shared/contracts
 COPY --from=admission-build /build/shared/admission /build/shared/admission
 COPY --from=ledger-client-build /build/shared/ledger-client /build/shared/ledger-client
 COPY services/assistant-adapter/package.json services/assistant-adapter/package-lock.json ./services/assistant-adapter/
-RUN npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts --workspace @jupiter/admission \
-    && cd /build/shared/ledger-client && npm ci --omit=dev --no-audit --no-fund \
+RUN rm -rf /build/shared/ledger-client/node_modules \
+    && npm ci --omit=dev --no-audit --no-fund --workspace @jupiter/contracts --workspace @jupiter/admission \
+    --workspace @jupiter/ledger-client \
     && cd /build/services/assistant-adapter && npm ci --omit=dev --no-audit --no-fund
 
 # ---- 阶段 6：运行镜像 ----
