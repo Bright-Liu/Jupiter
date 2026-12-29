@@ -192,6 +192,24 @@ spec:
                 configMapKeyRef:
                   name: seat-router-config
                   key: SEAT_AGENT_URL
+            # 多节点属主映射三键（add-pool-multinode 2.2/design D4/D6）：ConfigMap
+            # 有数据还必须在 Deployment env 显式接线，否则空映射=单节点回退模式，
+            # 双副本下派发会轮询到无身份状态的 Pod（2026-12-29 真机实锤）。
+            - name: SEAT_AGENT_OWNER_MAP
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: SEAT_AGENT_OWNER_MAP
+            - name: SEAT_AGENT_POD_URL_TEMPLATE
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: SEAT_AGENT_POD_URL_TEMPLATE
+            - name: SLOT_CAPACITY_PODS
+              valueFrom:
+                configMapKeyRef:
+                  name: seat-router-config
+                  key: SLOT_CAPACITY_PODS
             - name: SEAT_AGENT_SERVICE_TOKEN
               valueFrom:
                 secretKeyRef:
