@@ -125,16 +125,12 @@ describe('loadProductionConfig', () => {
 });
 
 describe('loadShellConfig（从 ProductionConfig 派生 POC ShellConfig）', () => {
-  test('identityRoot 存在 → agy.extraAgyArgs 注入 --gemini-dir/--app-data-dir，identityId/identityRoot 透传', () => {
+  test('identityRoot 存在 → agy.workingDirectory=身份根且不传目录 flag（agy 1.6.2 语言服务器拒绝对路径，2026-12-29 真机实锤），identityId/identityRoot 透传', () => {
     const cfg = loadShellConfig(baseEnv({ AGY_BIN: '/usr/local/bin/agy' }));
     expect(cfg.identityId).toBe(ID);
     expect(cfg.identityRoot).toBe(ROOT);
-    expect(cfg.agy.extraAgyArgs).toEqual([
-      '--gemini-dir',
-      path.join(ROOT, 'gemini'),
-      '--app-data-dir',
-      path.join(ROOT, 'app-data'),
-    ]);
+    expect(cfg.agy.workingDirectory).toBe(ROOT);
+    expect(cfg.agy.extraAgyArgs).toBeUndefined();
     expect(cfg.agy.agyPath).toBe('/usr/local/bin/agy');
   });
 

@@ -3,6 +3,14 @@ import { startShellServer } from './server.js';
 import { writeReadyFile } from './ready-file.js';
 
 const cfg = loadShellConfig();
+// 每身份家目录（形态见 shell-config.ts workingDirectory 注释）：agy 子进程经
+// createSanitizedAgyEnv 继承本进程 env，HOME 必须在首次 spawn 前钉到身份根——
+// 登录态/CLI 状态/缓存全部落 <identityRoot>/.gemini（emptyDir 工作集，可写）。
+// 容器缺省 HOME 在只读根文件系统上不可写，agy 续期会卡死（binary.ts
+// checkAgyStateDirectory 注释同款问题）。
+if (cfg.identityRoot !== undefined) {
+  process.env.HOME = cfg.identityRoot;
+}
 const shell = await startShellServer(cfg);
 console.log(`agy-shell-poc listening on 127.0.0.1:${shell.port} (auth: ${cfg.authToken ? 'on' : 'off'})`);
 

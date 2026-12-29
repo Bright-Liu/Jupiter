@@ -6,7 +6,6 @@
  * 不输出秘密值」。直接构造 ShellConfig 的旧路径保留为 shellConfigFromProduction，
  * 供测试与后续任务注入派生值。
  */
-import path from 'node:path';
 import { loadProductionConfig, type ProductionConfig } from './config.js';
 import type { ResolvedAgyAcpConfig } from './vendor/types.js';
 
@@ -70,7 +69,14 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     providerId: 'agy-shell',
     providerName: 'Agy Shell (POC 03)',
     agyPath: cfg.agyPath,
-    workingDirectory: undefined,
+    // agy 1.6.2 语言服务器拒绝绝对路径目录参数（2026-12-29 真机实锤「must not be
+    // absolute」），且绝对路径会被 agy 另行改写出 app-/gemini 嵌套目录。改用
+    // 「每身份一个普通用户家目录」形态：cwd=identityRoot + HOME=identityRoot
+    // （main.ts 启动时钉入），agy 全部状态按缺省布局落 <identityRoot>/.gemini，
+    // 与手动签发（cd <root> 且 HOME=<root> 裸 acp --login）完全一致；
+    // 不再传 --gemini-dir/--app-data-dir。identityRoot 未配置时维持 POC 行为
+    // （临时 cwd、宿主 HOME）。
+    workingDirectory: cfg.identityRoot,
     idleTtlMs: cfg.idleTtlMs,
     batchWindowMs: 25,
     startupTimeoutMs: cfg.startupTimeoutMs,
@@ -79,9 +85,6 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     maxContextWindow: 500_000,
     resumeSessions: true,
     toolPendingTtlMs: cfg.toolPendingTtlMs,
-    ...(cfg.identityRoot !== undefined
-      ? { extraAgyArgs: ['--gemini-dir', path.join(cfg.identityRoot, 'gemini'), '--app-data-dir', path.join(cfg.identityRoot, 'app-data')] }
-      : {}),
   };
   return {
     agy,
