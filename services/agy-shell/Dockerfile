@@ -51,6 +51,13 @@ COPY services/agy-shell/package.json services/agy-shell/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY services/agy-shell/tsconfig.json ./
 COPY services/agy-shell/src ./src
+# contracts dist 的 d.ts 以裸 'zod' 引用类型；本层 /srv 上没有根 node_modules，
+# TS7 对该引用的解析不稳定（2026-12-29 真机实锤：ModalityCounts 推断丢字段）。
+# 在 contracts 包旁显式放置 zod，让解析确定性命中本服务同一份 zod。
+RUN mkdir -p /srv/shared/contracts/node_modules /srv/shared/ledger-client/node_modules && \
+    ln -s /srv/services/agy-shell/node_modules/zod /srv/shared/contracts/node_modules/zod && \
+    ln -s /srv/services/agy-shell/node_modules/zod /srv/shared/ledger-client/node_modules/zod && \
+    ln -s /srv/node_modules/pg /srv/shared/ledger-client/node_modules/pg 2>/dev/null || true
 RUN npm run build
 
 FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime-deps
