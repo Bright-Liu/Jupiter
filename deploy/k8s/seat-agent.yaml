@@ -204,7 +204,10 @@ spec:
         # 空桶为无操作，等待初灌推入。
         - name: seed-identities
           image: <REGISTRY>/<PROJECT>/state-sync:<GIT_SHA>
-          command: ["pull"]
+          # state-sync 镜像 ENTRYPOINT=[state-sync]，子命令走 args（command 会整体
+          # 覆盖 ENTRYPOINT——2026-12-29 真机实锤：command:["pull"] 报 executable
+          # not found，该清单此前从未端到端 apply）。
+          args: ["pull"]
           env:
             # rclone remote 配置走环境变量（无配置文件落盘）；两处同步容器
             # 与本 init 配置一致，改动须三处同步。
@@ -407,7 +410,7 @@ spec:
         # 「回写失败不致命」）。preStop 在 Pod 终止前补一次最终回写。
         - name: sync-identities
           image: <REGISTRY>/<PROJECT>/state-sync:<GIT_SHA>
-          command: ["push"]
+          args: ["push"]
           env:
             # 与 seed-identities init 的 rclone 配置一致，改动须三处同步。
             - name: RCLONE_CONFIG_S3_TYPE
