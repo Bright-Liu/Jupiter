@@ -25,7 +25,9 @@
 # 见文末 egress 段注释）：
 #   六个工作负载 → 集群 DNS UDP/TCP 53（egress-tunnel、PG、Redis 不放 DNS）
 #   web-console → adapter/router/ledger；router → PG/Redis/seat-agent；
-#   ledger → PG；migrate → PG；adapter → PG/Redis/egress-tunnel；seat-agent → egress-tunnel
+#   ledger → PG；migrate → PG；adapter → PG/Redis/egress-tunnel/seat-ledger:3100；
+#   seat-agent → egress-tunnel/seat-ledger:3100/infra MinIO:9000（授权态备份源，
+#   评审修复 P0：缺这条则 default-deny-egress 落地即 Pod 卡 Init）
 #   egress-tunnel → 43.163.112.48/32:22（唯一公网出口）
 #   观察期临时：adapter → 43.163.112.48/32:1087（直连旧代理回滚保险，稳定后删）
 #   不放行：PG/Redis 主动外发、Harbor（镜像拉取走节点 containerd，不经 Pod egress）、
@@ -597,6 +599,18 @@ spec:
       ports:
         - port: 3128
           protocol: TCP
+    # 台账 ingest（评审修复：LEDGER_ENABLED=true 时每批上报 seat-ledger:3100，
+    # 本条缺失则 egress 收口后台账静默缺数，模型链路不受影响故无人报警）。
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-ledger
+      ports:
+        - port: 3100
+          protocol: TCP
 ---
 # ⚠️ 观察期临时规则（harden-egress-network design D6/D8）：adapter 直连旧代理
 # 43.163.112.48:1087 的回滚保险。切换 egress-proxy 后稳定观察窗口（建议 ≥1 天）
@@ -621,9 +635,14 @@ spec:
         - port: 1087
           protocol: TCP
 ---
-# seat-agent 出站：只有 egress-tunnel:3128（agy 对外访问 GE 端点全部经集群内
-# 代理面走隧道；seat-agent→PG/Redis 无依赖）。agy 实际是否按代理惯例走这条路
-# 归 E1 真机验证（tasks 4.3）；默认拒绝下的安全失败方向不变。
+# seat-agent 出站：egress-tunnel:3128（agy 对外访问 GE 端点全部经集群内
+# 代理面走隧道）+ 台账 ingest seat-ledger:3100（评审修复，同 adapter 条目理由）
+# + 授权态备份源 infra 共享 MinIO:9000（评审修复 P0：seed-identities initContainer
+# 对备份源不可达是 fail-fast，default-deny-egress 落地后 Pod 永远卡 Init；
+# sidecar 回写与 preStop push 同被拦）。MinIO 的 Pod 标签按九江现网实例核对
+# （写 app.kubernetes.io/name: minio；apply 前先 kubectl -n infra get pod -l 核对，
+# 对不上按实际标签改）。agy 实际是否按代理惯例走这条路归 E1 真机验证
+#（tasks 4.3）；默认拒绝下的安全失败方向不变。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -646,6 +665,26 @@ spec:
               app.kubernetes.io/name: egress-tunnel
       ports:
         - port: 3128
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seat-ledger
+      ports:
+        - port: 3100
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: infra
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: minio
+      ports:
+        - port: 9000
           protocol: TCP
 ---
 # egress-tunnel 出站：唯一公网出口——SSH 到出海服务器 43.163.112.48/32 的 TCP 22。

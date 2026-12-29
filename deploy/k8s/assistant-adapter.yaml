@@ -112,8 +112,10 @@ stringData:
   # 旧镜像仍依赖这个参数。`?schema=` 写法 PostgreSQL 不识别，不要用
   # （集群实测：连接池不设 search_path 且不带 options 时查 callers 报 42P01）。
   ADAPTER_DATABASE_URL: "postgres://<DB_USER>:<DB_PASSWORD>@<PG_HOST>:<PG_PORT>/<DB_NAME>?options=-c%20search_path%3Dseat_control"
-  # 准入限流 Redis 连接串（与 seat-router 共享同一 Redis）。
-  ADAPTER_REDIS_URL: "redis://<REDIS_HOST>:<REDIS_PORT>/0"
+  # 准入限流 Redis 连接串（与 seat-router 共享同一 Redis）。密码段必填（评审修复：
+  # in-cluster Redis requirepass 下无密码段 ioredis NOAUTH，readiness 的 PING 恒失败
+  # 摘流，通道一整体 503）；值与 seat-router.yaml 的 <REDIS_PASSWORD> 同值。
+  ADAPTER_REDIS_URL: "redis://:<REDIS_PASSWORD>@<REDIS_HOST>:<REDIS_PORT>/0"
   # GE 上游 Bearer 令牌（StaticTokenCredentialProvider 每次上游请求携带）。
   GE_BEARER_TOKEN: "<GE_BEARER_TOKEN>"
   # 台账服务间写令牌（complete-ledger-pipeline tasks 2.4/5.2）：值必须与
@@ -237,6 +239,8 @@ spec:
       # Role resourceNames 限定单个 Secret assistant-adapter-ge-oauth，无全量权限。
       automountServiceAccountToken: true
       securityContext:
+        # 非镜像层兜底：镜像误以 root 运行时 kubelet 直接拒（镜像 uid 已非 root，纯清单收紧）。
+        runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       volumes:

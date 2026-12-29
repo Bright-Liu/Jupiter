@@ -92,7 +92,10 @@ alpine:3.20 digest（`docker buildx imagetools inspect alpine:3.20`）。构建�
    **必须整套一次性 apply，禁止只挑 DNS 单条**；且 default-deny-egress 要等
    egress-tunnel 部署冒烟、adapter 切换验证就位后最后 apply。已运行集群的
    两段式应用顺序见「egress 加固 runbook」节；首次全新部署可整套 apply
-   （allow 集已覆盖全部既有依赖），但同样先过 tasks 2.1 的 CNI/DNS 核对。
+   （allow 集覆盖全部既有依赖——2026-12-29 评审补齐 seat-agent → infra MinIO:9000
+   与两个生产端 → seat-ledger:3100 两条后成立；此前 README 的「已覆盖」断言
+   与事实不符），但同样先过 tasks 2.1 的 CNI/DNS 核对；MinIO 的 Pod 标签
+   按现网实例核对后落 network-policies.yaml（见该文件 seat-agent egress 注释）。
 
 `--validate=false` 说明：本目录模板未经 schema 校验器（APIServer dry-run）
 验证过的字段以源码事实核对过；现场 apply 前建议先
@@ -524,7 +527,7 @@ rclone lsf s3:jupiter-identities/
 | `<GIT_SHA>` | 六个 workload 文件 | 第 0 步构建输出的 HEAD 短 sha |
 | `<DB_USER>` / `<DB_PASSWORD>` / `<PG_HOST>` / `<PG_PORT>` / `<DB_NAME>` | seat-router.yaml、seat-ledger.yaml、assistant-adapter.yaml | 现场 PG 账号与地址；in-cluster 试点见 `postgres-redis-incluster.yaml` 尾注。adapter 的连接串还必须带 `options` 参数，见「数据库约定」 |
 | `<REDIS_HOST>` / `<REDIS_PORT>` | seat-router.yaml、assistant-adapter.yaml | 现场 Redis 地址 |
-| `<REDIS_PASSWORD>` | postgres-redis-incluster.yaml、seat-router.yaml | Redis 口令；in-cluster 试点时两处必须同值（redis-incluster-secret 与 REDIS_URL 密码段），见第 1 步第 4 项 |
+| `<REDIS_PASSWORD>` | postgres-redis-incluster.yaml、seat-router.yaml、assistant-adapter.yaml | Redis 口令；三处必须同值（redis-incluster-secret 与 seat-router/adapter 两处 REDIS_URL/ADAPTER_REDIS_URL 密码段），见第 1 步第 4 项。adapter 连接串缺密码段在 requirepass 现场会 NOAUTH 摘流（评审修复已补） |
 | `<ADMIN_TOKENS_COMMA_SEPARATED>` / `<OPS_TOKENS_COMMA_SEPARATED>` | seat-router.yaml、seat-ledger.yaml | 管理/运维令牌，逗号分隔，至少一组；生成方式现场定（如 `openssl rand -hex 24`） |
 | `<LEDGER_WRITER_TOKENS_COMMA_SEPARATED>` | seat-ledger.yaml | 台账服务间写令牌列表（complete-ledger-pipeline），逗号分隔；必须包含两个生产端 `<LEDGER_WRITER_TOKEN>` 的值（生成一项三处填，见第 1 步第 6 项） |
 | `<LEDGER_WRITER_TOKEN>` | assistant-adapter.yaml、seat-agent.yaml | 台账生产端写令牌（complete-ledger-pipeline），两处取值相同且都在 seat-ledger 的 `LEDGER_WRITER_TOKENS` 列表内；不匹配时上报被 401 拒绝（模型链路不受影响） |
@@ -533,7 +536,8 @@ rclone lsf s3:jupiter-identities/
 | `<SEAT_AGENT_SERVICE_TOKEN>` | seat-router.yaml | router 侧服务间 Bearer 令牌，取值与 seat-agent.yaml 的 `<AGENT_SERVICE_TOKEN>` 完全一致；不一致时通道二派发被 401 拒绝（对外 502）。生成方式同管理令牌 |
 | `<ADC_JSON_CONTENT_PLACEHOLDER>` | seat-agent.yaml | GE ADC 凭证 JSON 全文（服务账号密钥），来自 GE 准备流程（Virgo 号池设计 B 册）；禁止入库 |
 | `<GEMINI_API_KEY_IF_USED>` 等 4 个授权键 | seat-agent.yaml | agy 授权占位；agy CLI 实际消费点在 vendor 内，现场接线前按 E8 设计核对 |
-| `<POOL_NODE_LABEL_KEY>` / `<POOL_NODE_LABEL_VALUE>` | seat-agent.yaml | 池节点标签（如 `kubernetes.io/hostname: jiujiang-pool-01`） |
+| `<POOL_NODE_1_HOSTNAME>` / `<POOL_NODE_2_HOSTNAME>` | seat-agent.yaml | 池节点主机名（nodeAffinity 的 `kubernetes.io/hostname` In 列表）；照旧表格渲染会残留字面量致 Pod 永远 Pending（评审修复：旧键名 `<POOL_NODE_LABEL_KEY>`/`<POOL_NODE_LABEL_VALUE>` 已不存在） |
+| `<HTTPS_PROXY_URL>` | seat-agent.yaml（Secret） | seat-agent 出海代理 URL（HTTP_PROXY/HTTPS_PROXY env 引用本键）；值=海外 Squid URL，与 assistant-adapter-secret 的 `HTTPS_PROXY` 同源同值；凭证禁止入库 |
 | `<MINIO_ACCESS_KEY>` / `<MINIO_SECRET_KEY>` | seat-agent.yaml | 授权态备份源（共享 MinIO）的 jupiter 专用凭据，minio-console 申请；不使用 root 凭据，禁止入库 |
 | `<MINIO_ENDPOINT_URL>` | seat-agent.yaml | 备份源端点（含 scheme），参考值 `http://minio.infra.svc.cluster.local:9000`；scheme 按 `MINIO_SECURE` 现场核对 |
 | `<POSTGRES_PASSWORD>` | postgres-redis-incluster.yaml | 仅试点：in-cluster PG 口令 |
@@ -1295,7 +1299,7 @@ jupiter_multimodal_images_total 等逐 Pod 指标不做聚合改写。执行 Pod
 0. 只读巡检（tasks 0.7）：`kubectl get nodes -o wide`、两 worker `df -h`、`kubectl get sc,pdb,networkpolicy`。预期：两 worker 就绪、磁盘余量满足 `<MINIO_PVC_STORAGE>` 建议、现有 PDB/NP 清单在手。
 1. 快照现状：`kubectl -n jupiter get deployment seat-agent -o yaml > /tmp/seat-agent-pre-m51.yaml` 与 `kubectl -n jupiter get cm,secret,svc -o wide > /tmp/jupiter-pre-m51.txt`。预期：两文件生成。
 2. 确认无在途回合后停旧单副本：`kubectl -n jupiter scale deployment seat-agent --replicas=0`。预期：`deployment.apps/seat-agent scaled`，旧 Pod Terminating 后消失；此刻起坐席容量为 0。
-3. 渲染 `deploy/k8s/seat-agent.yaml`（6 文档：Secret×2、ClusterIP Service、StatefulSet、headless Service、PDB），替换占位符：`<NAMESPACE>`、`<AGENT_SERVICE_TOKEN>`、MinIO 接入三值、`AGENT_MAX_INSTANCES`。执行 `kubectl apply -f seat-agent.yaml`。预期：输出 6 个 `created`（已存在对象为 `unchanged`）。
+3. 渲染 `deploy/k8s/seat-agent.yaml`（6 文档：Secret×2、ClusterIP Service、StatefulSet、headless Service、PDB），替换占位符：`<NAMESPACE>`、`<AGENT_SERVICE_TOKEN>`、`<ADC_JSON_CONTENT_PLACEHOLDER>`（若非沿用既有 Secret）、`<HTTPS_PROXY_URL>`、MinIO 接入三值、`<POOL_NODE_1_HOSTNAME>`/`<POOL_NODE_2_HOSTNAME>`（评审修复：旧表格的 `POOL_NODE_LABEL_*` 键名已不存在；`AGENT_MAX_INSTANCES` 不是清单占位符，缺省 4，要改须在 StatefulSet env 补键并与 `SLOT_CAPACITY_PODS` 同值核对）。执行 `kubectl apply -f seat-agent.yaml`。预期：输出 6 个 `created`（已存在对象为 `unchanged`）。
 4. 等新 Pod Ready：`kubectl -n jupiter get pods -l app.kubernetes.io/name=seat-agent -o wide`。预期：`seat-agent-0`/`seat-agent-1` 均 Running 2/2（含 sidecar），分属 cpu-worker-1/2，master 节点无 seat-agent Pod；init 容器完成 MinIO 前缀拉取。
 5. 清理旧 Deployment 对象：`kubectl -n jupiter delete deployment seat-agent`。预期：`deployment.apps "seat-agent" deleted`；StatefulSet 与双 Service 不受影响。
 6. seat-router 多节点三键：ConfigMap 配 `SEAT_AGENT_OWNER_MAP`（属主映射，上线评审定的放置表）、`SEAT_AGENT_POD_URL_TEMPLATE`（`http://{pod}.seat-agent-headless.<NAMESPACE>.svc.cluster.local:8790`）、`SLOT_CAPACITY_PODS: "seat-agent-0:4,seat-agent-1:4"`，与 seat-agent 实际 `AGENT_MAX_INSTANCES` 同值核对后滚动 `kubectl -n jupiter rollout restart deployment/seat-router`。预期：rollout 完成；`GET /admin/v1/capacity` 的 slot_capacity 总和为 8。

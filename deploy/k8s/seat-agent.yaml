@@ -50,6 +50,10 @@ stringData:
   # -hex 24 生成一处两边填）；与 assistant-adapter-secret 的 LEDGER_WRITER_TOKEN
   # 是同一个值。回滚：LEDGER_ENABLED=false 降级为纯日志，本键保留不删。
   LEDGER_WRITER_TOKEN: "<LEDGER_WRITER_TOKEN>"
+  # 出海代理 URL（HTTP_PROXY/HTTPS_PROXY secretKeyRef 引用本键，评审修复：键此前
+  # 未定义，照模板 apply 即 CreateContainerConfigError）。值=海外 Squid 出口 URL
+  # （含基本认证，与 assistant-adapter-secret 的 https-proxy 同源同值）。
+  https-proxy: "<HTTPS_PROXY_URL>"
 ---
 # 授权态备份源（九江共享 MinIO，infra 命名空间现存实例）接入凭据
 # （add-identity-state-store）。AccessKey 由现场经 minio-console 为 jupiter
