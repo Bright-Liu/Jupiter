@@ -397,7 +397,7 @@ describe('live：变更记录接 /capacity/events 服务端分页', () => {
     // 必须用 waitFor+计数谓词而非 findAllByText——后者首个匹配（chip）即 resolve，
     // 永远等不到第二处（events 行），#32/#33 在 verify-all 全量环境三次实证。
     // 5s 预算只放宽等待窗口，判据（≥2 处）不变。
-    await screen.waitFor(
+    await waitFor(
       () => expect(screen.getAllByText('排空受理').length).toBeGreaterThanOrEqual(2),
       { timeout: 5000 },
     );
