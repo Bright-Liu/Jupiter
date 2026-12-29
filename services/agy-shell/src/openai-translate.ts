@@ -439,6 +439,9 @@ export function buildGenerateOptions(
     ...(req.reasoning_effort ? { reasoningEffort: req.reasoning_effort } : {}),
     messages,
     ...(system ? { system } : {}),
+    // caller tools 桥接进 agy（标准 OpenAI tool_calls 回环：agy 调 mcp_dsh_* → 以
+    // tool_calls 回给 caller 本地执行）。DSH-MCP-only 准则注入已在 vendor
+    // session-sync.formatHarnessGuidelines 摘除（协议改造绕开 dsh，2026-12-29）。
     ...(buildTools(req) ? { tools: buildTools(req) } : {}),
     sessionId: sessionKey,
     signal,

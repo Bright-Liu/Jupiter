@@ -123,41 +123,15 @@ export function formatHarnessGuidelines(
 ): string | undefined {
   const cleaned = cleanSystemPromptText(rawSystemPrompt);
 
-  const sections: string[] = [];
-  if (bridgeToolNames !== false) {
-    const names = bridgeToolNames === true ? undefined : bridgeToolNames;
-    const routing = [
-      'Use only tools mounted by the DSH MCP server for this request. Do not call tools on ambient MCP servers, even when their names match.',
-    ];
-    if (names?.length === 0) {
-      routing.push(
-        'No DSH tools are available for this request. Do not generate Antigravity Artifacts under `brain/`; respond directly.',
-      );
-    } else if (names) {
-      routing.push(
-        `Direct calls available in this request: ${names.map((name) => `mcp_dsh_${name}`).join(', ')}.`,
-      );
-      routing.push(
-        'If a listed tool runs a program with a DSH SDK, invoke that entry point directly. Inside the program, use the exact DSH tool names in the supplied SDK without the outer mcp_dsh_ prefix.',
-      );
-      routing.push(
-        'Exception for native audio/video media: when running on a Gemini model and a user message contains <hush-audio path="..." /> or asks to inspect a local audio/video file (.wav, .mp3, .m4a, .ogg, .mp4, .mov, .webm), call the built-in `read_file` tool directly on that media path to hear/watch it natively (for <hush-audio>, listen first and trust the real spoken audio over the local ASR reference subtitle). For all text, code, image, and workspace operations, use `mcp_dsh_*` exclusively.',
-      );
-      routing.push(
-        'Do not generate Antigravity Artifacts under `brain/`; respond directly or use the `mcp_dsh_*` tools.',
-      );
-    } else {
-      routing.push(
-        'Invoke the advertised mcp_dsh_<tool_name> directly. Exception for native audio/video media on Gemini models: call built-in `read_file` on <hush-audio> or local audio/video paths. Do not generate Antigravity Artifacts under `brain/`; respond directly or use the `mcp_dsh_*` tools.',
-      );
-    }
-    sections.push(routing.join(' '));
-  }
+  // [jupiter 改造 2026-12-29] 摘除 DSH-MCP 路由准则段（原 `if (bridgeToolNames !== false)`
+  // 整段：只许 mcp_dsh_*、禁 ambient、No DSH tools available 等文本）。协议改造绕开 dsh
+  // 后，坐席链路无 dsh 执行面，该准则会把 agent 毒化成拒绝一切工具（真机实锤只会回复
+  // 「未获得授权」/「仅允许 DSH MCP」）。ambient 原生工具 + --dangerously-skip-permissions
+  // 为坐席本意；mcp_dsh_* 桥挂载不受影响（tool_calls 回环仍可用，模型自行选择）。
   if (cleaned) {
-    sections.push(cleaned);
+    return `<workspace_guidelines>\n${cleaned}\n</workspace_guidelines>`;
   }
-  if (sections.length === 0) return undefined;
-  return `<workspace_guidelines>\n${sections.join('\n\n')}\n</workspace_guidelines>`;
+  return undefined;
 }
 
 const AMBIENT_SOURCE_KINDS = new Set([
