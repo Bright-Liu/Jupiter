@@ -11,6 +11,7 @@ import {
   loadPoolIdentities,
   loadPoolLifecycleEvents,
   loadPoolState,
+  SCHEDULING_QUERY_LIMIT_MAX,
   useAdminSession,
   useDataset,
   type DatasetState,
@@ -540,6 +541,21 @@ function isFreezeEvent(e: SchedulingEventRow): boolean {
   return e.afterState === 'frozen' || e.kind.endsWith('_403') || e.kind.includes('frozen') || e.kind === 'admin_locked';
 }
 
+/**
+ * 该身份最近一次冻结事件：仿 live-scheduling.ts latestEventOfKind 的「探 total
+ * 再取末页」取数——事件流按 event_id 升序，身份事件超一页时最新事件只在末页，
+ * 从首页往后翻会取到最老的冻结事件。冻结类 kind 是开放词汇（见 isFreezeEvent），
+ * 不能单 kind 服务端过滤，末页（至多 SCHEDULING_QUERY_LIMIT_MAX 条）取回后页内挑。
+ */
+async function latestFreezeEvent(identityId: string, signal?: AbortSignal): Promise<SchedulingEventRow | null> {
+  const probe = await loadPoolLifecycleEvents({ limit: 1, offset: 0, identityId }, signal);
+  if (probe.total === 0) return null;
+  const take = Math.min(probe.total, SCHEDULING_QUERY_LIMIT_MAX);
+  const tail = await loadPoolLifecycleEvents({ limit: take, offset: probe.total - take, identityId }, signal);
+  const frozen = tail.events.filter(isFreezeEvent);
+  return frozen[frozen.length - 1] ?? null;
+}
+
 function FrozenSubview() {
   const session = useAdminSession();
   const [page, setPage] = useState(1);
@@ -549,10 +565,10 @@ function FrozenSubview() {
     [page, pageSize, session.credentialVersion],
   );
   const identitiesState = useDataset((signal) => loadPoolIdentities(signal), [session.credentialVersion]);
-  // 冻结行数少：逐行取该身份的事件页（identity_id 精确过滤），挑 event_id 最大的冻结事件做触发时间/原因
+  // 冻结行数少：逐行取该身份最近一次冻结事件（探 total 再取末页，identity_id 精确过滤）做触发时间/原因
   const rows = result.status === 'ready' ? result.data.rows : [];
   const eventsStates = useDataset(
-    (signal) => Promise.all(rows.map(async (r) => ({ id: r.identityId, events: await loadPoolLifecycleEvents({ limit: 50, offset: 0, identityId: r.identityId }, signal) }))),
+    (signal) => Promise.all(rows.map(async (r) => ({ id: r.identityId, latest: await latestFreezeEvent(r.identityId, signal) }))),
     [rows.map((r) => r.identityId).join(','), session.credentialVersion],
   );
   const tosById = new Map<string, boolean>(
@@ -560,10 +576,8 @@ function FrozenSubview() {
   );
   const freezeById = new Map<string, SchedulingEventRow>();
   if (eventsStates.status === 'ready') {
-    for (const { id, events } of eventsStates.data) {
-      const frozen = events.events.filter(isFreezeEvent);
-      const last = frozen[frozen.length - 1];
-      if (last !== undefined) freezeById.set(id, last);
+    for (const { id, latest } of eventsStates.data) {
+      if (latest !== null) freezeById.set(id, latest);
     }
   }
   const joined = rows.map((r) => ({

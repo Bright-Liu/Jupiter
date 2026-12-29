@@ -139,7 +139,7 @@ export function RequestsPage() {
     ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
     ...(drillCorrelationId !== null ? { correlationId: drillCorrelationId } : {}),
   };
-  const state = useDataset(() => loadRequestAttempts(query), [
+  const state = useDataset((signal) => loadRequestAttempts(query, signal), [
     page,
     pageSize,
     statusFilter,
@@ -196,7 +196,11 @@ export function RequestsPage() {
     {
       key: 'total',
       header: '总耗时',
-      render: (r) => <span className="mono">{r.totalMs != null ? `${Math.round(r.totalMs / 1000)}s` : '—'}</span>,
+      render: (r) => (
+        <span className="mono" title={r.totalMs != null ? `${r.totalMs} ms` : undefined}>
+          {r.totalMs != null ? `${(r.totalMs / 1000).toFixed(1)}s` : '—'}
+        </span>
+      ),
     },
   ];
 

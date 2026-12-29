@@ -87,7 +87,7 @@ export async function loadPolicyRecord(signal?: AbortSignal): Promise<PolicyReco
   return loadDataset('policy:record', 'policy', (sig) => fetchSchedulingPolicy(sig), undefined, signal);
 }
 
-/** 调度策略 · 派单理由表：调度事件分页（联调确认真实 kind，候选 dispatch_finished）。 */
+/** 调度策略 · 派单理由表：调度事件分页，kind 精确过滤由页面透传（dispatch_finished）。 */
 export async function loadPolicyEvents(
   query: SchedulingEventsQuery,
   signal?: AbortSignal,

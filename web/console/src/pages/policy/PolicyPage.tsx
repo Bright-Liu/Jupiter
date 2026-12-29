@@ -42,9 +42,8 @@ import {
 const CARD_TONES = { warn: '#fffbeb|#fde68a|#92400e', ok: '#f0fdf4|#bbf7d0|#166534', bad: '#fef2f2|#fecaca|#991b1b' } as const;
 
 /**
- * 派单事件 kind 候选（design 4.3）：真实词汇需联调确认，服务端 kind 是开放
- * 词汇表，因此请求不带 kind，取回后在投影层过滤本常量；联调定稿后改为带
- * kind 的服务端过滤。
+ * 派单事件 kind（design 4.3）：已核实后端支持 kind 精确过滤（seat-router 事件查询
+ * 参数 kind，mock 模拟器同语义），请求直接带 kind 服务端过滤，分页 total 即过滤后总数。
  */
 const DISPATCH_EVENT_KIND = 'dispatch_finished';
 
@@ -340,20 +339,20 @@ const dispatchColumns: Column<DispatchRow>[] = [
   { key: 'rejected', header: '落选原因（前 2）' },
 ];
 
-/** 派单理由表：服务端分页；kind 词汇未定稿，取回后投影层过滤 dispatch_finished。 */
+/** 派单理由表：kind 服务端精确过滤 + 服务端分页（total 为过滤后总数）。 */
 function DispatchReasonsBlock() {
   const session = useAdminSession();
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<PageSize>(5);
   const state = useDataset(
-    (signal) => loadPolicyEvents({ limit: pageSize, offset: (page - 1) * pageSize }, signal),
+    (signal) => loadPolicyEvents({ kind: DISPATCH_EVENT_KIND, limit: pageSize, offset: (page - 1) * pageSize }, signal),
     [page, pageSize, session.credentialVersion],
   );
   return (
     <div className="card">
       <DatasetView state={state}>
         {(d) => {
-          const rows = d.events.filter((e) => e.kind === DISPATCH_EVENT_KIND).map(toDispatchRow);
+          const rows = d.events.map(toDispatchRow);
           return (
             <PaginatedTable
               columns={dispatchColumns}
@@ -376,8 +375,8 @@ function DispatchReasonsBlock() {
         }}
       </DatasetView>
       <div className="note">
-        派单 kind 词汇与 details 打分形状待联调核对：当前按原始事件流服务端分页，页内过滤{' '}
-        <span className="mono">{DISPATCH_EVENT_KIND}</span> 后展示，分页计数为事件流总数。缺字段的列显示「—」。
+        派单 kind 词汇与 details 打分形状待联调核对：查询带 <span className="mono">{DISPATCH_EVENT_KIND}</span>{' '}
+        服务端精确过滤，分页计数为过滤后的事件总数。缺字段的列显示「—」。
       </div>
     </div>
   );

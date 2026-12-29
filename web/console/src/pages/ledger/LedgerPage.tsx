@@ -177,7 +177,7 @@ function TurnsSubview() {
     ...(callerId !== undefined ? { callerId } : {}),
     ...(from !== undefined ? { from } : {}),
   };
-  const state = useDataset(() => loadAttempts(query), [
+  const state = useDataset((signal) => loadAttempts(query, signal), [
     page,
     pageSize,
     range,
@@ -231,7 +231,10 @@ function TurnsSubview() {
           onKeyDown={(e) => e.key === 'Enter' && commitCaller()}
         />
         <span className="sp" />
-        <button type="button" className="btn">导出 CSV</button>
+        {/* 台账 API 没有导出端点：对齐坐席池 DisabledAction 口径，恒禁用 + title 说明（design 5.4 不伪造可用动作） */}
+        <button type="button" className="btn" disabled title="导出端点未提供">
+          导出 CSV
+        </button>
       </div>
       <div className="card">
         <DatasetView state={state}>
@@ -297,7 +300,7 @@ const byModelColumns: Column<ModelShareRow>[] = [
 /** 按模型：一次取回全部分组（pageSize 100，服务端上限），占比客户端计算。 */
 function ByModelSubview() {
   const session = useAdminSession();
-  const state = useDataset(() => loadModelUsage({ page: 1, pageSize: 100 }), [session.credentialVersion]);
+  const state = useDataset((signal) => loadModelUsage({ page: 1, pageSize: 100 }, signal), [session.credentialVersion]);
   return (
     <div>
       <h2 style={{ marginTop: 0 }}>
@@ -348,7 +351,7 @@ const bySeatColumns: Column<IdentityAggregateRow>[] = [
 /** 按坐席身份：端点不分页，一次取回后翻页在浏览器内完成。 */
 function BySeatSubview() {
   const session = useAdminSession();
-  const state = useDataset(() => loadIdentityUsage({}), [session.credentialVersion]);
+  const state = useDataset((signal) => loadIdentityUsage({}, signal), [session.credentialVersion]);
   return (
     <div>
       <h2 style={{ marginTop: 0 }}>
@@ -412,7 +415,7 @@ function ReconTable({ reportType, columns, ariaLabel }: {
   const session = useAdminSession();
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<PageSize>(20);
-  const state = useDataset(() => loadReconciliation({ reportType, page, pageSize }), [
+  const state = useDataset((signal) => loadReconciliation({ reportType, page, pageSize }, signal), [
     reportType,
     page,
     pageSize,

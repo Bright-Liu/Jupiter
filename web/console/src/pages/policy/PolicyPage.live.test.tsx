@@ -289,8 +289,8 @@ describe('live：派单理由表', () => {
     expect(screen.queryByText('tos_violation')).not.toBeInTheDocument();
   });
 
-  it('服务端分页：翻页带 offset 重新请求，新窗口的行替换旧窗口', async () => {
-    // 种子 3 条 + 追加 7 条 = 10 条原始事件；页长 5 → 两页
+  it('服务端分页：查询带 kind 精确过滤，翻页带 offset 重新请求，新窗口的行替换旧窗口', async () => {
+    // kind 过滤后：种子 dispatch_finished 1 条 + 追加 7 条 = 8 条派单事件；页长 5 → 两页
     for (let id = 4; id <= 10; id += 1) {
       pushDispatchEvent(id, `sess-disp-${id}`);
     }
@@ -298,10 +298,11 @@ describe('live：派单理由表', () => {
     open();
 
     expect(await screen.findByText('sess-disp-4')).toBeInTheDocument();
-    expect(screen.queryByText('sess-disp-6')).not.toBeInTheDocument();
+    // event_id 升序首页装满派单行（2,4,5,6,7），第 2 页的 sess-disp-8 不在页内
+    expect(screen.queryByText('sess-disp-8')).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '第 2 页' }));
-    expect(await screen.findByText('sess-disp-6')).toBeInTheDocument();
+    expect(await screen.findByText('sess-disp-8')).toBeInTheDocument();
     expect(screen.queryByText('sess-disp-4')).not.toBeInTheDocument();
     expect(screen.queryByText('sess-8f3a2c')).not.toBeInTheDocument();
 
@@ -310,10 +311,10 @@ describe('live：派单理由表', () => {
     expect(eventRequests[0]?.query.get('limit')).toBe('5');
     expect(eventRequests[0]?.query.get('offset')).toBe('0');
     expect(eventRequests[eventRequests.length - 1]?.query.get('offset')).toBe('5');
-    // 事件查询不带 kind（kind 词汇开放，投影层过滤）
-    expect(eventRequests.every((r) => r.query.get('kind') === null)).toBe(true);
-    // 分页计数为事件流总数
-    expect(screen.getByText(/共 10 条/)).toBeInTheDocument();
+    // 事件查询带 kind=dispatch_finished 精确过滤（服务端事件查询参数支持 kind）
+    expect(eventRequests.every((r) => r.query.get('kind') === 'dispatch_finished')).toBe(true);
+    // 分页计数为过滤后总数
+    expect(screen.getByText(/共 8 条/)).toBeInTheDocument();
   });
 
   it('无 dispatch_finished 事件显示空态，不回退 fixtures 假派单', async () => {
@@ -324,8 +325,8 @@ describe('live：派单理由表', () => {
     expect(await screen.findByText('事件流中没有 dispatch_finished 派单事件')).toBeInTheDocument();
     expect(screen.queryByText('sess-8f3a…')).not.toBeInTheDocument();
     expect(screen.queryByText('13:49:33')).not.toBeInTheDocument();
-    // 分页计数为事件流总数（剩 quota_exhausted + channel_frozen 两条），不是派单行数
-    expect(screen.getByText(/共 2 条/)).toBeInTheDocument();
+    // kind 服务端过滤后 total=0：分页计数为过滤后总数，不再是事件流剩余的 2 条
+    expect(screen.getByText(/共 0 条/)).toBeInTheDocument();
   });
 });
 
@@ -338,8 +339,8 @@ describe('live：凭证与 401', () => {
   });
 
   it('token 中途失效（401）：清凭证回 token 输入，参照表仍可见', async () => {
-    // 追加事件让分页器出现「下一页」，用它触发一次带 401 的重取
-    for (let id = 4; id <= 6; id += 1) {
+    // 追加派单事件到 6 条（kind 过滤后超一页 5 条）让分页器出现「下一页」，用它触发一次带 401 的重取
+    for (let id = 4; id <= 8; id += 1) {
       pushDispatchEvent(id, `sess-disp-${id}`);
     }
     setAdminToken(ADMIN_TOKEN);
