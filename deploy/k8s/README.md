@@ -641,6 +641,8 @@ assistant-adapter.yaml ConfigMap 注释），需要覆盖时再占键。
 
 **裁决=B（用户拍板「方案从A改回B」），取证结论与备选 A 档案见 openspec/changes/add-ge-credential-refresh/design.md「路线裁决记录」。** 本 change 代码对路线无感（只消费三值文件）。
 
+**原理先行：本机 gcloud 只是一次性引导，集群运行时不需要 gcloud。** 数据流=本机浏览器授权一次拿 ADC JSON → 提取三个静态字符串（client_id/client_secret/refresh_token）→ 0600 文件 scp 到跳板节点 192.169.33.2（本机无 kubeconfig，kubectl 在跳板执行）→ `kubectl create secret` 灌入 → adapter Pod 挂载 Secret，运行时自己在集群内经海外 Squid 调 oauth2.googleapis.com/token 续期。refresh_token 是长效凭据：小时级刷新使 6 个月未用规则永不触发，scope 为 cloud-platform 不含 Gmail（改密不触发），gcloud 默认 client 无 Testing 7 天限制；仅撤销/超 100 枚/Workspace 会话策略（invalid_rapt）会失效——届时重做一次本机引导再灌入（invalid_grant 告警监控兜底）。引导完成后本机 ADC 文件可删。
+
 用户侧取三值步骤（值不进对话/命令行参数/shell 历史）：
 
 1. 安装并登录 gcloud（本机 2026-12-28 复测无 gcloud，需先装：`brew install --cask google-cloud-sdk`）：
