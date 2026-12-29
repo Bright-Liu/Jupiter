@@ -81,7 +81,11 @@ data:
   # GE_MODEL_MAP: '{"ge-streamassist": "<MODEL_NAME>"}'
   # 入站超时（tasks 4.3）：有代码缺省（10000/120000），现场按需覆盖。
   # requestTimeout 只覆盖收请求，SSE 不受影响；建议 ≥ GE_UPSTREAM_TIMEOUT_MS + 缓冲。
-  # ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: "10000"
+  # connectionTimeout 即 Node server.timeout（socket 静默超时）：adapter 惰性首帧设计下，
+  # 等 GE 首 token 期间 caller socket 双向零字节，GE 首 token 超该值的时段会被
+  # adapter 自己掐断（2026-12-29 真机实证，dsh 报 do request failed 的根因，
+  # 见 docs/troubleshooting.md 案例 2b）——必须保持 ≥ GE 首 token 最坏延迟。
+  ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: "120000"
   # ADAPTER_HTTP_REQUEST_TIMEOUT_MS: "120000"
 ---
 apiVersion: v1
@@ -303,6 +307,12 @@ spec:
                 configMapKeyRef:
                   name: assistant-adapter-config
                   key: ADAPTER_DROP_UNSUPPORTED_PARAMS
+            # 入站连接级超时（案例 2b）：≥ GE 首 token 最坏延迟，见 ConfigMap 内注释。
+            - name: ADAPTER_HTTP_CONNECTION_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: assistant-adapter-config
+                  key: ADAPTER_HTTP_CONNECTION_TIMEOUT_MS
             # 台账生产端（complete-ledger-pipeline tasks 2.4/5.2）：URL/开关来自
             # ConfigMap，写令牌来自 Secret（与 seat-ledger LEDGER_WRITER_TOKENS
             # 某项同值）。回滚：LEDGER_ENABLED=false + rollout restart。
