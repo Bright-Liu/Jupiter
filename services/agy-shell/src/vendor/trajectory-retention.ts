@@ -55,8 +55,11 @@ export function cleanupExpiredTrajectoryFiles(opts: TrajectoryCleanupOptions): T
   };
   if (!(opts.retentionDays > 0)) return result;
 
-  // #16 安全门：仅显式 AGY_STATE_DIR 下清理（见文件头）。
-  if (process.env.AGY_STATE_DIR?.trim() === undefined) return result;
+  // #16 安全门：仅显式 AGY_STATE_DIR 下清理（见文件头）。review-fix 5：与
+  // resolveConversationsDir 同口径——空串/纯空白 trim 后为空一律视为未设置、跳过清理；
+  // 旧判据 `?.trim() === undefined` 会对空白值放行，而解析侧回落 HOME 缺省路径，
+  // 会在 HOME 下执行删除。
+  if (!process.env.AGY_STATE_DIR?.trim()) return result;
 
   let dir: string;
   try {

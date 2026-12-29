@@ -88,9 +88,22 @@ export type SessionStore = Map<string, SessionStoreEntry>;
  * 本进程内随机 id）并把 base64 登记进 ImageByteStore，worker 池的 loader 按 id 取回
  * 字节（server.ts 接线）。
  */
-export type ImageByteStore = Map<string, { base64: string; mimeType: string }>;
+/** 图像字节条目：base64 与 MIME 外带归属 roundId（review-fix 7），回合结算时由 server 删除。 */
+export interface ImageByteEntry {
+  base64: string;
+  mimeType: string;
+  /** 登记回合（roundId = attemptId）；未携带 = 无归属（直构 store 的测试/遗留形态）。 */
+  roundId?: string;
+}
 
-/** 长生命周期进程的 base64 引用存储上限：超出按插入序淘汰最早条目，防内存无界增长。 */
+export type ImageByteStore = Map<string, ImageByteEntry>;
+
+/**
+ * 长生命周期进程的 base64 引用存储上限（review-fix 7 修订淘汰策略）：超限时只淘汰无
+ * roundId 归属的条目，在途回合条目一律跳过——旧 FIFO 按插入序淘汰会把约 16 个并发
+ * 图像回合的在途图像挤成静默降级文本。在途回合条目由 server 在回合结算时统一释放，
+ * 极端并发下允许短暂超限（有结算释放兜底，不会无界增长）。
+ */
 export const IMAGE_BYTE_STORE_LIMIT = 64;
 
 /** 白名单 MIME：与 dsh-attachment 的 ImageMediaType 枚举一致。 */
@@ -272,19 +285,31 @@ export interface RequestModalityStats extends ModalityCounts {
   perImage: ReadonlyArray<{ format: string; sizeBucket: string }>;
 }
 
-/** 把合法的 image_url part 合成为 vendor 图像块，并把 base64 登记进 imageStore。 */
-function imageBlockFromUrlPart(part: Record<string, unknown>, imageStore: ImageByteStore | undefined): ContentBlock {
+/** 把合法的 image_url part 合成为 vendor 图像块，并把 base64 连同归属 roundId 登记进 imageStore。 */
+function imageBlockFromUrlPart(
+  part: Record<string, unknown>,
+  imageStore: ImageByteStore | undefined,
+  roundId?: string,
+): ContentBlock {
   const verdict = validateImageUrlPart(part);
   if (verdict instanceof ImageInputError) throw verdict;
   const base64 = verdict.base64;
   const mime = verdict.mime as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
   const attachmentId = `oa-img-${randomUUID()}`;
   if (imageStore !== undefined) {
-    imageStore.set(attachmentId, { base64, mimeType: mime });
+    imageStore.set(attachmentId, roundId !== undefined ? { base64, mimeType: mime, roundId } : { base64, mimeType: mime });
+    // review-fix 7：只淘汰无 roundId 归属的条目；全为在途回合条目时允许短暂超限
+    //（结算释放兜底），不再把在途图像挤成静默降级文本。
     while (imageStore.size > IMAGE_BYTE_STORE_LIMIT) {
-      const oldest = imageStore.keys().next().value;
-      if (oldest === undefined) break;
-      imageStore.delete(oldest);
+      let evictId: string | undefined;
+      for (const [id, entry] of imageStore) {
+        if (entry.roundId === undefined) {
+          evictId = id;
+          break;
+        }
+      }
+      if (evictId === undefined) break;
+      imageStore.delete(evictId);
     }
   }
   const attachment = {
@@ -334,6 +359,7 @@ export function buildTools(req: ChatCompletionRequest): ToolSchema[] | undefined
 export function buildRequestMessages(
   req: ChatCompletionRequest,
   imageStore?: ImageByteStore,
+  roundId?: string,
 ): {
   system?: string;
   messages: RequestMessage[];
@@ -354,7 +380,7 @@ export function buildRequestMessages(
       if (Array.isArray(m.content)) {
         for (const part of m.content) {
           if (part?.type === 'image_url') {
-            blocks.push(imageBlockFromUrlPart(part, imageStore));
+            blocks.push(imageBlockFromUrlPart(part, imageStore, roundId));
             continue;
           }
           const text = typeof part?.text === 'string' ? part.text : '';
@@ -419,8 +445,9 @@ export function buildGenerateOptions(
   store: SessionStore,
   signal?: AbortSignal,
   imageStore?: ImageByteStore,
+  roundId?: string,
 ): GenerateOptions<string> {
-  const { system, messages } = buildRequestMessages(req, imageStore);
+  const { system, messages } = buildRequestMessages(req, imageStore, roundId);
   // Attach the ACP replay envelope to the LAST assistant message so the vendored
   // session-sync treats the turn as a continuation of the hot ACP session.
   const entry = store.get(sessionKey);

@@ -14,7 +14,9 @@
  * cancel 路由计数/观测，GET /internal/metrics 输出快照；/healthz 携带身份、在途回合数、
  * 最近活动时刻、用量缺失计数与台账未落库标记；harden-agy-runtime #18 起 ok 反映熔断
  * （HTTP 恒 200），#20 起图像输入仅接受白名单 data URI（其余 400 image_input_unsupported），
- * #22 起挂起工具回合有独立 TTL，#24 起轨迹库按保留期清理。
+ * #22 起挂起工具回合有独立 TTL，#24 起轨迹库按保留期清理。review-fix 起 ok 还纳入
+ * worker 连续失败分量（连续 ≥3 次失败回合 ok=false，degraded_reason=round_failures），
+ * 同 roundId 重复登记以 409 round_conflict 拒绝，usageLedger/sessions/图像字节库均有界。
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -68,10 +70,59 @@ import { rewriteRemoteImagesInline } from './image-fetch.js';
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
+/**
+ * worker 连续失败不健康阈值（review-fix 1）：连续 ≥ 此数的回合以失败收尾（agy 拉起即崩
+ * 的 "Antigravity CLI exited unexpectedly" 类错误被熔断器归为 other、不改熔断状态）时，
+ * /healthz ok=false。熔断器语义不动，本阈值只是进程级健康分量；成功一回合即复位。
+ */
+const ROUND_FAIL_STREAK_UNHEALTHY = 3;
+
+/** usageLedger 定长 FIFO 上限（review-fix 6）：保留最近回合的用量摘要足够 /healthz turns 与既有用途。 */
+const USAGE_LEDGER_LIMIT = 256;
+
+/** sessions（replayState 按会话键缓存）按最近访问淘汰的上限（review-fix 6）：显著高于并发会话数。 */
+const SESSION_STORE_LIMIT = 128;
+
+/**
+ * 有界 Map（review-fix 6）：超限按插入序淘汰最旧条目。touchOnGet=true 时 get 把命中
+ * 条目重插到队尾（LRU 语义）——会话续聊每次 buildGenerateOptions 都 get，活跃会话
+ * 因此持续刷新访问序，不会被挤出。
+ */
+class BoundedMap<K, V> extends Map<K, V> {
+  constructor(
+    private readonly limit: number,
+    private readonly touchOnGet: boolean,
+  ) {
+    super();
+  }
+
+  override get(key: K): V | undefined {
+    const value = super.get(key);
+    if (value !== undefined && this.touchOnGet) {
+      super.delete(key);
+      super.set(key, value);
+    }
+    return value;
+  }
+
+  override set(key: K, value: V): this {
+    // 重插即刷新插入序（写入也是一次访问）。
+    super.delete(key);
+    super.set(key, value);
+    while (this.size > this.limit) {
+      const oldest = super.keys().next().value;
+      if (oldest === undefined) break;
+      super.delete(oldest);
+    }
+    return this;
+  }
+}
+
 export interface ShellServer {
   port: number;
   close(): Promise<void>;
   breaker: ChannelBreaker;
+  /** 已结算回合用量摘要（/healthz turns 消费）；review-fix 6 起为定长 FIFO（最近 256 条）。 */
   usageLedger: Array<{ at: number; sessionKey: string; usage: Record<string, number> | undefined }>;
   /** 在途回合注册表（/healthz 观测面与运维诊断消费）。 */
   rounds: RoundRegistry;
@@ -152,8 +203,25 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   const mcpBridge = new LoopbackMcpBridge();
   // #20 图像字节装载：openai-translate 合成的附件引用按 attachmentId 解析 base64；
   // #22 TTL 到期回调接线为 MCP 超时指标 +1。
+  // review-fix 7：条目携带归属 roundId，回合结算时统一释放；FIFO 上限只淘汰无归属
+  // 条目，在途回合图像不再被淘汰成静默降级文本。
   const imageBytesById: ImageByteStore = new Map();
-  const loadImage: ImageBytesLoader = async (ref) => imageBytesById.get(ref.attachmentId);
+  // 诊断索引（review-fix 7）：attachmentId → roundId，有界 FIFO；loader 未命中时回溯
+  // 归属回合进 warning（未命中本身拿不到归属，索引是唯一回溯面）。只服务日志诊断。
+  const imageRoundIndex = new BoundedMap<string, string>(256, false);
+  const loadImage: ImageBytesLoader = async (ref) => {
+    const hit = imageBytesById.get(ref.attachmentId);
+    if (hit === undefined) {
+      // 降级可见（review-fix 7）：未命中会把该图降级为文本占位，结构化 warning 带 imageId
+      // 与 roundId（可回溯时），不再无观察点。
+      const roundId = imageRoundIndex.get(ref.attachmentId);
+      log.warn('image_bytes_unavailable', {
+        image_id: ref.attachmentId,
+        ...(roundId !== undefined ? { round_id: roundId } : {}),
+      });
+    }
+    return hit;
+  };
   const pool = new AgyWorkerPool({
     getConfig: () => cfg.agy,
     mcpBridge,
@@ -164,7 +232,8 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     },
   });
   const breaker = new ChannelBreaker(cfg.breaker);
-  const sessions: SessionStore = new Map();
+  // review-fix 6：sessions/usageLedger 换有界结构（BoundedMap LRU / 定长 FIFO），防长生命周期进程无界增长。
+  const sessions: SessionStore = new BoundedMap(SESSION_STORE_LIMIT, true);
   const usageLedger: ShellServer['usageLedger'] = [];
   const registry = new RoundRegistry();
   const roundEvents: RoundEventListener[] = [];
@@ -208,6 +277,9 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
   const identityId = cfg.identityId ?? 'unknown';
   // 最近回合完成时刻（ISO），/healthz last_activity_at 消费；无回合完成为 null。
   let lastActivityAt: string | null = null;
+  // worker 连续失败计数（review-fix 1）：upstream_error/timeout 收尾 +1，completed 复位，
+  // cancelled/client_disconnected 是本地终止不计数。达阈值 /healthz ok=false。
+  let roundFailStreak = 0;
 
   const openAiError = (res: http.ServerResponse, status: number, code: string, message: string): void => {
     const body = JSON.stringify({ error: { message, type: status < 500 ? 'invalid_request_error' : 'service_error', code } });
@@ -335,8 +407,14 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     const sessionKey = deriveSessionKey(parsed, req.headers['x-agy-session'] as string | undefined);
 
     // 回合登记：abort 控制器 + 超时定时器 + 断开挂钩。此后的所有终止路径统一 finishRound。
+    // review-fix 2：同 roundId 在途回合存在时拒绝（409），不再覆盖——覆盖会让先结算者
+    // 删掉后者的登记，cancel 打不中、台账悬挂 start。
     const abort = new AbortController();
-    const round: RegisteredRound = registry.register({ roundId, correlationId, attemptId, abort });
+    const round = registry.register({ roundId, correlationId, attemptId, abort });
+    if (round === null) {
+      openAiError(res, 409, 'round_conflict', `round ${roundId} is already in flight`);
+      return;
+    }
 
     // Task 6 台账 start 事件：finishedAt 占位与 startedAt 同值（终态时刻以 end 事件为准）；
     // usageSource 只在 end 事件上语义生效，start 事件无 usage，占位 'final'。
@@ -398,6 +476,15 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     const finishRound = (err?: unknown): void => {
       clearRoundTimeout();
       if (!registry.finish(roundId)) return;
+      // worker 连续失败计数（review-fix 1）：见 roundFailStreak 声明处注释。
+      // 成功路径不写 round.reason（end 事件缺省 completed），这里同口径取缺省。
+      const endReason = round.reason ?? 'completed';
+      if (endReason === 'completed') roundFailStreak = 0;
+      else if (endReason === 'upstream_error' || endReason === 'timeout') roundFailStreak += 1;
+      // 图像字节引用随回合结算释放（review-fix 7）：在途条目不再等 FIFO 淘汰。
+      for (const [id, entry] of imageBytesById) {
+        if (entry.roundId === roundId) imageBytesById.delete(id);
+      }
       const event: RoundEndEvent = {
         kind: 'end',
         correlationId: round.correlationId,
@@ -481,7 +568,18 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
       });
     };
 
-    const options = buildGenerateOptions(parsed, sessionKey, sessions, abort.signal, imageBytesById);
+    const options = buildGenerateOptions(parsed, sessionKey, sessions, abort.signal, imageBytesById, roundId);
+    // 诊断索引回填（review-fix 7）：本回合登记的图像 attachmentId → roundId（有界 FIFO），
+    // 供 loader 未命中 warning 回溯归属回合。
+    for (const message of options.messages) {
+      const content: unknown = (message as { content?: unknown }).content;
+      if (!Array.isArray(content)) continue;
+      for (const block of content as Array<{ type?: unknown; attachment?: { attachmentId?: unknown } }>) {
+        if (block?.type === 'image' && typeof block.attachment?.attachmentId === 'string') {
+          imageRoundIndex.set(block.attachment.attachmentId, roundId);
+        }
+      }
+    }
     const result: TurnResult = { assistantBlocks: [] };
 
     /** 回合失败响应：本地终止决策（超时/取消）优先，其余按 mapUpstreamError 分类映射；
@@ -614,12 +712,15 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
     }
 
     // Bookkeeping after a settled turn (success path only).
+    // review-fix 6：sessions 是有界 LRU——replayState 被挤出后下次回合不带热 ACP 会话
+    // 信封，回源路径是 buildRequestMessages 从请求历史全量重建，只丢会话续接、正确性不变。
     if (result.replayState !== undefined) {
       const entry = sessions.get(sessionKey) ?? {};
       entry.replayState = result.replayState;
       sessions.set(sessionKey, entry);
     }
     usageLedger.push({ at: Date.now(), sessionKey, usage: result.usage as Record<string, number> | undefined });
+    while (usageLedger.length > USAGE_LEDGER_LIMIT) usageLedger.shift();
   };
 
   const server = http.createServer((req, res) => {
@@ -630,21 +731,28 @@ export async function startShellServer(cfg: ShellConfig): Promise<ShellServer> {
         // false），HTTP 恒 200——熔断是单身份上游能力问题，不是进程死亡，不得让 k8s
         // 摘流/重启误伤其余身份（design D1）。seat-agent 周期消费 ok/degraded_reason；
         // 旧版 seat-agent 不读这些字段，行为不变（ShellHealth.ok 本就可选）。
+        // review-fix 1：ok 纳入进程级健康分量——worker 连续失败 ≥3（agy 拉起即崩的
+        // crash-loop 对熔断器不可见，归 other 不改状态）同样 ok=false；熔断器语义不动。
         const usageMissingTotal = metrics.snapshot().find((m) => m.name === 'jupiter_agy_usage_missing_total')?.value ?? 0;
         const breakerSnapshot = breaker.snapshot();
         const now = Date.now();
-        const ok = !breakerSnapshot.frozen && now >= breakerSnapshot.cooldownUntil;
+        const breakerDegraded = breakerSnapshot.frozen || now < breakerSnapshot.cooldownUntil;
+        const workerDegraded = roundFailStreak >= ROUND_FAIL_STREAK_UNHEALTHY;
+        const ok = !breakerDegraded && !workerDegraded;
         const degradedReason = breakerSnapshot.frozen
           ? 'channel_frozen'
           : now < breakerSnapshot.cooldownUntil
             ? 'identity_cooldown'
-            : undefined;
+            : workerDegraded
+              ? 'round_failures'
+              : undefined;
         const body = JSON.stringify({
           ok,
           status: ok ? 'ok' : 'degraded',
           ...(degradedReason !== undefined ? { degraded_reason: degradedReason } : {}),
           breaker: breakerSnapshot,
           turns: usageLedger.length,
+          worker_fail_streak: roundFailStreak,
           identity_id: cfg.identityId ?? null,
           active_rounds: registry.snapshot().length,
           last_activity_at: lastActivityAt,

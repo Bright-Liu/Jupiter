@@ -52,11 +52,18 @@ export interface RegisterRoundInput {
   abort: AbortController;
 }
 
-/** 进程内在途回合注册表；同 roundId 重复 register 覆盖，finish 幂等。 */
+/**
+ * 进程内在途回合注册表；同 roundId 重复 register 拒绝（返回 null，调用方回 409），
+ * finish 幂等。review-fix 2：旧「重复 register 覆盖」会让先结算者删掉后者的登记——
+ * cancel 打不中、台账悬挂 start；seat-agent 对重复同 attempt_id 派发在路由层先行 409，
+ * 本层是最后防线。
+ */
 export class RoundRegistry {
   readonly #rounds = new Map<string, RegisteredRound>();
 
-  register(round: RegisterRoundInput): RegisteredRound {
+  /** 登记；同 roundId 已有在途回合时返回 null（不覆盖既有登记）。 */
+  register(round: RegisterRoundInput): RegisteredRound | null {
+    if (this.#rounds.has(round.roundId)) return null;
     const entry: RegisteredRound = { ...round, startedAt: Date.now() };
     this.#rounds.set(round.roundId, entry);
     return entry;
