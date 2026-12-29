@@ -15,3 +15,7 @@
 !shared/admission/package.json
 !shared/admission/tsconfig.json
 !shared/admission/src/**
+!shared/ledger-client/package.json
+!shared/ledger-client/package-lock.json
+!shared/ledger-client/tsconfig.json
+!shared/ledger-client/src/**

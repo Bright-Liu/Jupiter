@@ -7,9 +7,11 @@
 !package-lock.json
 !shared/contracts
 !shared/admission
+!shared/ledger-client
 !services/seat-router
 shared/contracts/node_modules
 shared/admission/node_modules
+shared/ledger-client/node_modules
 services/seat-router/node_modules
 services/seat-router/dist
 services/seat-router/.env
