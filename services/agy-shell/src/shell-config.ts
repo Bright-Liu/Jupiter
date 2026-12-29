@@ -77,6 +77,11 @@ export function shellConfigFromProduction(cfg: ProductionConfig): ShellConfig {
     // 不再传 --gemini-dir/--app-data-dir。identityRoot 未配置时维持 POC 行为
     // （临时 cwd、宿主 HOME）。
     workingDirectory: cfg.identityRoot,
+    // 生产身份路径放开 agy 工具权限门：Pod 内无 ACP 审批者（POC 时代审批在 dsh UI），
+    // 缺省 deny 会让 agent 所有工具调用被拒、只会回复「未获得授权」（2026-12-29 真机实锤）。
+    // --dangerously-skip-permissions 下 agy 在 Pod 沙箱内自主执行：根文件系统只读、
+    // 非 root、可写仅身份工作集与 /tmp、出网走代理——产品取舍由坐席链路拍板（2026-12-29）。
+    ...(cfg.identityRoot !== undefined ? { extraAgyArgs: ['--dangerously-skip-permissions'] } : {}),
     idleTtlMs: cfg.idleTtlMs,
     batchWindowMs: 25,
     startupTimeoutMs: cfg.startupTimeoutMs,

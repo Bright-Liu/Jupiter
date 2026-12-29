@@ -130,7 +130,7 @@ describe('loadShellConfig（从 ProductionConfig 派生 POC ShellConfig）', () 
     expect(cfg.identityId).toBe(ID);
     expect(cfg.identityRoot).toBe(ROOT);
     expect(cfg.agy.workingDirectory).toBe(ROOT);
-    expect(cfg.agy.extraAgyArgs).toBeUndefined();
+    expect(cfg.agy.extraAgyArgs).toEqual(['--dangerously-skip-permissions']);
     expect(cfg.agy.agyPath).toBe('/usr/local/bin/agy');
   });
 
