@@ -205,10 +205,15 @@ spec:
         # 空桶为无操作，等待初灌推入。
         - name: seed-identities
           image: <REGISTRY>/<PROJECT>/state-sync:<GIT_SHA>
+          # 本 init 刻意用 command 整体覆盖 ENTRYPOINT（需要 shell 包装做两件事）：
+          # ①把本镜像（alpine）自带的 Mozilla 根证书库拷入共享 /tmp——主容器镜像
+          #   无 CA 库，Go 程序 agy 验签必需 SSL_CERT_FILE（2026-12-29 真机实锤
+          #   x509「certificate signed by unknown authority」）；
+          # ②exec 拉取授权态。子命令直跑无需包装时仍走 args（见下注）。
           # state-sync 镜像 ENTRYPOINT=[state-sync]，子命令走 args（command 会整体
           # 覆盖 ENTRYPOINT——2026-12-29 真机实锤：command:["pull"] 报 executable
           # not found，该清单此前从未端到端 apply）。
-          args: ["pull"]
+          command: ["sh", "-c", "cp /etc/ssl/certs/ca-certificates.crt /tmp/ca-certificates.crt && exec state-sync pull"]
           env:
             # rclone remote 配置走环境变量（无配置文件落盘）；两处同步容器
             # 与本 init 配置一致，改动须三处同步。
@@ -294,12 +299,25 @@ spec:
             # :109，acp-client.ts:197 spawn 时使用）。HTTP(S)_PROXY/NO_PROXY
             # 两跳均可达。agy（Go 二进制）实际是否按代理惯例走这条路归 E1
             # 真机验证（tasks 4.3），未验证前不得宣称 agy 出口已隔离。
+            # 出海代理改 Secret 注入（值=海外 Squid URL，与 assistant-adapter 同源）。
+            # 清单原指向尚未部署的集群内 egress-proxy Service，照跑必断出网——
+            # 与 adapter 同款事故（2026-12-29 真机实锤 TLS 握手超时）。
             - name: HTTP_PROXY
-              value: http://egress-proxy.<NAMESPACE>.svc.cluster.local:3128
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: https-proxy
             - name: HTTPS_PROXY
-              value: http://egress-proxy.<NAMESPACE>.svc.cluster.local:3128
+              valueFrom:
+                secretKeyRef:
+                  name: seat-agent-secret
+                  key: https-proxy
             - name: NO_PROXY
               value: localhost,127.0.0.1,::1,.svc,.cluster.local
+            # Go 程序（agy）根证书库：主容器镜像无 CA，文件由 seed-identities
+            # initContainer 从 state-sync 镜像拷入共享 /tmp（见 init 容器注释）。
+            - name: SSL_CERT_FILE
+              value: /tmp/ca-certificates.crt
             # agy-shell 运行树经 emptyDir 供给（initContainer 已灌入）。
             - name: AGY_AGENT_SHELL_ENTRY
               value: /srv/services/agy-shell/dist/main.js
