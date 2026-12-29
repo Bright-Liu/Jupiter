@@ -113,6 +113,8 @@ export function createLedgerProducer(
         );
       });
       // 保留一行脱敏关联日志（原 onLedger 行为）：结构化字段，无提示词与凭证。
+      // malformed_count：SSE 解析层安静跳过的畸形事件数（此前是死计数，2026-12-29
+      // 评审修复接进本行）；>0 时附一行 warning，畸形上游事件不再静默。
       log.info(
         {
           caller_id: draft.callerId,
@@ -122,9 +124,16 @@ export function createLedgerProducer(
           status: draft.status,
           error_class: draft.errorClass,
           attempt_no: draft.attemptNo,
+          malformed_count: draft.malformedCount,
         },
         'attempt finished'
       );
+      if (draft.malformedCount > 0) {
+        warn(
+          { attempt_id: draft.attemptId, malformed_count: draft.malformedCount },
+          'upstream sse malformed events skipped'
+        );
+      }
     } catch {
       // 组装面 schema 漂移（contracts 正本演进未同步组装）：吞掉进死信 warn，
       // 不中断模型流；executor 外层 try/catch 仍在（双保险）。

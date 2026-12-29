@@ -27,6 +27,8 @@ function makeDraft(overrides: Partial<AttemptLedgerDraft> = {}): AttemptLedgerDr
     switchedIdentity: false,
     firstChunkMs: 120.5,
     totalMs: 300.25,
+    upstreamDispatched: true,
+    malformedCount: 0,
     lease: {
       identityId: 'assistant-svc-01',
       scope: 'proj-jupiter',
@@ -67,6 +69,20 @@ describe('buildChannel1Event', () => {
 
     expect(event.result.status).toBe('failed');
     expect(event.result.error_class).toBe('upstream_status_429');
+  });
+
+  it('未触达上游的失败 draft（upstreamDispatched=false）：query_count 记 0', () => {
+    // 2026-12-29 评审修复：凭证缺失/连接被拒等未发出上游请求的尝试不虚计查询次数。
+    const event = buildChannel1Event(
+      makeInput(makeDraft({
+        status: 'failed',
+        errorClass: 'credential_missing',
+        upstreamDispatched: false,
+      })),
+    );
+
+    expect(event.usage).toEqual({ query_count: 0 });
+    expect(event.result.status).toBe('failed');
   });
 
   it('cancelled draft 映射为 failed、error_class 取 draft（取消路径为 null）', () => {

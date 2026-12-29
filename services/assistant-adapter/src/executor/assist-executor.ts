@@ -20,6 +20,9 @@
  *   随后一个 error 事件再 end；台账记 failed（裁决 5）；
  * - 台账与指标解耦：每次尝试结束（无论成败取消）各调一次 onLedger 与
  *   metrics.observeAttempt（裁决 8）；回调抛错被吞掉，不影响事件流完整性；
+ * - 台账触达口径（2026-12-29 评审修复）：upstreamDispatched 只在收到上游响应
+ *   （含非 2xx）后置 true，未触达上游的失败台账 query_count 记 0；SSE 畸形
+ *   事件计数经 parseTrace 回带进 draft.malformedCount，供回合收尾日志告警；
  * - parse/resolveSessionKey/无租约 select
  *   失败不产生尝试，只出 error + end，不记台账；
  * - 内部未知异常包装为 kind='internal' 走失败路径，绝不吞成成功。
@@ -80,7 +83,7 @@ import {
   type FetchLike,
 } from '../upstream/client.js';
 import type { CredentialProvider } from '../upstream/credentials.js';
-import { consumeUpstream } from '../upstream/sse-parse.js';
+import { consumeUpstream, type AssistParseTrace } from '../upstream/sse-parse.js';
 
 /** 单次尝试台账草稿（brief 定义）；lease 字段由执行编排从 IdentityLease 投影。 */
 export interface AttemptLedgerDraft {
@@ -91,6 +94,14 @@ export interface AttemptLedgerDraft {
   switchedIdentity: boolean;
   firstChunkMs: number | null;
   totalMs: number;
+  /**
+   * 本尝试是否真正触达了上游（callStreamAssist 收到上游响应，含非 2xx）。
+   * false=凭证缺失/连接被拒/刷新 fail-closed 等从未发出上游请求的失败，
+   * 台账 usage.query_count 记 0，GE 消耗口径不虚计（contracts channel1Usage）。
+   */
+  upstreamDispatched: boolean;
+  /** SSE 解析层安静跳过的畸形事件数（回合收尾日志可见性，>0 附 warning）。 */
+  malformedCount: number;
   lease: { identityId: string; scope: string; internalSessionId: string };
 }
 
@@ -325,6 +336,10 @@ export async function* executeAssist(
     const switchedIdentity =
       prevLease !== undefined && lease.identityId !== prevLease.identityId;
 
+    // 每尝试独立的触达标记与解析计数（SSE 畸形事件数经 trace 从解析层带回）。
+    let upstreamDispatched = false;
+    const parseTrace: AssistParseTrace = { malformedCount: 0 };
+
     // 台账/指标收口：每次尝试结束各调一次（裁决 8）。
     const leaseView = {
       identityId: lease.identityId,
@@ -345,6 +360,8 @@ export async function* executeAssist(
         switchedIdentity,
         firstChunkMs,
         totalMs,
+        upstreamDispatched,
+        malformedCount: parseTrace.malformedCount,
         lease: leaseView,
       };
       const event: AttemptLedgerEvent = {
@@ -398,6 +415,10 @@ export async function* executeAssist(
         { fetchImpl: deps.fetchImpl, provider: deps.provider, config: deps.config },
         payload,
         input.signal,
+        // 上游响应到达（含非 2xx）才算触达：此后的失败也按 query_count=1 记账。
+        () => {
+          upstreamDispatched = true;
+        },
       );
 
       if (req.stream) {
@@ -453,7 +474,7 @@ export async function* executeAssist(
         };
 
         try {
-          for await (const ev of consumeUpstream(resp)) {
+          for await (const ev of consumeUpstream(resp, parseTrace)) {
             if (input.signal.aborted) break;
             if (ev.kind === 'session') {
               sessionTrace.lastSession = ev.session ?? null;
@@ -561,7 +582,7 @@ export async function* executeAssist(
             toolCallsEmitted += 1;
           }
         };
-        for await (const ev of consumeUpstream(resp)) {
+        for await (const ev of consumeUpstream(resp, parseTrace)) {
           if (input.signal.aborted) break;
           if (ev.kind === 'session') {
             sessionTrace.lastSession = ev.session ?? null;

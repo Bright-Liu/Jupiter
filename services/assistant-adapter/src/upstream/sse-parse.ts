@@ -118,13 +118,28 @@ function extractAssistEvents(chunk: unknown): AssistEvent[] {
 }
 
 /**
+ * 解析过程对外暴露的计数快照（可变对象，调用方创建、本函数就地更新）。
+ * malformedCount：JSON 解析失败被安静跳过的 SSE 事件数。此前是只增不读的
+ * 死计数，现接进回合收尾日志（AttemptLedgerDraft.malformedCount →
+ * producer 的 attempt finished 行），>0 时附带 warning。
+ */
+export interface AssistParseTrace {
+  malformedCount: number;
+}
+
+/**
  * 把上游 SSE data 事件流解析为 Assist 事件流：
  * - [DONE] 行原样到达本层，识别后跳过；
- * - 单事件 JSON 解析失败安静跳过，不中断整条流。失败事件按裁决内部计数
- *   （malformedCount），本阶段不参与控制流、不对外暴露，计数位留给后续指标接入。
+ * - 单事件 JSON 解析失败安静跳过，不中断整条流；失败数写入可选的 trace
+ *   （不传时仅维持内部计数，行为与旧版一致）。
+ * 多行 data 合并说明（2026-12-29 评审复核）：SSE 规范允许同一事件多条 data:
+ * 行拼接，但 GE streamAssist（alt=sse）实测与仓库探针/夹具均为单行 data 一条
+ * JSON，未见多行事件证据，故不引入按空行分帧的合并逻辑，避免过度工程；
+ * 若上游将来出现多行 data，会以畸形事件计数在此处可见。
  */
 export async function* parseAssistEvents(
   events: AsyncGenerator<SseEvent>,
+  trace?: AssistParseTrace,
 ): AsyncGenerator<AssistEvent> {
   let malformedCount = 0;
   for await (const event of events) {
@@ -136,6 +151,7 @@ export async function* parseAssistEvents(
       chunk = JSON.parse(event.data);
     } catch {
       malformedCount += 1;
+      if (trace !== undefined) trace.malformedCount = malformedCount;
       continue;
     }
     for (const assistEvent of extractAssistEvents(chunk)) {
@@ -169,14 +185,17 @@ export function parseFullJsonResponse(bodyText: string): AssistEvent[] {
 /**
  * 统一响应侧入口：把 2xx UpstreamResponse 归一为 Assist 事件流。
  * - contentType 判定为 SSE：走 parseAssistEvents 流式消费（body 只能消费
- *   一次，此分支绝不调用 bodyText）；
+ *   一次，此分支绝不调用 bodyText）；trace 透传给解析层记录畸形事件计数；
  * - 其余：读全量 body 后用 classifyUpstreamBody 细分，json_full 走
  *   parseFullJsonResponse，empty 抛「空响应体」，bad（HTML 错误页、纯文本等）
  *   抛「非 JSON 响应体」，detail 为先 redact 后截断 200 字符的原文摘录。
  */
-export async function* consumeUpstream(resp: UpstreamResponse): AsyncGenerator<AssistEvent> {
+export async function* consumeUpstream(
+  resp: UpstreamResponse,
+  trace?: AssistParseTrace,
+): AsyncGenerator<AssistEvent> {
   if (resp.contentType.toLowerCase().includes('text/event-stream')) {
-    yield* parseAssistEvents(resp.sseEvents());
+    yield* parseAssistEvents(resp.sseEvents(), trace);
     return;
   }
 

@@ -236,11 +236,15 @@ function createUpstreamResponse(
 /**
  * 调用上游 streamAssist：POST JSON payload，返回 2xx 响应封装或分类后的错误。
  * signal 与 AbortSignal.timeout(upstreamTimeoutMs) 合并；任一触发都会中断请求。
+ * onDispatched：fetch 成功收到上游响应（含非 2xx）时回调一次——执行编排用它
+ * 置台账 upstreamDispatched 标记。凭证缺失（fetch 前抛出）、连接被拒/超时
+ * （fetch 拒绝）等未触达上游的失败不触发，这类尝试台账 query_count 记 0。
  */
 export async function callStreamAssist(
   deps: UpstreamDeps,
   payload: unknown,
   signal: AbortSignal,
+  onDispatched?: () => void,
 ): Promise<UpstreamResponse> {
   const { fetchImpl, provider, config } = deps;
   // 凭证头构造放在 try 外：credential_missing 等 AdapterError 原样上抛，不被包装。
@@ -266,6 +270,9 @@ export async function callStreamAssist(
       cause: err,
     });
   }
+
+  // 走到这里说明上游确实收到并响应了请求（含 4xx/5xx）：才算「已发出上游请求」。
+  onDispatched?.();
 
   if (!response.ok) {
     let detail: string | undefined;

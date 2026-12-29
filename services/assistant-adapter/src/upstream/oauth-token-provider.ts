@@ -275,6 +275,16 @@ export class OAuthRefreshTokenProvider {
     return new RefreshUnavailableError('ge oauth token refresh failing; serving fail-closed');
   }
 
+  /**
+   * 失败路径的到期 gauge：按 expiresAt-now 写真实剩余秒数（下限 0）。
+   * 此前 gauge 只在刷新成功时写「声称有效期」，刷新失败叠加令牌硬过期时
+   * 仍显示 ~3600，「expires_in < N」类告警永不触发（2026-12-29 评审修复）。
+   */
+  private recordRemainingExpiresInSeconds(): void {
+    const remainingMs = this.expiresAt - this.deps.now();
+    this.deps.metrics?.recordExpiresInSeconds(Math.max(0, Math.round(remainingMs / 1000)));
+  }
+
   /** 确保令牌新鲜：检查退避窗口 → 单飞刷新。失败时旧令牌可用则静默，否则上抛。 */
   private async ensureFresh(): Promise<void> {
     const now = this.deps.now();
@@ -518,6 +528,7 @@ export class OAuthRefreshTokenProvider {
     if (isAuthRejection && googleError === 'invalid_grant') {
       this.consecutiveFailures += 1;
       this.deps.metrics?.recordRefresh('invalid_grant');
+      this.recordRemainingExpiresInSeconds();
       this.deps.metrics?.recordConsecutiveFailures(this.consecutiveFailures);
       this.nextAttemptAt = this.deps.now() + this.deps.invalidGrantRetryMs;
       this.transition('invalid_grant');
@@ -528,6 +539,7 @@ export class OAuthRefreshTokenProvider {
     if (isAuthRejection && googleError === 'invalid_client') {
       this.consecutiveFailures += 1;
       this.deps.metrics?.recordRefresh('invalid_client');
+      this.recordRemainingExpiresInSeconds();
       this.deps.metrics?.recordConsecutiveFailures(this.consecutiveFailures);
       this.nextAttemptAt = this.deps.now() + this.deps.invalidGrantRetryMs;
       this.transition('refresh_failing');
@@ -549,6 +561,7 @@ export class OAuthRefreshTokenProvider {
   private handleRetryableFailure(result: GeCredentialRefreshResult, attemptId: string): void {
     this.consecutiveFailures += 1;
     this.deps.metrics?.recordRefresh(result);
+    this.recordRemainingExpiresInSeconds();
     this.deps.metrics?.recordConsecutiveFailures(this.consecutiveFailures);
     const delay = jittered(
       Math.min(
@@ -574,6 +587,8 @@ export class OAuthRefreshTokenProvider {
       this.accessToken = null;
       this.refreshToken = null;
       this.expiresAt = Number.NEGATIVE_INFINITY;
+      // 吊销后无令牌：到期 gauge 落 0，不留上次成功刷新的陈旧值。
+      this.recordRemainingExpiresInSeconds();
       if (this.state !== 'revoked_local') {
         this.transition('revoked_local');
         this.emit('credential_revoked_local', { state: 'revoked_local', reasonCode: 'secret_deleted' });

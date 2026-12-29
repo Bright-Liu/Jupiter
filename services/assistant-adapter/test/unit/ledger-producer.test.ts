@@ -93,6 +93,8 @@ function makeDraft(overrides: Partial<AttemptLedgerEvent> = {}): AttemptLedgerEv
     switchedIdentity: false,
     firstChunkMs: 120,
     totalMs: 1500,
+    upstreamDispatched: true,
+    malformedCount: 0,
     lease: {
       identityId: 'assistant-svc-01',
       scope: 'channel1:assistant-svc',
@@ -193,6 +195,35 @@ describe('createLedgerProducer onLedger 组装与上报', () => {
       };
       expect(warnPayload.msg).toBe('ledger append failed');
       expect(warnPayload.error).toBe('writer exploded');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('malformed_count 进 attempt finished 日志；>0 时附一行 warning，=0 时无 warning', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const fake = makeFakeWriter();
+      const { log, lines } = makeLog();
+      const producer = createLedgerProducer(makeConfig(), log, { writer: fake.writer });
+
+      // 基线：无畸形事件，info 行带 malformed_count=0，无 warning。
+      producer.onLedger(makeDraft());
+      expect(lines[0]!.obj.malformed_count).toBe(0);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      // 畸形事件 >0：同一字段进 info 行，另出一行 warning（修死计数的可见性）。
+      producer.onLedger(makeDraft({ malformedCount: 3 }));
+      expect(lines[1]!.obj.malformed_count).toBe(3);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const warnPayload = JSON.parse(warnSpy.mock.calls[0]![0] as string) as {
+        msg: string;
+        attempt_id: string;
+        malformed_count: number;
+      };
+      expect(warnPayload.msg).toBe('upstream sse malformed events skipped');
+      expect(warnPayload.attempt_id).toBe('att_2249d9e1-4a11-4a5f-9e19-c98a3ab2d001');
+      expect(warnPayload.malformed_count).toBe(3);
     } finally {
       warnSpy.mockRestore();
     }

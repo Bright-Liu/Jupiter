@@ -10,7 +10,9 @@
  *   不含 cancelled。取消的尝试按 'failed' 记账，error_class 原样取 draft
  *   （Task 8 取消路径记 null）——取消也是一种未成功收场，状态集合又不容许
  *   第三值，故归入 failed 并保留 null 以区分于真实上游错误；
- * - 用量：通道一按次计数，usage 恒为 { query_count: 1 }；
+ * - 用量：通道一按次计数，usage.query_count 按 draft.upstreamDispatched 记
+ *   1（触达上游）或 0（凭证缺失、连接被拒等未发出上游请求的失败），
+ *   GE 消耗口径不虚计；
  * - 通道一不占槽位、无本地进程：pod 与 slot 恒 null。
  *
  * 纪律：组装函数只接收 draft 中的结构化字段，提示词正文无处可进；
@@ -75,7 +77,8 @@ export function buildChannel1Event(input: BuildChannel1EventInput): Channel1Ledg
       finished_at: input.finishedAt.toISOString(),
       window_reset_at: null,
     },
-    usage: { query_count: 1 as const },
+    // 未触达上游的失败（upstreamDispatched=false）按 0 记账，不虚计查询次数。
+    usage: { query_count: input.draft.upstreamDispatched ? 1 : 0 },
   };
 
   return channel1LedgerEventSchema.parse(event);
