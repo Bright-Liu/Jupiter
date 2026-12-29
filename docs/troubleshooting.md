@@ -120,7 +120,7 @@ GE 首 token 超过 10 秒的时段，socket 满 10 秒静默被 adapter 自己�
 修复（两段）：
 
 1. 纯配置（ac887b1）：静默超时 120s→300000，与 GE_UPSTREAM_TIMEOUT_MS 对齐。长会话能等到结果但可能等 2~5 分钟，治标。
-2. 段级截断（d364f03，镜像 d364f03）：新增 `ADAPTER_QUERY_TEXT_MAX_BYTES`（代码缺省 16384，0=关闭）。超限时保留首段 system 与自最新消息回填的尾部段，中间插「……（更早的历史消息已截断）……」标记；最新消息独占超预算时按 UTF-8 边界硬切。会话键摘要输入取消息原文，不随截断漂移。
+2. 段级截断（代码 0f2455a，镜像 35a6765）：新增 `ADAPTER_QUERY_TEXT_MAX_BYTES`（代码缺省 16384，0=关闭）。超限时保留首段 system 与自最新消息回填的尾部段，中间插「……（更早的历史消息已截断）……」标记；最新消息独占超预算时按 UTF-8 边界硬切。会话键摘要输入取消息原文，不随截断漂移。方案详档（算法、决策理由、验证记录、优化方向）见 [query-text-truncation.md](query-text-truncation.md)。
 
 真机实证（直连 adapter，key 经 seat-router admin API 新铸）：
 
