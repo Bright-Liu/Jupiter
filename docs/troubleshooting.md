@@ -58,7 +58,7 @@ zod 校验的宽松度不等于数据库列的约束。跨层字段要按最窄�
 
 ## 案例 2：dsh 报 upstream error: do request failed（2026-12-29）
 
-这个报错是 New API（moldex-oneapi）relay 调上游失败的统一出口。两类根因都表现成它，共同机制见 2b：adapter 的入站静默超时掐断了「等 GE 首 token」的零字节窗口。先按台账计时区分场景。
+这个报错是 New API（moldex-oneapi）relay 调上游失败的统一出口。三类根因都表现成它：2a 冷启动首刷、2b 入站静默超时掐断「等 GE 首 token」的零字节窗口、2c 大会话查询体积把 GE 首 token 拖过任意合理等待。先按台账计时区分场景。
 
 ### 2a 冷启动首刷窗口（已定性，重发即可）
 
@@ -103,6 +103,31 @@ GE 首 token 超过 10 秒的时段，socket 满 10 秒静默被 adapter 自己�
 教训：配置注释里写了「requestTimeout 只覆盖收请求，SSE 不受影响」，但漏了同一组值里的 connectionTimeout 会杀「已收完请求、响应未开始」的静默窗口。惰性首帧设计与 socket 静默超时天然对抗，二者必须一起审。
 
 附注：当时还观察到 GE 对无意义短查询（如「hi」）返回约 9 秒的空流（200、无内容、干净 stop），属 GE 侧行为，与本案无关，但排障时会干扰判断。
+
+### 2c 大会话首 token 延迟随查询体积恶化（2026-12-29 已收口）
+
+现象：2b 修复（静默超时 10s→120s）后 dsh 能通，但长会话首字节越来越慢，最终「一分多钟未响应」再次报 `do request failed`。台账形态：success 行 first_chunk_ms 29.8s 一路恶化，直到 cancelled 行 total_ms≈120000（正好是新静默超时值）且 first_chunk_ms 为 NULL。
+
+根因：adapter 照 POC 把全部对话历史拼成一条 query.text 送 GE，dsh 每轮带全量上下文，会话越长查询越大。GE streamAssist 首 token 延迟随查询体积超线性恶化，体积到几十 KB 后首 token 超过任意合理等待。单纯调大超时只是死得更晚。
+
+判据（Pod 内探针实测，docs/ge-upstream-probe.cjs 同路径）：
+
+- ~0.1KB 查询：首 token 4.5~6s。
+- 12.6KB：6.6~7.0s。
+- 81KB：20 秒时连 HTTP 响应头都没回。
+- dsh 真实长会话（几十 KB 量级）：first_chunk 29.8s → >120s 被掐。
+
+修复（两段）：
+
+1. 纯配置（ac887b1）：静默超时 120s→300000，与 GE_UPSTREAM_TIMEOUT_MS 对齐。长会话能等到结果但可能等 2~5 分钟，治标。
+2. 段级截断（d364f03，镜像 d364f03）：新增 `ADAPTER_QUERY_TEXT_MAX_BYTES`（代码缺省 16384，0=关闭）。超限时保留首段 system 与自最新消息回填的尾部段，中间插「……（更早的历史消息已截断）……」标记；最新消息独占超预算时按 UTF-8 边界硬切。会话键摘要输入取消息原文，不随截断漂移。
+
+真机实证（直连 adapter，key 经 seat-router admin API 新铸）：
+
+- 51.4KB 全历史会话：status 200，首 token 10.95s，总 12.9s，台账 success first_chunk_ms=10832。
+- 截断生效实证：45KB 会话早期埋「暗号」、最新消息问暗号，GE 答复背景资料里没有——早期内容确实被截掉；首 token 4.3s。
+
+教训：POC 的全量历史拼接设计在长会话下与 GE 的体积敏感延迟天然对抗。agent 类客户端（每轮带全量上下文与 tools）接入时，query 组装必须设体积上限；上限取值要有探针数据支撑，而不是拍脑袋。
 
 ## 案例 3：对话 502 internal_error，令牌过期（历史）
 
