@@ -7,7 +7,9 @@
 # /admin/v1 时由浏览器携带管理令牌（add-admin-console 的认证形态），令牌不落
 # 服务端容器。若日后引入服务端凭证，再补 Secret 并更新 README 清单。
 #
-# 构建期变量已固化进镜像（VITE_API_MODE=live、VITE_ADMIN_API_BASE=/admin/v1）。
+# 构建期变量已固化进镜像（VITE_API_MODE=live）。注意不得注入 VITE_ADMIN_API_BASE：
+# 客户端请求路径已含 /admin/v1 前缀，注入 base 会运行时叠加成 /admin/v1/admin/v1/*，
+# router 404（见 deploy/docker/web-console.Dockerfile 头注）。
 apiVersion: v1
 kind: ConfigMap
 metadata:

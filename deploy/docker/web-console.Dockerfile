@@ -15,7 +15,12 @@
 #
 # 构建期变量（vite 在 build 时读环境变量，产物里固化）：
 #   VITE_API_MODE=live            admin-client 走真实 API（经 nginx 反代）
-#   VITE_ADMIN_API_BASE=/admin/v1 同源前缀，nginx 把该路径反代到 seat-router
+#
+# ⚠️ 不要注入 VITE_ADMIN_API_BASE=/admin/v1：现行 admin-client 的每个请求路径
+# 已含完整 /admin/v1 前缀（如 '/admin/v1/callers'），base 默认空串；再注入 base
+# 会在运行时拼出 /admin/v1/admin/v1/*，router 404（Fastify 默认错误体），
+# console 各管理页全部报「没有契约定义的错误对象」（2026-12-29 九江实测）。
+# ledger-client 的 VITE_LEDGER_API_BASE 同理保持不设。
 #
 # 风险登记：根 package-lock.json 正被另一会话演进，本镜像的可复现构建锚定
 # 构建时的提交态锁文件；合并对齐后再构建（deploy/k8s/README.md 有说明）。
@@ -41,8 +46,7 @@ COPY web/console/tsconfig.json web/console/tsconfig.json
 COPY web/console/vite.config.ts web/console/vite.config.ts
 COPY web/console/index.html web/console/index.html
 RUN npm run build --workspace @jupiter/contracts \
-  && VITE_API_MODE=live VITE_ADMIN_API_BASE=/admin/v1 \
-     npm run build --workspace @jupiter/console
+  && VITE_API_MODE=live npm run build --workspace @jupiter/console
 
 # ---- 阶段 3：nginx 非 root 托管静态产物 ----
 # 镜像默认 USER 101（nginx-unprivileged），无需再显式声明。
