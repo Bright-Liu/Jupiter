@@ -5,6 +5,7 @@ import type { IdentityRepository, PoolIdentityRecord } from './identity-reposito
 import type { PolicyRepository } from './policy-repository.js';
 import { type IdentityStateEntry, IdentityStateStore, SCHEDULING_KEY_PREFIX } from './identity-state-store.js';
 import type { DispatchReliabilityMetrics } from './reliability-metrics.js';
+import type { IdentityCooldownMetrics } from './scheduling-metrics.js';
 
 /**
  * 调度状态恢复与对账（tasks.md 1.3）：PG 持久标记是权威，Redis 短期状态是可重建的运行态。
@@ -93,6 +94,7 @@ export class StateReconciler {
   private readonly store: IdentityStateStore;
   private readonly redis: Pick<Redis, 'scan' | 'del'>;
   private readonly metrics?: DispatchReliabilityMetrics;
+  private readonly cooldownMetrics?: IdentityCooldownMetrics;
 
   constructor(deps: {
     /** pool_identities 数据访问（PG 持久标记来源）。 */
@@ -105,12 +107,15 @@ export class StateReconciler {
     redis: Pick<Redis, 'scan' | 'del'>;
     /** 可靠性指标（对账动作计数）；缺省不计数（report 计数仍可用）。 */
     metrics?: DispatchReliabilityMetrics;
+    /** 冷却迁移埋点（tasks 6.2），可缺省；限速冷却到期迁回发 exit。 */
+    cooldownMetrics?: IdentityCooldownMetrics;
   }) {
     this.identities = deps.identities;
     this.policy = deps.policy;
     this.store = deps.store;
     this.redis = deps.redis;
     this.metrics = deps.metrics;
+    this.cooldownMetrics = deps.cooldownMetrics;
   }
 
   /** 重启恢复：PG 持久标记 → Redis；不做孤儿清理与死节点重置。 */
@@ -208,6 +213,9 @@ export class StateReconciler {
     await this.store.setState(identityId, recovered);
     report.rateLimitRecovered += 1;
     this.metrics?.incReconcileAction('rate_limit_recovered');
+    // 冷却到期恢复（tasks 6.2）：限速冷却截止已过且状态迁回，是当前唯一既有
+    // 的冷却 exit 机制；配额 7 天冷却的到期预热恢复属 tasks 5.3（BLOCKED-ON-E3）。
+    this.cooldownMetrics?.incIdentityCooldown(identityId, 'exit');
   }
 
   /**

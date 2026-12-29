@@ -46,6 +46,8 @@ export interface AppConfig {
   schedulingReconcileEnabled: boolean;
   /** 对账循环间隔（毫秒）（SCHEDULING_RECONCILE_INTERVAL_MS，默认 60000，最小 10000）。 */
   schedulingReconcileIntervalMs: number;
+  /** 身份状态指标观测间隔（毫秒）（SCHEDULING_STATE_METRICS_INTERVAL_MS，默认 60000，最小 5000；0=关闭）。 */
+  schedulingStateMetricsIntervalMs: number;
   /** 副本心跳开关（SCHEDULING_POD_HEARTBEAT_ENABLED，默认 true）：关闭则健康集合回退状态扫描。 */
   schedulingPodHeartbeatEnabled: boolean;
   /** 副本心跳写入间隔（毫秒）（SCHEDULING_POD_HEARTBEAT_INTERVAL_MS，默认 15000，最小 1000）。 */
@@ -233,6 +235,7 @@ const EnvSchema = z.object({
   // harden-dispatch-state-machine D8：调度可靠性配置（reconcile / pod-heartbeat / lease / renew / sticky / event-retention）。
   SCHEDULING_RECONCILE_ENABLED: envBool.optional(),
   SCHEDULING_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(10_000).optional(),
+  SCHEDULING_STATE_METRICS_INTERVAL_MS: z.coerce.number().int().min(0).optional(),
   SCHEDULING_POD_HEARTBEAT_ENABLED: envBool.optional(),
   SCHEDULING_POD_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1_000).optional(),
   SCHEDULING_POD_HEARTBEAT_TTL_MS: z.coerce.number().int().min(1).optional(),
@@ -271,6 +274,7 @@ export const DEFAULT_DISPATCH_LEASE_TTL_MS = 120_000;
 
 /** 对账循环间隔缺省值（毫秒）：design D2。 */
 export const DEFAULT_SCHEDULING_RECONCILE_INTERVAL_MS = 60_000;
+export const DEFAULT_SCHEDULING_STATE_METRICS_INTERVAL_MS = 60_000;
 
 /** 副本心跳写入间隔缺省值（毫秒）：design D2。 */
 export const DEFAULT_SCHEDULING_POD_HEARTBEAT_INTERVAL_MS = 15_000;
@@ -381,6 +385,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     schedulingReconcileEnabled: values.SCHEDULING_RECONCILE_ENABLED ?? true,
     schedulingReconcileIntervalMs:
       values.SCHEDULING_RECONCILE_INTERVAL_MS ?? DEFAULT_SCHEDULING_RECONCILE_INTERVAL_MS,
+    schedulingStateMetricsIntervalMs:
+      values.SCHEDULING_STATE_METRICS_INTERVAL_MS ?? DEFAULT_SCHEDULING_STATE_METRICS_INTERVAL_MS,
     schedulingPodHeartbeatEnabled: values.SCHEDULING_POD_HEARTBEAT_ENABLED ?? true,
     schedulingPodHeartbeatIntervalMs: heartbeatIntervalMs,
     schedulingPodHeartbeatTtlMs: heartbeatTtlMs,

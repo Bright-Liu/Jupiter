@@ -1,3 +1,4 @@
+import { STICKY_REBIND_METRIC_REASONS, type StickyRebindMetrics } from './scheduling-metrics.js';
 import type { IdentityStateStore, StickyBinding } from './identity-state-store.js';
 import type { SchedulingEventRepository } from './scheduling-event-repository.js';
 import type { SchedulingSessionKey } from './session-resolver.js';
@@ -40,10 +41,17 @@ export interface BindOptions {
 export class StickyManager {
   private readonly store: IdentityStateStore;
   private readonly events: SchedulingEventRepository;
+  private readonly metrics?: StickyRebindMetrics;
 
-  constructor(deps: { store: IdentityStateStore; events: SchedulingEventRepository }) {
+  constructor(deps: {
+    store: IdentityStateStore;
+    events: SchedulingEventRepository;
+    /** 重绑定埋点（tasks 6.2），可缺省（undefined 时不发指标）。 */
+    metrics?: StickyRebindMetrics;
+  }) {
     this.store = deps.store;
     this.events = deps.events;
+    this.metrics = deps.metrics;
   }
 
   /** 读当前粘滞绑定；无绑定（或脏数据、TTL 过期后被 Redis 回收）返回 null。 */
@@ -92,6 +100,11 @@ export class StickyManager {
         afterState: identityId,
         details: { count: binding.generation - 1 },
       });
+      // 重绑定指标（tasks 6.2）：reason 在白名单内才进指标（标签基数有界）；未知
+      // reason 照记事件不进指标，词汇漂移由白名单单测钉住。
+      if ((STICKY_REBIND_METRIC_REASONS as readonly string[]).includes(opts.reason)) {
+        this.metrics?.incStickyRebind(opts.reason);
+      }
     }
     await this.store.setStickyBinding(key.callerId, key.sessionDigest, binding);
     return binding;

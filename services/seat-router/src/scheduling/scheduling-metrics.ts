@@ -50,16 +50,44 @@ import type { SchedulingEventRepository } from './scheduling-event-repository.js
  * 注入，本类不建连接、不关闭连接、不持有观测间的本地状态。
  */
 
-/** 两个注册指标的常量名；构造时对照契约注册表校验。 */
+/** 五个注册指标的常量名；构造时对照契约注册表校验。 */
 export const SCHEDULING_METRIC_NAMES = {
   /** 各状态身份数（gauge，label=state，七态枚举值）。 */
   identityStateCount: 'jupiter_identity_state_count',
   /** 按身份统计的 403 与 429 次数（counter，labels=identity_id/reason）。 */
   identityRejectionsTotal: 'jupiter_identity_rejections_total',
+  /** 身份冷却状态迁移（counter，labels=identity_id/direction；tasks 6.2）。 */
+  identityCooldownTotal: 'jupiter_identity_cooldown_total',
+  /** 粘滞重绑定（counter，labels=reason；tasks 6.2）。 */
+  stickyRebindsTotal: 'jupiter_sticky_rebinds_total',
+  /** 熔断与恢复迁移（counter，labels=scope/direction；tasks 6.2）。 */
+  breakerTransitionsTotal: 'jupiter_breaker_transitions_total',
 } as const;
 
 /** incIdentityRejection 允许的拒绝原因：与契约注册表声明的 403/429 子集一致。 */
 export type IdentityRejectionReason = '403' | '429';
+
+/** 冷却迁移方向白名单：enter=故障处置判入冷却，exit=冷却截止到期恢复。 */
+export const IDENTITY_COOLDOWN_DIRECTIONS = ['enter', 'exit'] as const;
+export type IdentityCooldownDirection = (typeof IDENTITY_COOLDOWN_DIRECTIONS)[number];
+
+/**
+ * 粘滞重绑定指标的 reason 白名单：与 sticky_rebind 审计事件的实际取值同源——
+ * REBIND_ELIGIBLE_REASONS（dispatch-service 的排除原因子集）+ binding_dangling
+ * （悬挂绑定修复）。StickyManager 发埋点前按本白名单过滤（未知 reason 只记
+ * 事件不进指标，保证标签基数有界）；本类再校验一次作为第二道闸。
+ */
+export const STICKY_REBIND_METRIC_REASONS = [
+  'binding_dangling',
+  'state_frozen',
+  'tos_frozen',
+  'disabled',
+  'quota_exhausted',
+] as const;
+
+/** 熔断迁移方向白名单：open=判入熔断/冻结，restore=恢复。 */
+export const BREAKER_TRANSITION_DIRECTIONS = ['open', 'restore'] as const;
+export type BreakerTransitionDirection = (typeof BREAKER_TRANSITION_DIRECTIONS)[number];
 
 /** reason 的运行时白名单（第二道闸的判定来源）。 */
 const ALLOWED_REJECTION_REASONS: readonly string[] = ['403', '429'];
@@ -82,6 +110,9 @@ export class SchedulingMetrics {
   private readonly store: SchedulingMetricsDeps['store'];
   private readonly identityStateCount: Gauge<string>;
   private readonly identityRejections: Counter<string>;
+  private readonly identityCooldown: Counter<string>;
+  private readonly stickyRebinds: Counter<string>;
+  private readonly breakerTransitions: Counter<string>;
   /** brief 构造签名预留位（当前不消费，见类头注释）。 */
   private readonly events?: SchedulingEventRepository;
 
@@ -106,6 +137,25 @@ export class SchedulingMetrics {
         `jupiter_identity_rejections_total labels drifted in METRIC_CATALOG: ${rejectionsDef.labels.join(',')}`
       );
     }
+    const cooldownDef = findMetricDefinition(SCHEDULING_METRIC_NAMES.identityCooldownTotal);
+    const rebindDef = findMetricDefinition(SCHEDULING_METRIC_NAMES.stickyRebindsTotal);
+    const breakerDef = findMetricDefinition(SCHEDULING_METRIC_NAMES.breakerTransitionsTotal);
+    if (cooldownDef === undefined || rebindDef === undefined || breakerDef === undefined) {
+      throw new Error('scheduling policy metric definitions disappeared from METRIC_CATALOG');
+    }
+    if (cooldownDef.labels.join(',') !== 'identity_id,direction') {
+      throw new Error(
+        `jupiter_identity_cooldown_total labels drifted in METRIC_CATALOG: ${cooldownDef.labels.join(',')}`
+      );
+    }
+    if (rebindDef.labels.join(',') !== 'reason') {
+      throw new Error(`jupiter_sticky_rebinds_total labels drifted in METRIC_CATALOG: ${rebindDef.labels.join(',')}`);
+    }
+    if (breakerDef.labels.join(',') !== 'scope,direction') {
+      throw new Error(
+        `jupiter_breaker_transitions_total labels drifted in METRIC_CATALOG: ${breakerDef.labels.join(',')}`
+      );
+    }
 
     this.identities = deps.identities;
     this.store = deps.store;
@@ -119,6 +169,24 @@ export class SchedulingMetrics {
       name: SCHEDULING_METRIC_NAMES.identityRejectionsTotal,
       help: '按身份统计的 403 与 429 次数，reason 取 403/429 子集',
       labelNames: ['identity_id', 'reason'],
+      registers: [deps.registry],
+    });
+    this.identityCooldown = new Counter({
+      name: SCHEDULING_METRIC_NAMES.identityCooldownTotal,
+      help: '身份冷却状态迁移计数，direction 取 enter/exit',
+      labelNames: ['identity_id', 'direction'],
+      registers: [deps.registry],
+    });
+    this.stickyRebinds = new Counter({
+      name: SCHEDULING_METRIC_NAMES.stickyRebindsTotal,
+      help: '粘滞重绑定计数，reason 取重绑定原因白名单',
+      labelNames: ['reason'],
+      registers: [deps.registry],
+    });
+    this.breakerTransitions = new Counter({
+      name: SCHEDULING_METRIC_NAMES.breakerTransitionsTotal,
+      help: '熔断与恢复迁移计数，scope 取 pool/channel，direction 取 open/restore',
+      labelNames: ['scope', 'direction'],
       registers: [deps.registry],
     });
     this.events = deps.events;
@@ -163,4 +231,65 @@ export class SchedulingMetrics {
     }
     this.identityRejections.inc({ identity_id: identityId, reason });
   }
+
+  /**
+   * 冷却状态迁移计数（tasks 6.2）。配额类判入与限速类判入都计 enter（spec 语境
+   * 「限速冷却/配额冷却」同属冷却机制族）；exit 当前只有限速冷却到期迁回
+   * （reconciler rate_limit_recovered）一个既有机制——配额 7 天冷却的到期预热恢复
+   * 属 tasks 5.3（BLOCKED-ON-E3），落地后在此口径上追加 exit 发埋点。
+   * 启动恢复（reconciler 按 PG 权威重写 cooldown）不算迁移，不发本指标（每次重启
+   * 都会重写，计进去会让同一判入被重复计数）。
+   */
+  incIdentityCooldown(identityId: string, direction: IdentityCooldownDirection): void {
+    if (!IDENTITY_COOLDOWN_DIRECTIONS.includes(direction)) {
+      throw new Error(`identity cooldown direction must be 'enter' or 'exit', got '${String(direction)}'`);
+    }
+    if (identityId.length === 0) {
+      throw new Error('identity cooldown requires a non-empty identity_id label value');
+    }
+    this.identityCooldown.inc({ identity_id: identityId, direction });
+  }
+
+  /**
+   * 粘滞重绑定计数（tasks 6.2）。reason 越界抛错（第二道闸）：调用方 StickyManager
+   * 已按 STICKY_REBIND_METRIC_REASONS 过滤，越界到达这里说明词汇表漂移，宁可抛错
+   * 也不静默造出无界标签值。
+   */
+  incStickyRebind(reason: string): void {
+    if (!(STICKY_REBIND_METRIC_REASONS as readonly string[]).includes(reason)) {
+      throw new Error(`sticky rebind reason '${reason}' is outside the metric whitelist`);
+    }
+    this.stickyRebinds.inc({ reason });
+  }
+
+  /**
+   * 熔断/恢复迁移计数（tasks 6.2）。scope 归一：'pool' 原样；'channel:*' 归一为
+   * 'channel'（当前仅 channel2 一个通道，通道维度区分留给后续多通道契约增补）；
+   * 其他形态抛错，绝不把任意 scope 串放进标签基数。
+   */
+  incBreakerTransition(scope: string, direction: BreakerTransitionDirection): void {
+    if (!BREAKER_TRANSITION_DIRECTIONS.includes(direction)) {
+      throw new Error(`breaker transition direction must be 'open' or 'restore', got '${String(direction)}'`);
+    }
+    const scopeLabel = scope === 'pool' ? 'pool' : /^channel:/.test(scope) ? 'channel' : null;
+    if (scopeLabel === null) {
+      throw new Error(`breaker transition scope '${scope}' is outside the metric whitelist`);
+    }
+    this.breakerTransitions.inc({ scope: scopeLabel, direction });
+  }
+}
+
+/** 冷却迁移埋点最小端口（SchedulingMetrics 满足；消费者按结构面依赖）。 */
+export interface IdentityCooldownMetrics {
+  incIdentityCooldown(identityId: string, direction: IdentityCooldownDirection): void;
+}
+
+/** 粘滞重绑定埋点最小端口。 */
+export interface StickyRebindMetrics {
+  incStickyRebind(reason: string): void;
+}
+
+/** 熔断迁移埋点最小端口。 */
+export interface BreakerTransitionMetrics {
+  incBreakerTransition(scope: string, direction: BreakerTransitionDirection): void;
 }

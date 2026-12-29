@@ -73,7 +73,11 @@ function createStoreStub(options: {
 
 function buildReconciler(
   storeStub: ReturnType<typeof createStoreStub>['store'],
-  options: { records?: PoolIdentityRecord[]; metrics?: { incReconcileAction: (action: string) => void } } = {}
+  options: {
+    records?: PoolIdentityRecord[];
+    metrics?: { incReconcileAction: (action: string) => void };
+    cooldownMetrics?: { incIdentityCooldown: (identityId: string, direction: string) => void };
+  } = {}
 ): StateReconciler {
   return new StateReconciler({
     identities: { list: async () => options.records ?? [identityRecord('agy-1')] } as never,
@@ -84,6 +88,7 @@ function buildReconciler(
       del: async () => 0,
     } as never,
     metrics: options.metrics as never,
+    cooldownMetrics: options.cooldownMetrics as never,
   });
 }
 
@@ -210,6 +215,26 @@ describe('StateReconciler rate_limited 到期迁回（tasks.md 3.2）', () => {
     }
     expect(incAction).toHaveBeenCalledTimes(2);
     expect(incAction).toHaveBeenCalledWith('rate_limit_recovered');
+  });
+
+  it('迁回计冷却 exit 埋点，冷却仍活跃跳过时不计（tasks 6.2）', async () => {
+    const cooldown = vi.fn();
+    const stubRecovered = createStoreStub({
+      states: { 'agy-1': { state: 'rate_limited', pod: 'pod-a', generation: 5, updatedAtMs: T0 } },
+      rate429: { 'agy-1': { count: 2, windowStartMs: T0, cooldownUntilMs: null } },
+    });
+    const recovered = buildReconciler(stubRecovered.store, { cooldownMetrics: { incIdentityCooldown: cooldown } });
+    await recovered.reconcile(T0);
+    expect(cooldown).toHaveBeenCalledTimes(1);
+    expect(cooldown).toHaveBeenCalledWith('agy-1', 'exit');
+
+    const stubActive = createStoreStub({
+      states: { 'agy-1': { state: 'rate_limited', pod: 'pod-a', generation: 5, updatedAtMs: T0 } },
+      rate429: { 'agy-1': { count: 2, windowStartMs: T0, cooldownUntilMs: T0 + 60_000 } },
+    });
+    const active = buildReconciler(stubActive.store, { cooldownMetrics: { incIdentityCooldown: cooldown } });
+    await active.reconcile(T0);
+    expect(cooldown).toHaveBeenCalledTimes(1);
   });
 
   it('无 Pod 归属 → 写 reserve pod=null', async () => {

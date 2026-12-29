@@ -195,3 +195,66 @@ describe('incIdentityRejection（jupiter_identity_rejections_total）', () => {
     expect(values).toHaveLength(0);
   });
 });
+
+describe('SchedulingMetrics 策略面埋点（tasks 6.2）', () => {
+  it('incIdentityCooldown：enter/exit 各自成序列，方向越界与空 identity_id 抛错', async () => {
+    const deps = createDeps(['agy-a'], new Map());
+    const metrics = new SchedulingMetrics(deps);
+
+    metrics.incIdentityCooldown('agy-a', 'enter');
+    metrics.incIdentityCooldown('agy-a', 'enter');
+    metrics.incIdentityCooldown('agy-a', 'exit');
+    expect(await seriesValue(deps.registry, SCHEDULING_METRIC_NAMES.identityCooldownTotal, { identity_id: 'agy-a', direction: 'enter' })).toBe(2);
+    expect(await seriesValue(deps.registry, SCHEDULING_METRIC_NAMES.identityCooldownTotal, { identity_id: 'agy-a', direction: 'exit' })).toBe(1);
+
+    const badDirection = 'restore' as unknown as 'enter';
+    expect(() => metrics.incIdentityCooldown('agy-a', badDirection)).toThrow(/direction must be 'enter' or 'exit'/);
+    expect(() => metrics.incIdentityCooldown('', 'enter')).toThrow(/non-empty identity_id/);
+  });
+
+  it('incStickyRebind：白名单五值入序列，越界 reason 抛错不落序列', async () => {
+    const deps = createDeps([], new Map());
+    const metrics = new SchedulingMetrics(deps);
+
+    metrics.incStickyRebind('binding_dangling');
+    metrics.incStickyRebind('quota_exhausted');
+    metrics.incStickyRebind('quota_exhausted');
+    expect(await seriesValue(deps.registry, SCHEDULING_METRIC_NAMES.stickyRebindsTotal, { reason: 'quota_exhausted' })).toBe(2);
+    expect(await seriesValue(deps.registry, SCHEDULING_METRIC_NAMES.stickyRebindsTotal, { reason: 'binding_dangling' })).toBe(1);
+
+    expect(() => metrics.incStickyRebind('first_dispatch')).toThrow(/outside the metric whitelist/);
+    expect(() => metrics.incStickyRebind('pool_breaked')).toThrow(/outside the metric whitelist/);
+    const values = (await deps.registry.getSingleMetric(SCHEDULING_METRIC_NAMES.stickyRebindsTotal)!.get()).values;
+    expect(values).toHaveLength(2);
+  });
+
+  it('incBreakerTransition：scope 归一 channel:* → channel，非法 scope/方向抛错', async () => {
+    const deps = createDeps([], new Map());
+    const metrics = new SchedulingMetrics(deps);
+
+    metrics.incBreakerTransition('pool', 'open');
+    metrics.incBreakerTransition('channel:channel2', 'open');
+    metrics.incBreakerTransition('channel:channel2', 'restore');
+    expect(await seriesValue(deps.registry, SCHEDULING_METRIC_NAMES.breakerTransitionsTotal, { scope: 'pool', direction: 'open' })).toBe(1);
+    expect(await seriesValue(deps.registry, SCHEDULING_METRIC_NAMES.breakerTransitionsTotal, { scope: 'channel', direction: 'open' })).toBe(1);
+    expect(await seriesValue(deps.registry, SCHEDULING_METRIC_NAMES.breakerTransitionsTotal, { scope: 'channel', direction: 'restore' })).toBe(1);
+
+    expect(() => metrics.incBreakerTransition('identity:agy-a', 'open')).toThrow(/outside the metric whitelist/);
+    const badDirection = 'enter' as unknown as 'open';
+    expect(() => metrics.incBreakerTransition('pool', badDirection)).toThrow(/direction must be 'open' or 'restore'/);
+  });
+
+  it('构造期契约守护：三个新指标标签漂移即抛错', () => {
+    const def = findMetricDefinition(SCHEDULING_METRIC_NAMES.identityCooldownTotal);
+    expect(def?.labels).toEqual(['identity_id', 'direction']);
+    expect(findMetricDefinition(SCHEDULING_METRIC_NAMES.stickyRebindsTotal)?.labels).toEqual(['reason']);
+    expect(findMetricDefinition(SCHEDULING_METRIC_NAMES.breakerTransitionsTotal)?.labels).toEqual(['scope', 'direction']);
+    for (const name of [
+      SCHEDULING_METRIC_NAMES.identityCooldownTotal,
+      SCHEDULING_METRIC_NAMES.stickyRebindsTotal,
+      SCHEDULING_METRIC_NAMES.breakerTransitionsTotal,
+    ]) {
+      expect(metricNameSchema.safeParse(name).success).toBe(true);
+    }
+  });
+});

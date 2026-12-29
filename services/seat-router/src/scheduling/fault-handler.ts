@@ -4,6 +4,7 @@ import type { IdentityFaultRecord, IdentityFaultRecordInput } from './breaker-st
 import type { IdentityRepository } from './identity-repository.js';
 import type { IdentityStateEntry, IdentityStateStore } from './identity-state-store.js';
 import type { SchedulingEventRepository } from './scheduling-event-repository.js';
+import type { IdentityCooldownMetrics } from './scheduling-metrics.js';
 import type { ClassificationRules, UpstreamErrorKind } from './upstream-error-classifier.js';
 
 /**
@@ -220,6 +221,7 @@ export class FaultHandler {
   private readonly store: IdentityStateStore;
   private readonly events: SchedulingEventRepository;
   private readonly metrics?: IdentityRejectionMetrics;
+  private readonly cooldownMetrics?: IdentityCooldownMetrics;
   private readonly defaultQuotaCooldownMs: number;
   private readonly rateBackoffLadderMs: readonly number[];
   private readonly faults?: IdentityFaultStore;
@@ -236,6 +238,8 @@ export class FaultHandler {
     events: SchedulingEventRepository;
     /** 身份拒绝指标，可缺省（undefined 时跳过递增）。 */
     metrics?: IdentityRejectionMetrics;
+    /** 冷却迁移埋点（tasks 6.2），可缺省（undefined 时不发指标）。 */
+    cooldownMetrics?: IdentityCooldownMetrics;
     /** 配额类冷却兜底毫秒，默认 DEFAULT_QUOTA_COOLDOWN_MS；生产可经策略配置覆盖。 */
     defaultQuotaCooldownMs?: number;
     /** 限速退避阶梯（毫秒，按计数索引），默认 DEFAULT_RATE_BACKOFF_LADDER_MS。 */
@@ -253,6 +257,7 @@ export class FaultHandler {
     this.store = deps.store;
     this.events = deps.events;
     this.metrics = deps.metrics;
+    this.cooldownMetrics = deps.cooldownMetrics;
     this.defaultQuotaCooldownMs = deps.defaultQuotaCooldownMs ?? DEFAULT_QUOTA_COOLDOWN_MS;
     this.rateBackoffLadderMs = deps.rateBackoffLadderMs ?? DEFAULT_RATE_BACKOFF_LADDER_MS;
     this.faults = deps.faults;
@@ -313,6 +318,9 @@ export class FaultHandler {
       },
     });
     this.metrics?.incIdentityRejection(identityId, '429');
+    // 冷却判入（tasks 6.2）：PG 权威冷却标记已落（updated !== null 保证身份存在），
+    // Redis 写被 frozen 守卫跳过也如实计 enter（判入事实已成立）。
+    this.cooldownMetrics?.incIdentityCooldown(identityId, 'enter');
     return 'exhausted';
   }
 
@@ -350,6 +358,11 @@ export class FaultHandler {
         ...(written ? {} : { redisWriteSkippedFrozen: true }),
       },
     });
+    // 冷却判入（tasks 6.2）：仅首次判入计数（count===阈值）；count>2 是退避阶梯延长
+    // 冷却截止，不是新一次判入，不重复计 enter。
+    if (snapshot.count === RATE_LIMIT_COOLDOWN_THRESHOLD) {
+      this.cooldownMetrics?.incIdentityCooldown(identityId, 'enter');
+    }
     return 'rate_limited';
   }
 

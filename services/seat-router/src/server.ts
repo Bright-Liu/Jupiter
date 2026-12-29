@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 
 import type { FastifyInstance } from 'fastify';
 import { type Redis } from 'ioredis';
+import type { Registry } from 'prom-client';
 import type { Pool } from 'pg';
 
 import { createAdmissionRedis } from './admission/redis.js';
@@ -37,6 +38,7 @@ import { createResponsesDispatchHandler } from './routes/responses-dispatch.js';
 import { registerModelsRoutes } from './routes/models.js';
 import { CandidateSelector } from './scheduling/candidate-selector.js';
 import { type DispatchSelector, DispatchService } from './scheduling/dispatch-service.js';
+import { SchedulingMetrics } from './scheduling/scheduling-metrics.js';
 import { SchedulingEventPruner } from './scheduling/event-pruner.js';
 import { IdentityFaultRepository, SchedulingBreakerStore } from './scheduling/breaker-store.js';
 import { FaultHandler } from './scheduling/fault-handler.js';
@@ -293,6 +295,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env): Promise
       roundTimeoutMs: config.dispatchRoundTimeoutMs,
       logger,
       metrics: reliabilityMetrics,
+      registry: metrics.registry,
+      stateMetricsIntervalMs: config.schedulingStateMetricsIntervalMs,
       paygFallback: paygFallback?.orchestrator,
       reconcile: {
         enabled: config.schedulingReconcileEnabled,
@@ -386,6 +390,10 @@ function assembleDispatchStack(deps: {
   seatAgentToken: string;
   podId: string;
   roundTimeoutMs: number;
+  /** Prometheus 注册表：调度指标与既有指标同口输出（ServiceMetrics.registry）。 */
+  registry: Registry;
+  /** 身份状态 gauge 观测间隔（毫秒）；0=关闭观测循环。 */
+  stateMetricsIntervalMs: number;
   /** 结构化日志（对账/心跳/清理轮次与失败告警）。 */
   logger: { warn(obj: Record<string, unknown>, message: string): void; info(obj: Record<string, unknown>, message: string): void };
   /** 可靠性指标（对账轮次/动作计数；租约与粘滞续期计数）。 */
@@ -423,7 +431,16 @@ function assembleDispatchStack(deps: {
   const identityRepository = new IdentityRepository(deps.pool);
   const dispatchStore = new IdentityStateStore({ redis: deps.redis, metrics: deps.metrics });
   const schedulingEvents = new SchedulingEventRepository(deps.pool);
-  const breakerStore = new SchedulingBreakerStore(deps.pool);
+  // 调度指标（tasks 6.2）：与既有指标同口输出（deps.registry）。本实例同时是四个
+  // 埋点端口（FaultHandler 拒绝/冷却、StickyManager 重绑定、BreakerStore 迁移）与
+  // 身份状态 gauge 观测器；名册与标签漂移在构造即对照契约校验。
+  const schedulingMetrics = new SchedulingMetrics({
+    registry: deps.registry,
+    identities: identityRepository,
+    store: dispatchStore,
+    events: schedulingEvents,
+  });
+  const breakerStore = new SchedulingBreakerStore(deps.pool, schedulingMetrics);
   const faultRepository = new IdentityFaultRepository(deps.pool);
   const modelBlockStore = new ModelBlockStore(deps.pool);
   const policyRepository = new PolicyRepository(deps.pool);
@@ -432,6 +449,8 @@ function assembleDispatchStack(deps: {
     identities: identityRepository,
     store: dispatchStore,
     events: schedulingEvents,
+    metrics: schedulingMetrics,
+    cooldownMetrics: schedulingMetrics,
     faults: faultRepository,
     breakers: breakerStore,
     modelBlocks: modelBlockStore,
@@ -492,7 +511,7 @@ function assembleDispatchStack(deps: {
         ...(deps.capacityMetrics !== undefined ? { metrics: deps.capacityMetrics } : {}),
       })
     : selector;
-  const sticky = new StickyManager({ store: dispatchStore, events: schedulingEvents });
+  const sticky = new StickyManager({ store: dispatchStore, events: schedulingEvents, metrics: schedulingMetrics });
   const agent = new HttpSeatAgent({
     baseUrl: deps.seatAgentUrl,
     token: deps.seatAgentToken,
@@ -539,6 +558,7 @@ function assembleDispatchStack(deps: {
     store: dispatchStore,
     redis: deps.reconcileRedis,
     metrics: deps.metrics,
+    cooldownMetrics: schedulingMetrics,
   });
 
   let reconcileInFlight = false;
@@ -582,6 +602,26 @@ function assembleDispatchStack(deps: {
     : undefined;
   eventPruner?.start();
 
+  // 身份状态 gauge 观测循环（tasks 6.2）：observeIdentityStates 逐身份读七态后全量
+  // 覆盖 jupiter_identity_state_count 的七个 state 序列。首轮立即执行（不 await、
+  // 不阻塞 listen）；异常 catch 记结构化 warn，绝不变成 unhandled rejection。
+  // SCHEDULING_STATE_METRICS_INTERVAL_MS=0 时不创建任何定时器与首轮。
+  let stateMetricsTimer: NodeJS.Timeout | undefined;
+  if (deps.stateMetricsIntervalMs > 0) {
+    const observeStatesOnce = async (): Promise<void> => {
+      try {
+        await schedulingMetrics.observeIdentityStates();
+      } catch (error) {
+        deps.logger.warn({ err: error }, 'scheduling identity state metrics observe failed');
+      }
+    };
+    void observeStatesOnce();
+    stateMetricsTimer = setInterval(() => {
+      void observeStatesOnce();
+    }, deps.stateMetricsIntervalMs);
+    stateMetricsTimer.unref();
+  }
+
   const background: SchedulingBackgroundComponents = {
     stop: () => {
       heartbeatWriter?.stop();
@@ -590,6 +630,10 @@ function assembleDispatchStack(deps: {
         reconcileTimer = undefined;
       }
       eventPruner?.stop();
+      if (stateMetricsTimer !== undefined) {
+        clearInterval(stateMetricsTimer);
+        stateMetricsTimer = undefined;
+      }
     },
     redis: deps.reconcileRedis,
   };

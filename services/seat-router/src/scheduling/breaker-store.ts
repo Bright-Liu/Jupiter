@@ -1,5 +1,6 @@
 import { type QueryRunner } from '../db/client.js';
 import { SchedulingEventRepository } from './scheduling-event-repository.js';
+import type { BreakerTransitionMetrics } from './scheduling-metrics.js';
 
 /**
  * 熔断侧持久化（tasks.md 3.2 整池/通道熔断 + 认证双重确认/人机验证隔离的计数来源）。
@@ -107,11 +108,14 @@ function toFault(row: FaultRow): IdentityFaultRecord {
 export class SchedulingBreakerStore {
   private readonly runner: QueryRunner;
   private readonly events: SchedulingEventRepository;
+  private readonly metrics?: BreakerTransitionMetrics;
 
-  constructor(runner: QueryRunner) {
+  constructor(runner: QueryRunner, metrics?: BreakerTransitionMetrics) {
     this.runner = runner;
     // 事件写复用 T2 的事件仓库（同一 runner），不在此复刻 INSERT 语句。
     this.events = new SchedulingEventRepository(runner);
+    // 熔断迁移埋点（tasks 6.2），可缺省；freeze/restore 成功落库后发 open/restore。
+    this.metrics = metrics;
   }
 
   /** 熔断是否 active；无该 scope 的行视为未熔断（false）。 */
@@ -152,6 +156,8 @@ export class SchedulingBreakerStore {
       afterState: 'active',
       details: { scope, reasonClass: input.reasonClass },
     });
+    // 熔断判入（tasks 6.2）：行与事件都落库后计 open（scope 归一在指标类内做）。
+    this.metrics?.incBreakerTransition(scope, 'open');
   }
 
   /**
@@ -179,6 +185,8 @@ export class SchedulingBreakerStore {
       afterState: 'inactive',
       details: { scope },
     });
+    // 恢复（tasks 6.2）：幂等恢复只在真生效分支走到这里，计一次 restore。
+    this.metrics?.incBreakerTransition(scope, 'restore');
     return true;
   }
 
