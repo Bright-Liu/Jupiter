@@ -113,18 +113,19 @@ harden-agy-runtime 1.4 已收窄为仅接受 data URI 的 `image_url` 最小翻�
 4. 结论三选一落盘到本文件新增「探针记录（apply 阶段填写）」节：(a) 支持，记录确切字段形态与夹具名，任务组 3 走实现；(b) 明确不支持（4xx 字段错误且证据充分），走显式降级与文本-only 声明；(c) 证据不足/未获批准，按 (b) 的保守行为上线但标注「探针未完成」，不得宣称支持。
 5. 回写 Virgo：apply 阶段在用户确认后把输入侧探针结论追加到 B.3/B.4 相邻位置（输入理解与生成额度分节），立项阶段遵守闸门不改仓外文件。
 
-## 探针记录（apply 阶段填写，2026-12-29 实施会话）
+## 探针记录（apply 阶段填写，2026-12-29 实施会话；同日单发探针后升级）
 
-**结论：(c) 证据不足/未获批准——通道一按保守降级上线，保持 text-only 声明。**
+**结论：(b) 明确不支持——通道一 v1 streamAssist 的 query 面无图像字段，保持 text-only 声明与保守降级（实现不变）。**
 
 - 证据清单（0.1，零请求）：
   - 找到：v1alpha 存在图像路径 `sessions:addContextFile`（上传体 `{fileName, mimeType, fileContents}` → 返回 fileId，assist 体附 `fileIds`），见 `pocs/01-workbuddy-streamassist/scripts/streamassist_proxy.py:288,394`；`docs/superpowers/plans/2026-12-22` 计划文档同证。
   - 找到（反向）：fork 6ba5085 实证 **v1** schema 无 `fileIds` 字段且请求被拒；现行 adapter 只发 `query.text`（`services/assistant-adapter/src/protocol/openai-request.ts` buildStreamAssistPayload）。
   - 未找到：`query.image`/`query.images`/`query.inlineData`、`query.parts[].inlineData`、顶层 `input`/`contents` 在 v1 的任何录制证据。
 - 离线夹具（0.2）：六候选形态快照落 `services/assistant-adapter/test/fixtures/streamassist-image-*.json`（合成 1x1 PNG、中性 prompt、零网络），`protocol-openai-request.test.ts` 断言字段形态与降级语义；顶层 `input`/`contents` 被归档 assistant-adapter spec 明确排除，不建快照。
-- 真实探针（0.3）：**未执行**，BLOCKED-ON-用户书面批准，本会话不烧额度；批准后可径直复用 0.2 夹具作为请求基础。
-- 与任务组 3 的对应：3.1 支持分支不实施（无探针确认字段）；3.2-3.5 以降级分支完成——图像分片一律 400 `image_input_unsupported`（显式 outboundCode，错误体不含 URL/base64）、`/v1/models` 全模型 `input:['text']`、redaction e2e 覆盖 data URI/签名 URL。
-- 待办：用户确认后把本输入侧结论追加回 Virgo E8 附录相邻小节（B.3/B.4 相邻，输入理解与生成额度分节）；批准探针若证明支持，按 3.1 实现并回填本节为结论 (a)。
+- 真实探针（0.3，2026-12-29 执行，用户已批准）：恰好一次请求直连 streamAssist（同 adapter URL 与三头，凭据=agy 钥匙串令牌仅经环境变量注入），候选形态取 `query.inlineData`（0.2 夹具最标准内联形态，合成 1x1 PNG 70 字节、中性 prompt）。结果=**HTTP 400 INVALID_ARGUMENT「Unknown name \"inlineData\" at 'query': Cannot find field」**，fieldViolations 指向 `query`，错误体无服务条款字样，未产生 Google 查询、零额度消耗。schema 级字段拒绝与 fork 6ba5085 的 fileIds 拒绝互证：v1 Query proto 无图像载体。其余三候选形态（query.image/query.images/parts[].inlineData）按单发纪律未逐一发送，且 0.1 无任何正向证据。
+- 与任务组 3 的对应：3.1 支持分支不实施（探针证实不支持）；3.2-3.5 以降级分支完成——图像分片一律 400 `image_input_unsupported`（显式 outboundCode，错误体不含 URL/base64）、`/v1/models` 全模型 `input:['text']`、redaction e2e 覆盖 data URI/签名 URL。结论 (b) 与已上线降级行为一致，无需改码。
+- 复探条件：Google 在 v1 assistants 文档化图像字段后，按同纪律单请求复验即可，无需重复取证。
+- 待办：用户确认后把本输入侧结论追加回 Virgo E8 附录相邻小节（B.3/B.4 相邻，输入理解与生成额度分节）。
 
 ### D9. 测试夹具策略
 
