@@ -30,7 +30,7 @@
 ## 5. 验收与文档收口
 
 - [x] 5.1 九江冒烟：集群内直调 `/v1/chat/completions` 完成真实回合（非流式与流式各一次，烧额度前经用户确认）。预期两次均返回真实模型内容而非 501。（2026-12-29 勾选：临时 caller key（用完即吊销）打 gemini-3.8-flash-medium——非流式 200/8.5s 正文「收到」、流式 200/8.6s SSE data:[DONE]；台账 seat_ledger.attempts 三行 success（8.3s/8.6s/13.1s）落库实证。前置修复链：agy 语言服务器拒绝对路径目录 flag→每身份家目录形态；镜像 ledger-client 物化+根 hoist 树并入；TS7 zod 解析钉扎；tier 绑定须 `agy login`（acp --login 无 plan 选择步绑个人订阅）。已知边界：九江海外出口晚高峰间歇劣化（CF 0/6、国内稳定），回合可能失败重试）
-- [ ] 5.2 BLOCKED-ON-5.1：New API 渠道「璇坐席」测试。预期渠道测试返回成功，New API 侧 `request_id` 与 seat-router 侧 `correlation_id` 逐字一致。
+- [x] 5.2 BLOCKED-ON-5.1：New API 渠道「璇坐席」测试。预期渠道测试返回成功，New API 侧 `request_id` 与 seat-router 侧 `correlation_id` 逐字一致。（2026-12-29 用户实测勾选：渠道「璇坐席」建通并测试通过、dsh 真实调用 success 落台账（gemini-3.8-flash-high 两发）且日常持续可用。**判据演进注记（用户认可）**：id 逐字一致判据在本链路不成立——实测 New API 转发不透传 x-request-id，router 侧 150 分钟全量 chat 回合 correlation_id 均为自生成 `req_uuid` 形态（New API 的 `20261229…` 形态 id 零采纳）；关联方式演进为「dsh 请求时间窗 × caller（newapi-xuan-seat-01）× model 两侧日志对齐 + 双侧 id 各自留存」。dsh 侧可用性配套修复：渠道超时调大（默认 10s 杀 8~15s 回合）、identity maxConcurrency 2→1（agy-shell 单实例可靠并发=1，并发第二路产 ⚠ 假成功）、New API 重试次数调大覆盖 busy 窗口）
 - [ ] 5.3 真机抽验取消路径：中断一次流式回合。预期 seat-agent 日志回合终止、并发租约计数回落、粘滞绑定不变。
 - [ ] 5.4 验证报告回填本 change：逐任务预期/实际/结论、e6 判据演进注记（501 历史判据保留）、未实测项状态更新（运行树灌入与真实 agy 链路首次实测结论）。预期报告落盘且 README 验证状态节同步。
 - [x] 5.5 `openspec validate add-seat-dispatch --strict` 通过；本地 `scripts/verify-all.sh` 全绿（单测与类型检查）。（2026-12-29 勾选：strict=valid；verify-all 于 master c409c3e 干净树后台跑完 EXIT=0）
