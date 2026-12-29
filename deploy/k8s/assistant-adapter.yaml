@@ -158,6 +158,11 @@ metadata:
   labels:
     app.kubernetes.io/name: assistant-adapter
     app.kubernetes.io/part-of: jupiter
+# 节点拉 Harbor 私库镜像需要凭据：default SA 靠集群注入的 harbor-pull，本专用 SA
+# 必须显式携带同名 Secret。缺它时新 Pod ErrImagePull「no basic auth credentials」
+# （2026-12-29 ge-oauth 接线真机踩坑，SA patch 补密钥后恢复）。
+imagePullSecrets:
+  - name: harbor-pull
 ---
 # 权限最小化：只授 Secret assistant-adapter-ge-oauth 的 get/update/patch；
 # 不授 list/watch，不授全量 Secret 读。
