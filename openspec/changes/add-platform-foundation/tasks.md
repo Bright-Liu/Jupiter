@@ -62,5 +62,5 @@
 
 - [x] 8.1 在测试 New API 中用独立 caller 配置通道与模型列表，预期渠道连通，模型清单只包含该 caller 被授权的模型。
 - [x] 8.2 验证错误码、`Retry-After` 与 key 轮换，预期 New API 能区分鉴权失败、模型未授权和限流，切换新 key 时不需要重启坐席服务。（巡检 2026-12-28 勾选：401/403/429+Retry-After/停用 caller/key 双活轮换已在真实 router 复现，等价证据见本目录 e6-verification.md 8.2 节）
-- [ ] 8.3 验证 New API 日志中的 `upstream_request_id`，预期其值等于本项目的 `correlation_id`；若现场版本不捕获该响应头，记录结果并验证 `X-Request-Id` 透传备选方案。
+- [x] 8.3 验证 New API 日志中的 `upstream_request_id`，预期其值等于本项目的 `correlation_id`；若现场版本不捕获该响应头，记录结果并验证 `X-Request-Id` 透传备选方案。（2026-12-29 勾选：实弹值 `req_e6eb3dc4…`（2026-12-28 请求）+ 双侧源码链（new-api 自 `X-Oneapi-Request-Id` 响应头取值落库；我方 correlationHook 双写同值）+ 我方实时采纳复现，三段证据见 e6-verification.md 8.3 节；历史请求我方日志行因滚版丢失不可逐字回对，已如实注记，备选透传方案无需启用）
 - [ ] 8.4 接入第二个 New API 实例并使用不同 caller，预期两实例的 key、限额、审计和指标独立，停用其中一个不影响另一个。

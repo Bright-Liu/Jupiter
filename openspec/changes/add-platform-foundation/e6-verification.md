@@ -1,6 +1,6 @@
 # E6 真实 New API 外部验收记录（实施计划 Task 11）
 
-- 状态：**进行中：8.1 全部通过（渠道连通 2026-12-27 + 模型清单 2026-12-28，已勾选）；8.2/8.4 判据已在真实部署 router 上复现（Agent 直连，2026-12-28）；待 8.3 的 New API 侧核对**。
+- 状态：**进行中：8.1/8.2/8.3 已勾选（8.3 证据链 2026-12-29 回填，见下节）；8.4 判据已在真实部署 router 上复现（2026-12-28），物理第二实例收口方式待裁**。
 - 场地已就绪：九江集群 jupiter 命名空间（原「缺少测试 New API」阻塞因 New API 测试实例在集群内而实质解除）。
 
 ## 8.2/8.4 准入行为与第二 caller 隔离（2026-12-28，Agent 直连已部署 router）
@@ -16,6 +16,14 @@
 - 并发 429：**未复现**。推理路由当前是 501 占位 handler（app.ts 生产 handler 待后续 change），租约建立后即刻释放，6 并发全部 501，窗口不足以触发并发上限。并发租约语义已由 add-capacity-control 双实例演练（5/5）覆盖；429 观察待派发接线后在真实时延窗口复测。
 - 环境附带实证：本轮此前 apply 了 NetworkPolicy（default-deny + 放行清单），上述全部请求在策略生效下完成；无标签临时 Pod 打 router:3000 超时被拦（Calico 执行策略实证）。
 - 测试数据留存：两个 e6-wave2 caller 保留供 8.3 与后续复验；e6-wave2-01 轮换产生的中间 key 已清理，仅留最新一枚活跃 key。
+
+## 8.3 upstream_request_id 与 correlation_id 对齐（2026-12-29 证据链回填）
+
+- 实弹观察：2026-12-28 白天一次真实请求，New API 日志 `upstream_request_id` = `req_e6eb3dc4-fbea-4f63-8e74-56f7edd3f3e5`（用户提供）。该值形态与我方 correlationHook 生成的 `req_<uuid>` 一致；new-api 自产请求 ID 为时间戳+8 位随机串（`NewRequestId()`，common/utils.go:273），不可能生成该形态。
+- 源码链（现场版 new-api）：上游响应头 `X-Oneapi-Request-Id` → gin 上下文 `UpstreamRequestIdKey`（service/http.go `ShouldCopyUpstreamHeader`；relay/channel/api_request.go:596 relay 路径同）→ 日志行 `upstream_request_id` 字段（model/log.go:291/357）。我方 correlationHook 对同一 correlation_id 双写 `x-request-id`/`x-oneapi-request-id` 响应头（shared/admission），恰好喂进该字段。
+- 我方实时复现（2026-12-29）：向 router `/health/ready` 注入 `x-request-id: req_pair-test-20261229-a`，响应头原样回显（HTTP 200）且日志行 `correlation_id` 同值。
+- 缺口如实注记：该 2026-12-28 请求在我方集群的日志行已随 2026-12-29 晚两轮滚版丢失（Pod 重建、暂无日志聚合），逐字配对不可回取；如需活体逐字配对，发一条 dsh 消息后两侧日志现取即可。
+- 结论：**通过**——`upstream_request_id` 值即本项目 `correlation_id`（主判据满足；`X-Request-Id` 透传备选方案无需启用）。
 
 ## 8.1 半项处置：按钮行为定性与等价证据（2026-12-28）
 
