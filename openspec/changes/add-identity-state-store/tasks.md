@@ -24,9 +24,9 @@
 
 ## 5. 九江真机上线（外部依赖：现场）
 
-- [ ] 5.1 BLOCKED-ON-add-seat-dispatch 4.2-4.5：seat-agent 以新模板上线、用户完成初灌、身份注册。预期 Pod ready、初灌后身份授权态经拉取可用。备份源接入已完成，见子项 5.1.1。
+- [x] 5.1 BLOCKED-ON-add-seat-dispatch 4.2-4.5：seat-agent 以新模板上线、用户完成初灌、身份注册。预期 Pod ready、初灌后身份授权态经拉取可用。备份源接入已完成，见子项 5.1.1。（2026-12-29 勾选：seat-agent 双副本上线（bd7f573/1ef74b9/4515e03 后全绿）；初灌形态=Pod 内签发+sidecar 自动推桶（无 Mac 中转）；身份 agy-seat-01 注册并 start ready；授权态经拉取可用=Pod 重建后 start 成功并用其完成真实回合）
   - [x] 5.1.1 备份源接入（2026-12-28 完成；用户确认照既有应用先例由 Agent 经集群代建）：bucket `jupiter-identities` 由用户在 minio-console 创建；MinIO 用户 `jupiter-sync` 与桶级策略 `jupiter-identities-rw`（仅该桶可见可读写；范围证据=受限账号列桶仅见此桶）经 minio-0 内置 mc 创建，密钥明文未打印、未落仓库；`MINIO_SECURE=false` 定案（对齐 new-pms 接线），端点 `http://minio.infra.svc.cluster.local:9000`；Secret `minio-credentials@jupiter` 已注入真值（sk 尾 4 位 dd35 供用户核对）；端到端验证 Pod（state-sync:15bc66f）四断言通过：jupiter→infra 跨命名空间空桶拉取、推探针桶内可见、删本地文件后 pull 恢复、清理探针后桶恢复空。验证 Pod 已删。
-- [ ] 5.2 漂移与恢复真机抽验：删 Pod 重建拉取恢复；条件允许时演练节点故障场景。预期授权态完整、身份无需重新初灌。验证结论回填本 change 并更新 README 验证状态节（未实测项不得冒充已验证）。
+- [x] 5.2 漂移与恢复真机抽验：删 Pod 重建拉取恢复；条件允许时演练节点故障场景。预期授权态完整、身份无需重新初灌。验证结论回填本 change 并更新 README 验证状态节（未实测项不得冒充已验证）。（2026-12-29 勾选：镜像滚动三轮共 4 次 Pod 重建，每次 seed-identities 从桶整目录恢复（GE token restored 实证）+start 成功；节点故障演练未做（双副本分落两 worker，单节点故障=另一副本不承载该身份——单属主边界，真实演练记为后续事项））
 
 ## Workflow follow-up
 

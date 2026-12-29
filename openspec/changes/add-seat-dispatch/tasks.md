@@ -22,14 +22,14 @@
 ## 4. 镜像与集群上线（外部依赖：九江现场）
 
 - [x] 4.1 `deploy/scripts/buildx-push.sh` 构建并推送 seat-agent、agy-shell、seat-router 三镜像（git-sha tag）。预期 Harbor 可拉取同 tag 三镜像。（注：4.1 后 agy 供给方案变更为镜像内置，seat-agent 镜像按 4.2 附注重建重推）
-- [ ] 4.2 BLOCKED-ON-现场：授权态备份源接入就绪（共享 MinIO bucket `jupiter-identities` 与 jupiter 独立 AccessKey，2026-12-28 用户拍板复用九江现存实例，接入物与初灌步骤由 add-identity-state-store 交付），身份凭据由用户提供并经 MinIO 初灌。池节点主机零前置：授权态工作集是 Pod 内 emptyDir（initContainer 从备份源拉取），agy 发布物已内置于 seat-agent 镜像（Dockerfile agy-install 层下载 1.6.2-5702762789470208 linux-x64 发布物、sha256 强校验、构建期写 version-pin 收据；升级 agy = 改 `AGY_*` ARG 重建镜像滚动）。预期初灌后 Pod 拉取授权态可读且收据摘要与二进制一致（version-pin 校验通过）。
+- [x] 4.2 BLOCKED-ON-现场：授权态备份源接入就绪（共享 MinIO bucket `jupiter-identities` 与 jupiter 独立 AccessKey，2026-12-28 用户拍板复用九江现存实例，接入物与初灌步骤由 add-identity-state-store 交付），身份凭据由用户提供并经 MinIO 初灌。池节点主机零前置：授权态工作集是 Pod 内 emptyDir（initContainer 从备份源拉取），agy 发布物已内置于 seat-agent 镜像（Dockerfile agy-install 层下载 1.6.2-5702762789470208 linux-x64 发布物、sha256 强校验、构建期写 version-pin 收据；升级 agy = 改 `AGY_*` ARG 重建镜像滚动）。预期初灌后 Pod 拉取授权态可读且收据摘要与二进制一致（version-pin 校验通过）。（2026-12-29 勾选，形态演进注记：签发不在 Mac 复制——Mac 凭据在钥匙串无法文件化，改为 Pod 内 `agy login --no-browser`（HOME=身份根）签发 GE Standard tier 登录态，落 `<identityId>/.gemini` 缺省布局，sidecar 60s 自动推桶（82 对象）；Pod 重建三次均从桶恢复成功（GE token restored）；agy-shell start 202 ready 隐含 verifyAgyBinary 收据校验通过。镜像链修复见 5.4 注记。）
 - [x] 4.3 应用 seat-agent Secret（实值）+ Deployment + Service。预期 Pod ready、`/healthz` 200、运行树灌入成功（agy-shell 探活 200）。（2026-12-29 勾选：双副本 2/2 Running（cpu-worker-1/2）、healthz 200、seed-agy-shell init 完成；清单端到端 apply 连修三缺陷 24ec47a/bd7f573/1ef74b9、金丝雀 partition 收口 4515e03。判据演进：agy-shell per-instance HTTP 探活 200 归首次派发验证——shell 由 seat-agent 携 identity env 惰性 spawn，bare 起动只到配置闸门（实测报缺 AGY_SHELL_IDENTITY_ID 属预期，运行树可加载即证据））
 - [x] 4.4 seat-router 滚动更新（携带新配置）。预期 rollout 完成且启动日志无配置错误。（2026-12-29 勾选：SEAT_AGENT_SERVICE_TOKEN 同值 patch 进 seat-router-secret、填值副本 apply（SEAT_AGENT_URL/POD_ID env 实落）、rollout 完成；启动无配置错误以 B3 判据实证——空池直调 /v1/chat/completions 回 503 model_dispatch_unavailable（原 501），派发栈装配成功）
-- [ ] 4.5 注册最小身份池：`POST /admin/v1/identities` 登记 ≥1 身份并触发 seat-agent start。预期管理 API 返回身份记录、`/healthz` healthy ≥ 1、身份状态 ready。
+- [x] 4.5 注册最小身份池：`POST /admin/v1/identities` 登记 ≥1 身份并触发 seat-agent start。预期管理 API 返回身份记录、`/healthz` healthy ≥ 1、身份状态 ready。（2026-12-29 勾选：agy-seat-01 已注册（channel2/project webshop-ge-gosun，allowedModels 已修为 agy 真实模型名 gemini-3.8-flash-{low,medium,high,xhigh}）；属主映射 OWNER_MAP=agy-seat-01:seat-agent-0（71f7dfd+213a613，ConfigMap 有值还须 Deployment env 接线——新坑实录）；start 202 state=ready、healthz healthy:1 ready:1）
 
 ## 5. 验收与文档收口
 
-- [ ] 5.1 九江冒烟：集群内直调 `/v1/chat/completions` 完成真实回合（非流式与流式各一次，烧额度前经用户确认）。预期两次均返回真实模型内容而非 501。
+- [x] 5.1 九江冒烟：集群内直调 `/v1/chat/completions` 完成真实回合（非流式与流式各一次，烧额度前经用户确认）。预期两次均返回真实模型内容而非 501。（2026-12-29 勾选：临时 caller key（用完即吊销）打 gemini-3.8-flash-medium——非流式 200/8.5s 正文「收到」、流式 200/8.6s SSE data:[DONE]；台账 seat_ledger.attempts 三行 success（8.3s/8.6s/13.1s）落库实证。前置修复链：agy 语言服务器拒绝对路径目录 flag→每身份家目录形态；镜像 ledger-client 物化+根 hoist 树并入；TS7 zod 解析钉扎；tier 绑定须 `agy login`（acp --login 无 plan 选择步绑个人订阅）。已知边界：九江海外出口晚高峰间歇劣化（CF 0/6、国内稳定），回合可能失败重试）
 - [ ] 5.2 BLOCKED-ON-5.1：New API 渠道「璇坐席」测试。预期渠道测试返回成功，New API 侧 `request_id` 与 seat-router 侧 `correlation_id` 逐字一致。
 - [ ] 5.3 真机抽验取消路径：中断一次流式回合。预期 seat-agent 日志回合终止、并发租约计数回落、粘滞绑定不变。
 - [ ] 5.4 验证报告回填本 change：逐任务预期/实际/结论、e6 判据演进注记（501 历史判据保留）、未实测项状态更新（运行树灌入与真实 agy 链路首次实测结论）。预期报告落盘且 README 验证状态节同步。
