@@ -26,7 +26,10 @@ import { findMatchedModelPattern } from '../model-match.js';
 export function assertModelAllowed(model: string, patterns: readonly string[]): string {
   const matched = findMatchedModelPattern(model, patterns);
   if (matched === undefined) {
-    throw new AppError(`model '${model}' is not authorized for this caller`, { code: 'model_not_allowed' });
+    // 固定文案不回显客户端提交的 model 原文（与 caller-auth「错误消息不回显提交内容」
+    // 纪律对齐，评审修复）：原文是调用方可控字符串，进响应体会成为回显面、进
+    // 结构化日志会成为日志投喂面。原文仅在服务端日志按既有脱敏管道出现。
+    throw new AppError('requested model is not authorized for this caller', { code: 'model_not_allowed' });
   }
   return matched;
 }
