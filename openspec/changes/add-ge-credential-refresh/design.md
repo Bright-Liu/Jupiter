@@ -212,6 +212,15 @@ Google 对部分客户端类型/策略会在刷新响应中返回新的 `refresh
 
 审计事件 schema 放 `shared/contracts/src/` 新模块（如 `credential-lifecycle-event.ts`）并从 `index.ts` 导出；zod schema 拒绝令牌形态字段（复用/扩充禁存字段测试）。告警规则（连续失败阈值、`invalid_grant` 立即告警、到期 gauge 异常）归 add-observability-stack 的规则体系（该 change 已立项完整四工件，`JupiterGeTokenRefreshFailing` 已在其 tasks 3.16 登记为 blocked-by 本 change）；本 change 先在 contracts 与 adapter 交付原始指标/事件，并在 tasks 4.3 登记向其移交规则草案的任务，不替它写规则文件。
 
+## D5 附：Google OAuth 轮换/时效文档取证（2026-12-29，tasks 0.5 文档版）
+
+来源：developers.google.com identity/protocols/oauth2（总页、native-app、web-server 三页，2026-12-29 查阅；会话留痕见台账）。按 tasks 0.5 口径标注：文档结论有来源与日期，**客户端类型实测仍留组 5 真机验证**，不冒充已验证事实。
+
+1. **默认不轮换**：标准 refresh grant 响应只含 access_token/expires_in/scope/token_type；新 refresh_token 仅在首次授权（access_type=offline）或 prompt=consent 重授权时签发。⇒ D5 回写实现保留为防御兜底（运行时与 SecretWriter 已实现并测试），真机预期记「未观察到轮换」（5.4 条件分支）。
+2. **发布状态与时效**：External + Testing 发布状态的 refresh_token 7 天过期（scopes 仅 userinfo 集合除外）；长期令牌需 Internal（Workspace）或 Production 发布。另有每账号每 OAuth client 100 枚 refresh_token 上限。⇒ 组 0 用户操作必须确认 consent 发布状态，README 灌入章节已含该核对项。
+3. **revoke 语义**：POST /revoke（token 参数，form-urlencoded）200 成功 400 失败；撤销 access token 会连带撤销对应 refresh token；撤销「might take some time before full effect」。⇒ 吊销 runbook 已写「两层动作缺一不可」并按非瞬时口径验证（不应假设 Google 侧即时生效）。
+4. **invalid_grant 成因族**：撤销、6 个月未用、改密（Gmail scopes）、超 100 枚、时限授权到期、会话控制策略（error_subtype=invalid_rapt）。⇒ runbook 排障按此清单核对；本 change 运行时统一进 invalid_grant 失效态慢探测。
+
 ## Risks / Trade-offs
 
 - [路线裁决延迟，手动四步继续依赖单机与人] → 闸门要求用户书面拍板；本 change 把路线中立实现与路线操作拆开，裁决后只需组 0 凭据操作与组 2/3 实施。

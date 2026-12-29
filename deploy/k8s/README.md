@@ -898,10 +898,12 @@ harden-egress-network 已把 adapter 模板切到集群内代理（真机 apply 
 
 ### 吊销 runbook（tasks 4.1）
 
-吊销要两层同时做：Google 侧让旧令牌服务端立即失效；集群侧清掉 Secret 并重启清
+吊销要两层同时做：Google 侧让旧令牌服务端失效；集群侧清掉 Secret 并重启清
 内存。只做 Google 侧不清集群：集群里留着的 refresh_token 仍可被重新挂载使用。
 只清集群不做 Google 侧：已发出的 access token 在 Google 侧最长还有约 1 小时
-有效期。全程任何命令不得打印令牌。
+有效期。注意 Google revoke 官方说明「完整生效可能需要一段时间」
+（2026-12-29 文档取证，见 change design「D5 附」）：验证步骤以最终态为准，
+不假设撤销后瞬时生效。全程任何命令不得打印令牌。
 
 第 1 步 Google 侧失效（两式二选一）。
 
