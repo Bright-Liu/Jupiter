@@ -168,6 +168,8 @@ spec:
           type: RuntimeDefault
       initContainers:
         # 灌 agy-shell 运行树：cp 镜像内 /srv/services/agy-shell 全量到 emptyDir。
+        # 用 cp -r 不用 -a：emptyDir 由 kubelet 以 root 属主创建，容器非 root 用户
+        # 保留目录时间戳必 EPERM（2026-12-29 真机实锤，运行树时间戳无功能意义）。
         # 成功判据 dist/main.js 存在；失败即 Pod 卡 init，属预期 fail-fast。
         - name: seed-agy-shell
           image: <REGISTRY>/<PROJECT>/agy-shell:<GIT_SHA>
@@ -176,7 +178,7 @@ spec:
             - -c
             # 折叠成一行执行：灌入 → 验收 main.js → 打标。
             - >-
-              cp -a /srv/services/agy-shell/. /seed/ &&
+              cp -r /srv/services/agy-shell/. /seed/ &&
               test -f /seed/dist/main.js &&
               echo seeded
           volumeMounts:
