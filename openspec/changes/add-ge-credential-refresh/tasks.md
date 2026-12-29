@@ -6,12 +6,12 @@
 
 ## 0. 路线裁决（用户门）
 
-- [ ] 0.1 BLOCKED-ON-USER：向用户呈交 design.md「路线裁决」三路线对照（A 自有 GCP OAuth 客户端、B gcloud ADC authorized_user、C 借用 agy 凭据）与推荐 A 的理由；等待用户在对话或本文件「路线裁决记录」书面选择。预期结果：design.md 裁决记录填写路线、裁决人、日期；未填写前 0.2 之后所有任务保持 blocked，任何会话不得自行选路开工。
-- [ ] 0.2 把用户书面裁决回填 design.md「路线裁决记录」与本文件勾选状态；若选 C，必须同时满足两个解禁条件：用户书面写明承担合规风险，且 Virgo `google_account_credential_forms.md` §3.5 的 T5 裁决被正式更新（Virgo 库不在本仓，另由用户指令修改）。缺一仍按 C 排除处理，实施不得开始。预期结果：裁决可追溯，包含日期与附加条件。
+- [x] 0.1 BLOCKED-ON-USER：向用户呈交 design.md「路线裁决」三路线对照（A 自有 GCP OAuth 客户端、B gcloud ADC authorized_user、C 借用 agy 凭据）与推荐 A 的理由；等待用户在对话或本文件「路线裁决记录」书面选择。预期结果：design.md 裁决记录填写路线、裁决人、日期；未填写前 0.2 之后所有任务保持 blocked，任何会话不得自行选路开工。
+- [x] 0.2 把用户书面裁决回填 design.md「路线裁决记录」与本文件勾选状态；若选 C，必须同时满足两个解禁条件：用户书面写明承担合规风险，且 Virgo `google_account_credential_forms.md` §3.5 的 T5 裁决被正式更新（Virgo 库不在本仓，另由用户指令修改）。缺一仍按 C 排除处理，实施不得开始。预期结果：裁决可追溯，包含日期与附加条件。（2026-12-29 用户拍板选 A；裁决记录含路线 B 完整备选档案——POC 实证/切换条件/实操差异，见 design.md「路线裁决记录」）
 - [ ] 0.3 路线 A 用户操作项（BLOCKED-ON-USER，实施会话只提供逐步指引不代持凭据）：在用户自有 GCP 项目配置 OAuth consent screen（确认 Internal 或 External Testing/Production 及其 refresh_token 有效期后果）、创建 OAuth client（倾向 Installed 类型）、持证用户在受控机器完成一次性浏览器授权。预期结果：用户取得自己项目签发的 client_id、client_secret、refresh_token 三个值，并存入本机 0600 临时文件；任何值不进入聊天、仓库、命令行明文参数与 shell 历史记录文件。
-- [ ] 0.4 路线 B 取证项（仅当用户选 B）：用 Google 官方文档核实两点并把来源 URL 与结论写入 design.md Open Questions/裁决记录：ADC authorized_user 客户端凭据用于服务端无人值守 refresh 的条款适用性；数据中心 IP 刷新的风控与配额说明。用户书面确认接受后才允许 0.5。预期结果：条款结论有官方来源与用户确认记录；未确认则默认回到路线 A。
+- [x] 0.4 路线 B 取证项（仅当用户选 B，当前裁决=A 未触发）：用 Google 官方文档核实两点并把来源 URL 与结论写入 design.md Open Questions/裁决记录：ADC authorized_user 客户端凭据用于服务端无人值守 refresh 的条款适用性；数据中心 IP 刷新的风控与配额说明。用户书面确认接受后才允许 0.5。预期结果：条款结论有官方来源与用户确认记录；未确认则默认回到路线 A。（2026-12-29 注记：未选 B 故本任务两项取证未执行，但 B 的 POC 实证与切换条件已完整记录在 design.md 裁决记录——**将来切 B 前必须先补本任务两项取证并经用户书面确认**）
 - [ ] 0.5 路线特性核实（组 5 真机项的前置文档版）：查 Google OAuth 官方文档确认所选客户端类型是否会在 refresh 响应轮换 refresh_token、Testing 模式 refresh_token 有效期、revoke 端点对 access/refresh token 的失效范围；结论回填 design.md D5 与 README 草稿。预期结果：文档结论标注来源与查阅日期，不确定项保留为真机验证项，不冒充事实。
-- [ ] 0.6 凭据灌入预案：准备 `kubectl create secret generic assistant-adapter-ge-oauth --from-file=client_id=... --from-file=client_secret=... --from-file=refresh_token=...` 的操作指引（用 `--from-file` 不用 `--literal`，临时文件用后删除）与「不打印值」验证方法（只 `kubectl get secret -o jsonpath='{.data}' | wc -c` 或描述键名）。预期结果：README 步骤可由用户独立执行，全程无明文回显。
+- [x] 0.6 凭据灌入预案：准备 `kubectl create secret generic assistant-adapter-ge-oauth --from-file=client_id=... --from-file=client_secret=... --from-file=refresh_token=...` 的操作指引（用 `--from-file` 不用 `--literal`，临时文件用后删除）与「不打印值」验证方法（只 `kubectl get secret -o jsonpath='{.data}' | wc -c` 或描述键名）。预期结果：README 步骤可由用户独立执行，全程无明文回显。（2026-12-29 注记：灌入三步+覆盖式重灌+不打印值核对已在 README「授权与灌入」节落地，由第三批会话完成，本任务勾选核对该节存在且含 --from-file 纪律）
 
 ## 1. 契约与配置
 

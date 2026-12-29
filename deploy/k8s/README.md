@@ -637,6 +637,15 @@ Kubernetes API 回写 Secret。回写失败保留 Secret 旧值，内存新值�
 并发 `rotation_persist_failed` 审计事件。可调参数全部带代码缺省值（见
 assistant-adapter.yaml ConfigMap 注释），需要覆盖时再占键。
 
+### 备选路线 B：gcloud ADC authorized_user（未启用，切换前必读）
+
+**当前裁决=路线 A（2026-12-29 用户拍板，裁决记录见 openspec/changes/add-ge-credential-refresh/design.md「路线裁决记录」，含完整备选档案）。本节仅作切换备忘，防止遗忘。**
+
+- **POC 已实证**：POC 01（Workbuddy streamAssist）即用 gcloud ADC 跑通（`docs/auth-and-billing.md`）——`gcloud auth application-default login` 后凭据 JSON 内含 gcloud 默认 client 的三值，形态与路线 A 相同，本 change 代码可直接消费；灌入步骤与本节上方完全一致（同一 Secret 名与三键）。
+- **切换前必须完成**（design 裁决记录与 tasks 0.4）：①Google 条款对「服务端无人值守 refresh」适用性的官方取证；②数据中心 IP（九江出海走海外 Squid）刷新的风控与配额说明；③两项均经用户书面确认。
+- **切换实操**：重做 `gcloud auth application-default login` → 从 `~/.config/gcloud/application_default_credentials.json` 提取 `client_id`/`client_secret`/`refresh_token` 三键分别写入 0600 临时文件 → 按上方灌入步骤覆盖式重灌 → `rollout restart deploy/assistant-adapter`。零代码改动。
+- **注意**：gcloud 默认 client 属 Google 不属用户项目，调整/吊销策略不受控；本机 ADC 已不存在（2026-12-28 复测），选 B 需重做登录。
+
 ### 授权与灌入（tasks 0.6，用户操作，Agent 不经手值）
 
 三个值（client_id、client_secret、refresh_token）来自用户选定路线签发。红线：值不进

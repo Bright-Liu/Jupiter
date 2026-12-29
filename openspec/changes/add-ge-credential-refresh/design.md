@@ -81,13 +81,18 @@
 
 推荐路线 A。决策记录落点：用户书面选择（含日期、路线、附加条件）回填本文件「路线裁决记录」小节与 tasks 0.2；Virgo 侧 ADR-007 的后续裁决（新增 ADR 或修订）位于知识库仓库，不在本仓写权限内，由用户明确指令后另行同步。在裁决记录为空时，任何实施任务保持 blocked。
 
-### 路线裁决记录（待用户填写）
+### 路线裁决记录（2026-12-29 用户拍板）
 
-- 裁决路线：（A / B / C，未填写 = 未裁决）
-- 裁决人：
-- 日期：
-- 附加条件与条款取证编号：
-- Virgo 同步状态：（未同步 / 已同步，链接或 ADR 编号）
+- 裁决路线：**A（自有 GCP 项目 OAuth 客户端，Installed 类型）**
+- 裁决人：用户（Bright）在对话中拍板「按照 A 来实现，同时将 B 方案记录到文档中」
+- 日期：2026-12-29
+- 附加条件与条款取证编号：无附加条件；0.5 文档取证已回填本文件 D5 附与 README 吊销节（不轮换/Testing 7 天/revoke 连带与延迟，第四批会话取证、第三批收编 a317097）
+- Virgo 同步状态：未同步（ADR-007 后续裁决由用户明确指令后另行同步知识库）
+- **备选路线 B 记录（gcloud ADC authorized_user，防遗忘）**：
+  - **POC 实证**：POC 01（Workbuddy streamAssist，`docs/auth-and-billing.md`）即用此形态跑通——`gcloud auth application-default login` 本机浏览器授权，凭据落 `~/.config/gcloud/application_default_credentials.json`（内含 gcloud 默认 client 的 client_id/client_secret/refresh_token，三值形态与路线 A 相同，本 change 代码可直接消费）；proxy 脚本经 google.auth 库自动 refresh，New API Custom 渠道按次计费走通。
+  - **POC 成功 ≠ 生产可用**（选 B 前必须完成的切换条件）：①tasks 0.4 两项取证——Google 条款对「服务端无人值守 refresh」的适用性核实、数据中心 IP（九江集群出海走海外 Squid）刷新的风控与配额说明，均有官方来源并经用户书面确认；②POC 环境是本机交互式短时验证，生产是无人值守 Pod。
+  - **实操差异**：本机 ADC 已不存在（2026-12-28 复测），选 B 需重做一次 `gcloud auth application-default login` 并从凭据 JSON 提取三值灌入同一 Secret（`assistant-adapter-ge-oauth`，灌入步骤与 README「授权与灌入」节完全一致）；gcloud 默认 client 不属于用户项目，Google 调整/吊销策略不受控。
+  - **本 change 对两路线无感**：oauth-token-provider 只消费三值文件，切换路线=重灌 Secret 三值+rollout restart，零代码改动。
 
 ## D1 运行时形态：adapter 内 token provider（三选一裁决）
 
