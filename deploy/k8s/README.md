@@ -219,6 +219,35 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
 # 逐字一致（X-Request-Id 透传链）。
 ```
 
+## web-console 管理面域名暴露（2026-12-29 九江实装）
+
+- 入口与 grafana 同族：platform-ops Gateway（envoy-gateway-system 命名空间，VIP
+  192.169.33.100），域名 `jupiter-console.moldex.internal`，TLS 用 `*.moldex.internal`
+  泛域名证书终止在 Gateway。不采用 NodePort。
+- 前置一次性操作（共享平台对象，不走本目录模板）：Gateway allowedRoutes 命名空间
+  白名单补 jupiter——
+
+```bash
+kubectl patch gateway platform-ops -n envoy-gateway-system --type=json \
+  -p='[{"op":"add","path":"/spec/listeners/0/allowedRoutes/namespaces/selector/matchExpressions/0/values/-","value":"jupiter"}]'
+# 期望：patched；再查 values 列表尾部含 jupiter
+```
+
+- 清单落点：HTTPRoute 在 web-console.yaml 末段；envoy → web-console:8080 的 ingress
+  放行在 network-policies.yaml（allow-platform-ops-gateway-to-web-console，缺它
+  HTTPRoute 后端 503）。
+- 用户侧访问（复用 grafana 同一条隧道）：管理面 DNS 非泛解析，需在用户侧 hosts 给
+  `jupiter-console.moldex.internal` 加一条，指向与 `grafana.moldex.internal` 相同的
+  地址；隧道沿用 grafana 现有转发（443 → 192.169.33.100:443，Gateway 按 SNI 路由，
+  无需新增端口）。
+- 验证（跳板节点或任一可达 VIP 的机器）：
+
+```bash
+curl -sk --resolve jupiter-console.moldex.internal:443:192.169.33.100 \
+  -o /dev/null -w '%{http_code}\n' https://jupiter-console.moldex.internal/
+# 期望 200
+```
+
 ## PodDisruptionBudget 与维护窗口（harden-delivery-baseline）
 
 PodDisruptionBudget（PDB，自愿中断预算）限制自愿驱逐一次最多拿掉多少副本。

@@ -178,3 +178,41 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: web-console
+
+---
+# 管理面域名暴露（2026-12-29 九江实装）：对齐 monitoring/grafana-ui 模式，挂
+# envoy-gateway-system 的 platform-ops Gateway（*.moldex.internal 泛域名 TLS 终止，
+# VIP 192.169.33.100）。前置：Gateway allowedRoutes 命名空间白名单需含 jupiter
+# （共享平台对象，集群侧一次性 patch，不走本目录模板）；envoy → web-console:8080
+# 的 ingress 放行见 network-policies.yaml 的 allow-platform-ops-gateway-to-web-console。
+# 现场域名与用户侧隧道用法（hosts 指向 + SSH 隧道复用 grafana 同一条）见 README
+# 「web-console 管理面域名暴露」节。
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: jupiter-console
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  hostnames:
+    - jupiter-console.moldex.internal
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: platform-ops
+      namespace: envoy-gateway-system
+      sectionName: https
+  rules:
+    - backendRefs:
+        - kind: Service
+          name: web-console
+          port: 8080
+          weight: 1
+      matches:
+        - path:
+            type: PathPrefix
+            value: /
+      timeouts:
+        backendRequest: 60s
+        request: 60s

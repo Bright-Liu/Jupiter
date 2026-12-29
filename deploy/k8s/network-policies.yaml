@@ -703,3 +703,57 @@ spec:
       ports:
         - port: 3128
           protocol: TCP
+---
+# envoy（platform-ops Gateway 数据面）→ web-console:8080。无本策略时 HTTPRoute
+# 后端必 503（envoy 来源被 default-deny-ingress 拦截）。selector 与 envoy 代理 Pod
+# 实际标签逐字一致（gateway.envoyproxy.io/owning-gateway-name=platform-ops）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-platform-ops-gateway-to-web-console
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: web-console
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: platform-ops
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# assistant-adapter → in-cluster Redis:6379。ge-credential-refresh 起 adapter 启动
+# 即连 Redis（OAuth 刷新互斥锁），缺本策略时新 adapter Pod readiness 永远 503
+# （2026-12-29 九江滚动实测：redis connection error / connect ETIMEDOUT）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-assistant-adapter-to-redis
+  namespace: <NAMESPACE>
+  labels:
+    app.kubernetes.io/part-of: jupiter
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis-incluster
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <NAMESPACE>
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: assistant-adapter
+      ports:
+        - port: 6379
+          protocol: TCP
