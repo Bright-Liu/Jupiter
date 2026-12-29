@@ -22,13 +22,18 @@ assistant-adapter SHALL 提供 `/v1/chat/completions`，支持流式与非流式
 
 #### Scenario: 不支持的请求参数
 
-- **WHEN** 请求携带 `tools`、`tool_choice`、`functions` 或 `response_format`
+- **WHEN** 工具模拟关闭（`ADAPTER_TOOL_SIMULATION_ENABLED` 缺省 false 或 caller 未命中灰度名单）时请求携带 `tools`、`tool_choice`、`functions` 或 `response_format`
 - **THEN** 服务在调用上游前返回 400，错误消息点名该参数，且不产生 Google 查询
 
 #### Scenario: 丢弃模式
 
-- **WHEN** 部署方设置 `ADAPTER_DROP_UNSUPPORTED_PARAMS=true`，且请求携带上述任一参数
+- **WHEN** 工具模拟关闭且部署方设置 `ADAPTER_DROP_UNSUPPORTED_PARAMS=true`，请求携带上述任一参数
 - **THEN** 服务丢弃这些参数并照常处理，响应头 `x-jupiter-dropped-params` 与访问日志列出被丢弃的参数名；服务不因此获得函数调用能力
+
+#### Scenario: 模拟开启时 tools 走工具语义
+
+- **WHEN** 工具模拟开启且 caller 命中灰度名单，请求携带 `tools` 与 `tool_choice`（仅 `type:"function"` 工具）
+- **THEN** 「tools 出现即 400」不再适用，两者改走 channel1-tool-calling 的工具语义（见其 capability spec）；`functions`/`response_format` 维持原拒绝或丢弃行为
 
 ### Requirement: streamAssist v1 协议
 
