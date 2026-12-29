@@ -18,6 +18,8 @@ import {
   buildStreamAssistPayload,
   extractDigestInputs,
   parseChatRequest,
+  QUERY_TEXT_TRUNCATION_MARKER,
+  truncateSegments,
   type ChatRequest,
 } from '../../src/protocol/openai-request.js';
 
@@ -762,5 +764,100 @@ describe('通道一图像候选字段离线夹具（tasks 0.2）', () => {
     // 顶层只有 query，query 下只有 text，无任何图像候选字段。
     expect(Object.keys(payload)).toEqual(['query']);
     expect(Object.keys(payload.query)).toEqual(['text']);
+  });
+});
+
+describe('parseChatRequest queryText 段级截断（add-query-text-truncation）', () => {
+  const MARKER = QUERY_TEXT_TRUNCATION_MARKER;
+
+  /** 多轮超限夹具：system + 两条 5KB 历史 + 最新问题。 */
+  function longConversationBody() {
+    return {
+      model: 'ge-streamassist',
+      messages: [
+        { role: 'system', content: '你是测试助手' },
+        { role: 'user', content: 'A'.repeat(5000) },
+        { role: 'assistant', content: 'B'.repeat(5000) },
+        { role: 'user', content: '最新问题' },
+      ],
+    };
+  }
+
+  it('config 未设置 queryTextMaxBytes：不截断，历史全量拼接（手工配置口径=关闭）', () => {
+    const req = parseOk(longConversationBody(), testConfig());
+    expect(req.queryText).toContain('A'.repeat(100));
+    expect(req.queryText).toContain('B'.repeat(100));
+    expect(req.queryText).not.toContain(MARKER);
+  });
+
+  it('config.queryTextMaxBytes=0：显式关闭，不截断', () => {
+    const config = { ...testConfig(), queryTextMaxBytes: 0 };
+    const req = parseOk(longConversationBody(), config);
+    expect(req.queryText).toContain('A'.repeat(100));
+    expect(req.queryText).not.toContain(MARKER);
+  });
+
+  it('多轮超限：保留首段 system 与最新消息，中间段被丢弃并插入标记，总字节不超上限', () => {
+    const config = { ...testConfig(), queryTextMaxBytes: 4096 };
+    const req = parseOk(longConversationBody(), config);
+
+    expect(req.queryText).toContain('[SYSTEM]: 你是测试助手');
+    expect(req.queryText).toContain('[USER]: 最新问题');
+    expect(req.queryText).toContain(MARKER);
+    // 中间历史被截掉。
+    expect(req.queryText).not.toContain('AAAA');
+    expect(req.queryText).not.toContain('BBBB');
+    // 预算口径：UTF-8 总字节 ≤ 上限。
+    expect(Buffer.byteLength(req.queryText, 'utf8')).toBeLessThanOrEqual(4096);
+    // 标记只出现一次，且位于 system 段之后。
+    expect(req.queryText.split(MARKER)).toHaveLength(2);
+    expect(req.queryText.indexOf(MARKER)).toBeGreaterThan(req.queryText.indexOf('[SYSTEM]'));
+  });
+
+  it('未超限时不插标记：恰好等于上限的请求原样通过', () => {
+    const text = '好'.repeat(100); // 300 字节；单条消息不加角色前缀（POC 规则）
+    const config = { ...testConfig(), queryTextMaxBytes: Buffer.byteLength(text, 'utf8') };
+    const req = parseOk({ model: 'ge-streamassist', messages: [{ role: 'user', content: text }] }, config);
+    expect(req.queryText).toBe(text);
+    expect(req.queryText).not.toContain(MARKER);
+  });
+
+  it('单条超长消息：硬切到预算内，无乱码（UTF-8 边界安全），总字节不超上限', () => {
+    const config = { ...testConfig(), queryTextMaxBytes: 1024 };
+    const req = parseOk(
+      { model: 'ge-streamassist', messages: [{ role: 'user', content: '好'.repeat(3000) }] },
+      config,
+    );
+
+    expect(req.queryText).toContain(MARKER);
+    expect(Buffer.byteLength(req.queryText, 'utf8')).toBeLessThanOrEqual(1024);
+    // 切点落在字符边界：不含替换符，且开头是完整的「好」序列。
+    expect(req.queryText).not.toContain('\uFFFD');
+    expect(req.queryText).toContain('好'.repeat(50));
+  });
+
+  it('截断不改变会话键摘要输入：systemPrompt 与 firstUserMessage 仍是消息原文', () => {
+    const config = { ...testConfig(), queryTextMaxBytes: 4096 };
+    const body = longConversationBody();
+    const req = parseOk(body, config);
+    const digest = extractDigestInputs(req);
+
+    expect(digest.systemPrompt).toBe('你是测试助手');
+    expect(digest.firstUserMessage).toBe('A'.repeat(5000));
+  });
+
+  it('truncateSegments 纯函数：首段巨大放不下时弃头保尾', () => {
+    const hugeFirst = 'S'.repeat(4000);
+    const result = truncateSegments([hugeFirst, 'tail-1', 'tail-2'], 1024);
+
+    expect(result[0]).toBe(MARKER); // 无头段，标记打头
+    expect(result).toContain('tail-1');
+    expect(result).toContain('tail-2');
+    expect(Buffer.byteLength(result.join('\n\n'), 'utf8')).toBeLessThanOrEqual(1024);
+  });
+
+  it('truncateSegments 纯函数：未超限原样返回（不复制改写内容）', () => {
+    const segments = ['[SYSTEM]: s', '[USER]: u'];
+    expect(truncateSegments(segments, 4096)).toEqual(segments);
   });
 });

@@ -9,6 +9,10 @@
  *   直接用文本；文本为空的消息跳段；全部为空回退 POC 固定文本「继续」；
  * - buildStreamAssistPayload 只含 query.text 与按需 generationSpec.modelId
  *   （modelMap 值非空才发），不含 assistSkippingMode、input、session、fileIds；
+ * - queryText 截断（add-query-text-truncation）：历史部分超
+ *   config.queryTextMaxBytes 时段级截断（保留首段 system + 自最新消息回填的
+ *   尾部段，中间插标记），防 GE 首 token 延迟随体积超线性恶化拖死长会话；
+ *   会话键摘要输入取消息原文，不随截断漂移；
  * - systemPrompt 单独记录首条 system 文本供会话键摘要（Task 6 消费），
  *   空 system（空串/纯空白）视为 null；
  * - 不支持参数 tools/tool_choice/functions/response_format 出现即点名拒绝；
@@ -109,6 +113,86 @@ const UNSUPPORTED_TOP_LEVEL_PARAMS: readonly string[] = [
 
 /** POC 在全部消息文本为空时使用的固定 query 文本。 */
 const EMPTY_QUERY_FALLBACK = '继续';
+
+/** 段级截断时插入首尾部分之间的标记（add-query-text-truncation）。 */
+export const QUERY_TEXT_TRUNCATION_MARKER = '……（更早的历史消息已截断）……';
+
+/**
+ * 尾部段最小预算（字节）：头段（system 提示词）挤占后剩余不足该值时弃头保尾。
+ * 最新上下文优先于最早上下文。
+ */
+const TRUNCATION_MIN_TAIL_BYTES = 256;
+
+/** 段间连接符 '\n\n' 的字节开销。 */
+const SEGMENT_JOINER_BYTES = 2;
+
+/** UTF-8 字节长。 */
+function byteLen(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/**
+ * 字节级硬切：按 UTF-8 边界回退切点（避免切断多字节序列产生乱码），
+ * 末尾补省略号。仅在最新消息独占超预算时使用。
+ */
+function cutAtUtf8Boundary(text: string, maxBytes: number): string {
+  if (byteLen(text) <= maxBytes) return text;
+  const buf = Buffer.from(text, 'utf8');
+  let end = Math.max(0, maxBytes - 3); // 为「…」预留 3 字节
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return `${buf.subarray(0, end).toString('utf8')}…`;
+}
+
+/**
+ * 段级截断（add-query-text-truncation）：GE streamAssist 的首 token 延迟随
+ * query 体积超线性恶化（2026-12-29 真机探针：12KB≈7s、81KB>20s、dsh 全历史
+ * 会话实测 >120s），而 adapter 照 POC 把全部对话历史拼进一条 query.text，
+ * 长会话必然撞死。截断策略：
+ * - 首段（通常是 system 提示词）完整放得下才保留；
+ * - 其余预算自最新消息往回逐段填充，只收完整段；
+ * - 首尾之间插入 QUERY_TEXT_TRUNCATION_MARKER；
+ * - 最新消息独占超预算时对它做字节级硬切（UTF-8 边界安全）。
+ * 预算口径：输出总字节（UTF-8）≤ maxBytes。会话键摘要输入（systemPrompt 与
+ * firstUserMessage）取自消息原文，不经本函数，会话键不因截断漂移。
+ */
+export function truncateSegments(segments: readonly string[], maxBytes: number): string[] {
+  const sizes = segments.map(byteLen);
+  const total =
+    sizes.reduce((sum, size) => sum + size, 0)
+    + SEGMENT_JOINER_BYTES * Math.max(0, segments.length - 1);
+  if (total <= maxBytes) return [...segments];
+
+  const markerBytes = byteLen(QUERY_TEXT_TRUNCATION_MARKER);
+  // 尾部预算 = 总预算 − 标记 − 标记与尾部的连接符；留头段时再扣头段与其连接符。
+  let tailBudget = maxBytes - markerBytes - SEGMENT_JOINER_BYTES;
+  let headIncluded = false;
+  if (segments.length > 1 && sizes[0]! + SEGMENT_JOINER_BYTES + TRUNCATION_MIN_TAIL_BYTES <= tailBudget) {
+    headIncluded = true;
+    tailBudget -= sizes[0]! + SEGMENT_JOINER_BYTES;
+  }
+
+  // 自末段（最新消息）向回收整段；末段独占超预算时硬切后终止，保证最新消息至少部分在场。
+  const tail: string[] = [];
+  let used = 0;
+  const lowerBound = headIncluded ? 1 : 0;
+  for (let index = segments.length - 1; index >= lowerBound; index -= 1) {
+    const cost = sizes[index]! + (tail.length > 0 ? SEGMENT_JOINER_BYTES : 0);
+    if (used + cost <= tailBudget) {
+      tail.unshift(segments[index]!);
+      used += cost;
+      continue;
+    }
+    if (tail.length === 0) {
+      tail.unshift(cutAtUtf8Boundary(segments[index]!, tailBudget));
+    }
+    break;
+  }
+
+  const result: string[] = [];
+  if (headIncluded) result.push(segments[0]!);
+  result.push(QUERY_TEXT_TRUNCATION_MARKER, ...tail);
+  return result;
+}
 
 /**
  * model_not_allowed 回显长度上限（阶段一加固 e 项）：model 是调用方任意输入，
@@ -364,8 +448,16 @@ export function parseChatRequest(
   }
 
   // POC：段落空行连接后整体 trim，全空回退固定文本「继续」。
-  const joined = segments.join('\n\n').trim();
-  let queryText = joined.length > 0 ? joined : EMPTY_QUERY_FALLBACK;
+  let joined = segments.join('\n\n').trim();
+  joined = joined.length > 0 ? joined : EMPTY_QUERY_FALLBACK;
+  // 段级截断（add-query-text-truncation）：config.queryTextMaxBytes>0 且历史
+  // 部分超限时对原始段做截断后重新拼接；空回退文本恒不超限不经过截断。
+  // 工具协议段在其后追加、不受本上限约束（其体积已由 maxSchemaBytes 单独约束）。
+  const queryTextMaxBytes = config.queryTextMaxBytes;
+  if (queryTextMaxBytes !== undefined && queryTextMaxBytes > 0 && byteLen(joined) > queryTextMaxBytes) {
+    joined = truncateSegments(segments, queryTextMaxBytes).join('\n\n').trim();
+  }
+  let queryText = joined;
   // 协议段（design D2）：固定首尾标记，追加在 queryText 末尾；不写回 systemPrompt，
   // 会话摘要输入与关闭态一致，工具轮重发全量历史时会话键保持稳定。
   if (toolContext !== null) {

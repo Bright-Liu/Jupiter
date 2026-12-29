@@ -86,6 +86,15 @@ export interface AdapterConfig {
    */
   httpRequestTimeoutMs: number;
   /**
+   * 送上游 query.text 历史部分的字节上限（ADAPTER_QUERY_TEXT_MAX_BYTES，
+   * add-query-text-truncation；loadConfig 缺省 16384，0=关闭）。GE streamAssist
+   * 首 token 延迟随查询体积超线性恶化（真机探针：12KB≈7s、81KB>20s、dsh 全
+   * 历史会话实测 >120s），adapter 照 POC 把全部对话历史拼进一条 query.text，
+   * 长会话必然撞死——超限时段级截断（保留首段 system 与最新消息，中间插标记）。
+   * 手工构造的测试配置未设置该字段时不截断（与 toolSimulation 同一口径）。
+   */
+  queryTextMaxBytes?: number;
+  /**
    * 工具调用模拟能力配置（add-adapter-tool-simulation design D10）。
    * 缺省关闭且名单为空（无人命中）；仅在 enabled=true 且 caller 命中名单时，
    * tools/tool_choice 走提示词中介模拟语义。可选字段：手工构造的测试配置
@@ -170,6 +179,8 @@ const EnvSchema = z.object({
   LEDGER_ENABLED: z.enum(['true', 'false']).optional(),
   ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
   ADAPTER_HTTP_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  // query.text 历史部分字节上限（add-query-text-truncation）：0=关闭，非 0 段级截断。
+  ADAPTER_QUERY_TEXT_MAX_BYTES: z.coerce.number().int().nonnegative().optional(),
   // 工具调用模拟（add-adapter-tool-simulation design D10）：全部缺省安全侧。
   ADAPTER_TOOL_SIMULATION_ENABLED: z.enum(['true', 'false']).optional(),
   ADAPTER_TOOL_SIMULATION_CALLERS: z.string().optional(),
@@ -346,6 +357,9 @@ export function loadConfig(env: NodeJS.ProcessEnv): AdapterConfig {
     // Node 语义只管收请求，与上游超时无运行时耦合）。
     httpConnectionTimeoutMs: values.ADAPTER_HTTP_CONNECTION_TIMEOUT_MS ?? 10_000,
     httpRequestTimeoutMs: values.ADAPTER_HTTP_REQUEST_TIMEOUT_MS ?? 120_000,
+    // query.text 截断上限（add-query-text-truncation）：缺省 16KB——真机探针
+    // 12KB≈7s 首 token，16KB 把长会话首 token 压在 ~10s 量级；0 显式关闭。
+    queryTextMaxBytes: values.ADAPTER_QUERY_TEXT_MAX_BYTES ?? 16_384,
     // 工具模拟配置：名单与白名单逐项 trim、空项丢弃；'*' 语义在模式解析时处理。
     toolSimulation: {
       enabled: values.ADAPTER_TOOL_SIMULATION_ENABLED === 'true',

@@ -90,6 +90,10 @@ data:
   # 截断上限（ADAPTER_QUERY_TEXT_MAX_BYTES）落地前这是长会话唯一解。
   ADAPTER_HTTP_CONNECTION_TIMEOUT_MS: "300000"
   # ADAPTER_HTTP_REQUEST_TIMEOUT_MS: "120000"
+  # query.text 历史部分字节上限（add-query-text-truncation）：超限段级截断
+  # （保留首段 system 与最新消息，中间插截断标记）。代码缺省 16384（真机探针
+  # 12KB≈7s 首 token）；0=关闭（恢复全量历史行为，长会话会再撞 300s 超时）。
+  # ADAPTER_QUERY_TEXT_MAX_BYTES: "16384"
 ---
 apiVersion: v1
 kind: Secret

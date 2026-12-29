@@ -73,6 +73,30 @@ describe('loadConfig', () => {
     // 入站超时缺省（tasks 4.3）：连接级 10s、请求接收 120s。
     expect(config.httpConnectionTimeoutMs).toBe(10_000);
     expect(config.httpRequestTimeoutMs).toBe(120_000);
+    // query.text 截断上限缺省 16KB（add-query-text-truncation）。
+    expect(config.queryTextMaxBytes).toBe(16_384);
+  });
+
+  it('honors ADAPTER_QUERY_TEXT_MAX_BYTES=0 as explicit disable', () => {
+    const config = loadConfig({
+      ...baseEnv,
+      ADAPTER_QUERY_TEXT_MAX_BYTES: '0',
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
+    });
+
+    expect(config.queryTextMaxBytes).toBe(0);
+  });
+
+  it('rejects a negative ADAPTER_QUERY_TEXT_MAX_BYTES', () => {
+    const error = expectConfigError({
+      ...baseEnv,
+      ADAPTER_QUERY_TEXT_MAX_BYTES: '-1',
+      ADAPTER_DATABASE_URL: 'postgres://db/control-plane',
+      ADAPTER_REDIS_URL: 'redis://cache:6379',
+    });
+
+    expect(error.message).toContain('ADAPTER_QUERY_TEXT_MAX_BYTES');
   });
 
   it('applies every optional override individually', () => {
