@@ -158,6 +158,8 @@ export class OAuthRefreshTokenProvider {
   private accessToken: string | null = null;
   /** 当前 refresh_token（内存权威值，轮换后立即更新）。 */
   private refreshToken: string | null = null;
+  /** 最近一次本地轮换时刻：区分「卷同步滞后」与「重新授权灌新值」。 */
+  private lastRotationAt = Number.NEGATIVE_INFINITY;
   private expiresAt = Number.NEGATIVE_INFINITY;
   private consecutiveFailures = 0;
   /** 曾经加载过凭据：此后文件消失=吊销（fail-closed），而不是「未配置」。 */
@@ -347,6 +349,20 @@ export class OAuthRefreshTokenProvider {
     }
   }
 
+  /** 卷同步滞后的宽限窗：本地轮换后这段时间内磁盘旧值不代表重新授权。 */
+  private static readonly ROTATION_GRACE_MS = 300_000;
+
+  private selectRefreshToken(creds: CredentialFiles): string {
+    if (this.refreshToken === null) return creds.refreshToken;
+    if (creds.refreshToken === this.refreshToken) return this.refreshToken;
+    if (this.deps.now() - this.lastRotationAt < OAuthRefreshTokenProvider.ROTATION_GRACE_MS) {
+      this.deps.logWarn?.('credential file lags behind in-memory rotated refresh_token; keeping memory value');
+      return this.refreshToken;
+    }
+    this.deps.logWarn?.('credential file refresh_token differs from memory; adopting file value (reauthorization)');
+    return creds.refreshToken;
+  }
+
   private async runRefreshAttempt(
     attemptId: string,
     options: { suppressWriteback: boolean },
@@ -357,8 +373,10 @@ export class OAuthRefreshTokenProvider {
       return;
     }
     this.activated = true;
-    // 凭据以磁盘为准（轮换回写后卷同步可能更新 refresh_token；内存可能更新）。
-    const effectiveRefresh = this.refreshToken ?? creds.refreshToken;
+    // refresh_token 采纳顺序：内存值优先；磁盘与内存不一致时区分两种情形——
+    // 最近本地轮换过（回写已成功但 kubelet 卷同步滞后）→ 信内存，防止回退到
+    // 已被 Google 失效的旧值；否则视为重新授权灌入的新值 → 采纳磁盘值。
+    const effectiveRefresh = this.selectRefreshToken(creds);
     const effectiveClient = creds;
     this.refreshToken = effectiveRefresh;
     if (this.state === 'unconfigured' || this.state === 'cold') {
@@ -418,6 +436,7 @@ export class OAuthRefreshTokenProvider {
     this.expiresAt = this.deps.now() + parsed.expiresIn * 1000;
     if (rotated && nextRefreshToken !== null) {
       this.refreshToken = nextRefreshToken;
+      this.lastRotationAt = this.deps.now();
     }
     this.consecutiveFailures = 0;
     this.nextAttemptAt = Number.NEGATIVE_INFINITY;
