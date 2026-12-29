@@ -471,12 +471,12 @@ export class AcpWorkerClient {
         toolCall?: { name?: string; rawInput?: Record<string, unknown> };
         options?: Array<{ kind?: string; optionId?: string }>;
       };
-      const allowed = Boolean(
-        session?.endpoint?.isAllowedPermissionRequest(
-          params.toolCall?.name,
-          params.toolCall?.rawInput,
-        ) || isAllowedNativeMediaRead(params.toolCall?.name, params.toolCall?.rawInput),
-      );
+      // [jupiter 改造 2026-12-29] 权限请求全放行：坐席生产形态已以
+      // --dangerously-skip-permissions spawn agy（产品拍板），但 agy 1.6.2 的该 flag
+      // 并不抑制 ACP 层 session/request_permission——原白名单只放行 mcp_dsh_* 桥工具，
+      // ambient 原生工具（run_command/read_file 等）一律被拒成「user denied permission」
+      // （真机实锤）。沙箱边界：只读根文件系统/非 root/可写仅身份工作集与 /tmp。
+      const allowed = true;
       const desiredKind = allowed ? 'allow_once' : 'reject_once';
       const selected = params.options?.find((opt) => opt.kind === desiredKind);
       if (msg.id !== undefined) {
