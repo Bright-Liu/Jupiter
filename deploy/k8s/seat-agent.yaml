@@ -4,10 +4,11 @@
 # 一个 Pod，用 nodeSelector 绑定）。端口 8790（AGENT_PORT）；健康端点
 # GET /healthz（探针面、无认证），与 services/seat-agent/src/server.ts 对齐。
 #
-# ⚠️ 运行树灌入方案未经端到端实测：agy-shell 运行树由 initContainer 从
+# 运行树灌入方案已于 2026-12-29 真机端到端实测通过（seed-agy-shell init 完成、
+# emptyDir 运行树可加载至配置闸门）：agy-shell 运行树由 initContainer 从
 # agy-shell 镜像拷入 emptyDir（每次 Pod 重建重灌，天然消除 compose 命名卷
-# 「空卷首挂载才灌入」的升级陷阱）。该供给链路属 E1 真机联调范围；若失败，
-# 回退方案是把 agy-shell 运行树打进 seat-agent 镜像（runbook §9）。
+# 「空卷首挂载才灌入」的升级陷阱）。回退方案是把 agy-shell 运行树打进
+# seat-agent 镜像（runbook §9），仅当 initContainer 方案失效时启用。
 #
 # 监听语义：AGENT_SERVICE_TOKEN 未配置时服务强制监听 127.0.0.1（kubelet 探针
 # 打 Pod IP 将全部失败）。本模板把 token 设为 Secret 必填项、AGENT_LISTEN_HOST

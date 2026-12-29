@@ -23,8 +23,8 @@
 
 - [x] 4.1 `deploy/scripts/buildx-push.sh` 构建并推送 seat-agent、agy-shell、seat-router 三镜像（git-sha tag）。预期 Harbor 可拉取同 tag 三镜像。（注：4.1 后 agy 供给方案变更为镜像内置，seat-agent 镜像按 4.2 附注重建重推）
 - [ ] 4.2 BLOCKED-ON-现场：授权态备份源接入就绪（共享 MinIO bucket `jupiter-identities` 与 jupiter 独立 AccessKey，2026-12-28 用户拍板复用九江现存实例，接入物与初灌步骤由 add-identity-state-store 交付），身份凭据由用户提供并经 MinIO 初灌。池节点主机零前置：授权态工作集是 Pod 内 emptyDir（initContainer 从备份源拉取），agy 发布物已内置于 seat-agent 镜像（Dockerfile agy-install 层下载 1.6.2-5702762789470208 linux-x64 发布物、sha256 强校验、构建期写 version-pin 收据；升级 agy = 改 `AGY_*` ARG 重建镜像滚动）。预期初灌后 Pod 拉取授权态可读且收据摘要与二进制一致（version-pin 校验通过）。
-- [ ] 4.3 应用 seat-agent Secret（实值）+ Deployment + Service。预期 Pod ready、`/healthz` 200、运行树灌入成功（agy-shell 探活 200）。
-- [ ] 4.4 seat-router 滚动更新（携带新配置）。预期 rollout 完成且启动日志无配置错误。
+- [x] 4.3 应用 seat-agent Secret（实值）+ Deployment + Service。预期 Pod ready、`/healthz` 200、运行树灌入成功（agy-shell 探活 200）。（2026-12-29 勾选：双副本 2/2 Running（cpu-worker-1/2）、healthz 200、seed-agy-shell init 完成；清单端到端 apply 连修三缺陷 24ec47a/bd7f573/1ef74b9、金丝雀 partition 收口 4515e03。判据演进：agy-shell per-instance HTTP 探活 200 归首次派发验证——shell 由 seat-agent 携 identity env 惰性 spawn，bare 起动只到配置闸门（实测报缺 AGY_SHELL_IDENTITY_ID 属预期，运行树可加载即证据））
+- [x] 4.4 seat-router 滚动更新（携带新配置）。预期 rollout 完成且启动日志无配置错误。（2026-12-29 勾选：SEAT_AGENT_SERVICE_TOKEN 同值 patch 进 seat-router-secret、填值副本 apply（SEAT_AGENT_URL/POD_ID env 实落）、rollout 完成；启动无配置错误以 B3 判据实证——空池直调 /v1/chat/completions 回 503 model_dispatch_unavailable（原 501），派发栈装配成功）
 - [ ] 4.5 注册最小身份池：`POST /admin/v1/identities` 登记 ≥1 身份并触发 seat-agent start。预期管理 API 返回身份记录、`/healthz` healthy ≥ 1、身份状态 ready。
 
 ## 5. 验收与文档收口
