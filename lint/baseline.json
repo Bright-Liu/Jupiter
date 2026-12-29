@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-28T11:53:52.663Z",
+  "generatedAt": "2026-12-29T13:59:13.979Z",
   "biomeVersion": "2.6.12",
   "entries": [
     {
@@ -14,6 +14,26 @@
     },
     {
       "file": "services/assistant-adapter/test/unit/upstream-client.test.ts",
+      "rule": "lint/correctness/noUnsafeOptionalChaining",
+      "count": 1
+    },
+    {
+      "file": "services/seat-router/src/payg/fallback-orchestrator.ts",
+      "rule": "lint/suspicious/noImplicitAnyLet",
+      "count": 2
+    },
+    {
+      "file": "services/seat-router/test/integration/payg-fallback.test.ts",
+      "rule": "lint/correctness/useYield",
+      "count": 1
+    },
+    {
+      "file": "services/seat-router/test/unit/anthropic-messages/handler-stream.test.ts",
+      "rule": "lint/correctness/noUnsafeOptionalChaining",
+      "count": 5
+    },
+    {
+      "file": "shared/ledger-client/test/unit/http-writer.test.ts",
       "rule": "lint/correctness/noUnsafeOptionalChaining",
       "count": 1
     },
@@ -33,6 +53,11 @@
       "count": 1
     },
     {
+      "file": "web/console/src/pages/alerts/AlertsPage.tsx",
+      "rule": "lint/correctness/useExhaustiveDependencies",
+      "count": 1
+    },
+    {
       "file": "web/console/src/pages/callers/CallerForm.tsx",
       "rule": "lint/a11y/noLabelWithoutControl",
       "count": 1
@@ -48,19 +73,29 @@
       "count": 2
     },
     {
+      "file": "web/console/src/pages/capacity/CapacityPage.tsx",
+      "rule": "lint/a11y/useSemanticElements",
+      "count": 3
+    },
+    {
+      "file": "web/console/src/pages/capacity/CapacityPage.tsx",
+      "rule": "lint/suspicious/noArrayIndexKey",
+      "count": 1
+    },
+    {
       "file": "web/console/src/pages/ledger/LedgerPage.tsx",
       "rule": "lint/a11y/useSemanticElements",
       "count": 1
     },
     {
-      "file": "web/console/src/pages/policy/PolicyPage.tsx",
+      "file": "web/console/src/pages/overview/OverviewPage.tsx",
       "rule": "lint/suspicious/noArrayIndexKey",
-      "count": 1
+      "count": 3
     },
     {
       "file": "web/console/src/pages/pool/PoolPage.tsx",
       "rule": "lint/a11y/useSemanticElements",
-      "count": 3
+      "count": 1
     },
     {
       "file": "web/console/src/pages/requests/RequestsPage.tsx",
@@ -90,21 +125,21 @@
     {
       "file": "web/console/src/testing/fakeAdminApi.ts",
       "rule": "lint/suspicious/noAssignInExpressions",
-      "count": 3
+      "count": 4
     }
   ],
   "burndown": [
     {
       "rule": "lint/a11y/useSemanticElements",
-      "count": 9
+      "count": 10
+    },
+    {
+      "rule": "lint/correctness/noUnsafeOptionalChaining",
+      "count": 7
     },
     {
       "rule": "lint/suspicious/noAssignInExpressions",
-      "count": 5
-    },
-    {
-      "rule": "lint/correctness/useExhaustiveDependencies",
-      "count": 4
+      "count": 6
     }
   ]
 }
