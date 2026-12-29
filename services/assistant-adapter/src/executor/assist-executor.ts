@@ -371,7 +371,8 @@ export async function* executeAssist(
     // select 期间已取消：不发起上游调用，直接按取消收场。
     if (input.signal.aborted) {
       await deps.selector.release(lease, 'cancelled');
-      emitLedger('cancelled', null, null, performance.now() - attemptStartMs);
+      // 台账 ms 字段取整：performance.now() 差值是浮点，integer 列直插会 22P02。
+      emitLedger('cancelled', null, null, Math.round(performance.now() - attemptStartMs));
       yield { type: 'end' };
       return;
     }
@@ -462,7 +463,7 @@ export async function* executeAssist(
               yield { type: 'chunk', data: sseHeader(chatId, created, input.model) };
               headerSent = true;
             }
-            if (firstChunkMs === null) firstChunkMs = performance.now() - attemptStartMs;
+            if (firstChunkMs === null) firstChunkMs = Math.round(performance.now() - attemptStartMs);
             if (ev.kind === 'thought') {
               // thought 帧不进状态机：思考通道讨论工具 JSON 不构成实际调用（design D3）。
               yield {
@@ -566,7 +567,7 @@ export async function* executeAssist(
             sessionTrace.lastSession = ev.session ?? null;
             continue;
           }
-          if (firstChunkMs === null) firstChunkMs = performance.now() - attemptStartMs;
+          if (firstChunkMs === null) firstChunkMs = Math.round(performance.now() - attemptStartMs);
           if (ev.kind === 'text') {
             if (machine === null) {
               text += ev.text ?? '';
@@ -644,7 +645,7 @@ export async function* executeAssist(
     }
 
     // 5. 尝试收场：release → 台账/指标 → 生成器事件。
-    const totalMs = performance.now() - attemptStartMs;
+    const totalMs = Math.round(performance.now() - attemptStartMs);
 
     if (outcome.kind === 'cancelled') {
       await deps.selector.release(lease, 'cancelled');
