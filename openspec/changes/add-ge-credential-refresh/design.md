@@ -231,6 +231,7 @@ Google 对部分客户端类型/策略会在刷新响应中返回新的 `refresh
 2. **发布状态与时效**：External + Testing 发布状态的 refresh_token 7 天过期（scopes 仅 userinfo 集合除外）；长期令牌需 Internal（Workspace）或 Production 发布。另有每账号每 OAuth client 100 枚 refresh_token 上限。⇒ 组 0 用户操作必须确认 consent 发布状态，README 灌入章节已含该核对项。
 3. **revoke 语义**：POST /revoke（token 参数，form-urlencoded）200 成功 400 失败；撤销 access token 会连带撤销对应 refresh token；撤销「might take some time before full effect」。⇒ 吊销 runbook 已写「两层动作缺一不可」并按非瞬时口径验证（不应假设 Google 侧即时生效）。
 4. **invalid_grant 成因族**：撤销、6 个月未用、改密（Gmail scopes）、超 100 枚、时限授权到期、会话控制策略（error_subtype=invalid_rapt）。⇒ runbook 排障按此清单核对；本 change 运行时统一进 invalid_grant 失效态慢探测。
+5. **路线 B 适用性补证（2026-12-29 二次核实）**：gcloud authorized_user 用的 OAuth client 是 Google 官方 Cloud SDK 客户端，归属 Google 自有项目，用户无法改其发布状态；Testing 7 天规则按条文绑定「用户自有项目的 External+Testing consent screen」，对它不成立——未找到明文豁免页，留真机观察点（若约 7 天出现 invalid_grant 即重估）。revoke 反向连带：撤销 refresh token 按 RFC 7009 §2.1 SHOULD 连带失效同 grant 派生的 access token，故运维回收凭据不得以 access token 调 revoke（会连 refresh token 一起失效）。官方 google-auth-library 对轮换的防御语义是「响应带了新 refresh_token 就替换、没带就沿用」，与 D5 回写实现同型。
 
 ## Risks / Trade-offs
 
