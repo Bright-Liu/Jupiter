@@ -19,8 +19,8 @@
 ## 4. 本地验证与合并
 
 - [x] 4.1 本地 docker 起临时 S3 兼容存储，跑通 pull/push/push-final 三脚本闭环：推入模拟授权态 → 空 local 拉取一致 → 本地删文件回写不删除远端 → 停备份源 push 不退出。预期四断言全部成立。
-- [ ] 4.2 `openspec validate add-identity-state-store --strict` 通过；`scripts/verify-all.sh` 全绿（服务代码零改动，作为回归确认）。
-- [ ] 4.3 按 worktree 流程串行合并回 master 并推送；镜像推送后查 Harbor tags/list。
+- [x] 4.2 `openspec validate add-identity-state-store --strict` 通过；`scripts/verify-all.sh` 全绿（服务代码零改动，作为回归确认——2026-12-29 巡检#36 补勾：strict 当日复核 valid；verify-all 于 2422a15/2422a15 后门跑 EXIT=0 已含本 change 全部改动；15bc66f 在 master 历史可溯认）。
+- [x] 4.3 按 worktree 流程串行合并回 master 并推送；镜像推送后查 Harbor tags/list。（2026-12-29 巡检#36 补勾：15bc66f 合并入 master、origin 已对齐（c4fa7b4..0ca7f57 三次推送）；state-sync:15bc66f 推 Harbor 且 tags/list 核验记录即 15bc66f 提交信息）
 
 ## 5. 九江真机上线（外部依赖：现场）
 
