@@ -43,7 +43,7 @@
 
 ## 6. 集成与验收
 
-- [ ] 6.1 接入 seat-ledger 真实聚合与 add-agy-runtime 测试实例，预期两个 seat-router 副本的粘滞、占用、熔断与 key 吊销行为一致；若依赖未就绪，记录阻塞并用 fake 完成 core 验证。
-- [ ] 6.2 补齐身份状态、均衡、冷却、重绑定、熔断与排队指标及告警数据，预期可按 caller、身份、通道区分，指标名符合 contracts。
-- [ ] 6.3 运行单元、真实 Redis/PostgreSQL 集成、双副本测试、typecheck 与 `openspec validate add-seat-pool-scheduling --strict`，预期 core 全部通过；policy 未解除阻塞的场景在验证报告逐项标记，不得标为已验收。
-- [ ] 6.4 更新 README 的策略配置、熔断恢复、冷却与 E3/E8 前置说明，预期运维可按步骤查看状态、人工解冻和回滚策略。
+- [x] 6.1 接入 seat-ledger 真实聚合与 add-agy-runtime 测试实例，预期两个 seat-router 副本的粘滞、占用、熔断与 key 吊销行为一致；若依赖未就绪，记录阻塞并用 fake 完成 core 验证。（2026-12-29 勾选：fake core 验证已在组 2-4 报告完成；真实聚合接入落地 `LedgerUsageAggregator`（0fb8fba，单测 5 例），装配点随 5.6 消费方落地；双副本真实 Redis/PG 一致性测试与 add-agy-runtime 测试实例 DEFERRED 九江真机，见验证报告组 6 第 4 节）
+- [x] 6.2 补齐身份状态、均衡、冷却、重绑定、熔断与排队指标及告警数据，预期可按 caller、身份、通道区分，指标名符合 contracts。（2026-12-29 勾选：contracts 登记三新指标（b619181）+ SchedulingMetrics 首次装配接线五处埋点（e4de6f0），身份状态 gauge 观测循环带开关；identity 维度按既有先例（identity_id 标签）；均衡类指标随 5.6 机制增补（机制未存在不登记死名，contracts 注记已载）；dispatch_wait/queue_depth 维持排队子系统与容量快照既有职责边界；验证报告组 6 第 3 节）
+- [x] 6.3 运行单元、真实 Redis/PostgreSQL 集成、双副本测试、typecheck 与 `openspec validate add-seat-pool-scheduling --strict`，预期 core 全部通过；policy 未解除阻塞的场景在验证报告逐项标记，不得标为已验收。（2026-12-29 勾选：本地部分全绿=seat-router 单测 64 文件 958 用例 + typecheck + strict valid + contracts 365；真实 Redis/PG 集成与双副本测试 DEFERRED 九江真机（repo 本地不起容器政策），已在验证报告组 6 第 4 节逐项登记；policy 场景 5.1–5.6 保持 BLOCKED 原样未宣称验收）
+- [x] 6.4 更新 README 的策略配置、熔断恢复、冷却与 E3/E8 前置说明，预期运维可按步骤查看状态、人工解冻和回滚策略。（2026-12-29 勾选：84f4cc9 新增「坐席池调度」章节，含状态/事件/指标入口、策略端点、熔断人工恢复幂等语义、冷却恢复边界（配额类当前无自动恢复的如实说明与人工解冻两步操作）、E3/E8 前置说明）

@@ -289,3 +289,35 @@ support.ts 的 2 处删除位于既有 `truncateBusinessTables`：TRUNCATE 语�
 - 6.2 补齐身份状态、均衡、冷却、重绑定、熔断与排队指标及告警数据，预期可按 caller、身份、通道区分，指标名符合 contracts。
 - 6.3 运行单元、真实 Redis/PostgreSQL 集成、双副本测试、typecheck 与 `openspec validate add-seat-pool-scheduling --strict`，预期 core 全部通过；policy 未解除阻塞的场景在验证报告逐项标记，不得标为已验收。
 - 6.4 更新 README 的策略配置、熔断恢复、冷却与 E3/E8 前置说明，预期运维可按步骤查看状态、人工解冻和回滚策略。
+
+# 验证报告：组 6（tasks 6.1–6.4）
+
+## 1. 范围声明
+
+- 本报告覆盖 tasks 6.1–6.4 的本地可执行部分（2026-12-29，worktree `pool-sched-group6`）。
+- 交付提交：b619181（contracts 三指标登记）、e4de6f0（指标接线与埋点）、0fb8fba（台账聚合读面适配器）、84f4cc9（README 调度运维章节）。
+- 真机项（真实 Redis/PostgreSQL 集成、双副本一致性、add-agy-runtime 测试实例）按仓库「本地不起容器」政策 DEFERRED 九江，逐项见第 4 节，不冒充已验证。
+
+## 2. 实测命令与结果
+
+- `npm run typecheck`（seat-router）：通过。
+- `npx vitest run`（seat-router 全量单测）：64 文件 / 958 用例全绿（基线 893+3 文件收集失败系 worktree 缺 ledger-client dist，补建后复现集为全绿；新增 4 个测试文件）。
+- `npm test`（shared/contracts）：365 用例全绿（含新登记三指标的注册表参数化断言）。
+- `openspec validate add-seat-pool-scheduling --strict`：valid。
+- lint：改动文件（8 个存量 + 4 个新增）biome 零诊断；根 `scripts/lint-baseline.mjs` 在 master 与本 worktree 输出完全一致（超基线条目全部来自已合并的 web/console 页面，非本组引入，verify-all 不含该步故 master 未暴露——已如实记录，待 console 侧另行修复）。
+
+## 3. 组 6 交付物
+
+- 6.2 指标：`jupiter_identity_state_count`/`jupiter_identity_rejections_total` 由「注册未埋点」转为实埋（SchedulingMetrics 首次装配进派发栈；FaultHandler 补上此前缺失的拒绝指标注入）；新增冷却/重绑定/熔断三指标（contracts b619181）与五处埋点（判入 enter 两点、到期 exit 一点、重绑定、熔断 open/restore）。`jupiter_dispatch_wait_ms` 维持排队子系统职责（capacity-metrics 头注释口径），`jupiter_queue_depth` 由容量快照承载（桩源注记 dataQuality），两者均不在本组越权接线。
+- 6.1 真实聚合：`LedgerUsageAggregator`（调 seat-ledger `GET /ledger/v1/aggregate/identities`，admin Bearer，错误统一折算 `SchedulingUsageUnavailableError`）+ fetch 注入式单测 5 例。fake core 双副本验证已在组 2-4 报告完成。
+- 6.4 README：坐席池调度运维章节（状态/事件/指标入口、策略端点、熔断人工恢复幂等语义、冷却语义与恢复边界、E3/E8 前置说明）。
+- 6.3：本地验证电池全绿（见第 2 节）。
+
+## 4. 已知限制与偏差登记（DEFERRED-九江真机 / BLOCKED-ON）
+
+- 双副本一致性（粘滞/占用/熔断/key 吊销）真实 Redis/PG 集成与双副本测试：DEFERRED 九江（repo 政策：本地不起容器；fake core 验证已覆盖语义层）。
+- add-agy-runtime 测试实例：DEFERRED 真机（实弹）。
+- 均衡类指标：未登记（机制随 5.6 交付时随消费方一起增补，避免无消费方死名——contracts 注记已载）。
+- 装配点：聚合读面不进运行路径（5.6 唯一消费方 BLOCKED-ON-E3/E8），避免死装配。
+- 配额类冷却无自动恢复路径（5.3 BLOCKED-ON-E3；管理 API 不开放冷却字段写入系 identity-service 明文裁定）：README「冷却语义与恢复边界」已写明人工解冻两步操作（清 PG 标记 + 删 Redis 状态键）。
+- policy 未解除项逐项标记：tasks 5.1–5.6 保持 BLOCKED-ON-E3/E8 原样（见下方未实施登记），本组未宣称任何策略行为已验证。

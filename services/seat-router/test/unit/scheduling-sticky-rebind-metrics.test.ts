@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-
-import { StickyManager } from '../../src/scheduling/sticky-manager.js';
 import type { StickyBinding } from '../../src/scheduling/identity-state-store.js';
+import { StickyManager } from '../../src/scheduling/sticky-manager.js';
 
 /**
  * StickyManager 重绑定埋点单元测试（add-seat-pool-scheduling tasks 6.2）。
