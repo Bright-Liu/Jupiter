@@ -165,6 +165,25 @@ describe('runQuotaDiff 身份级报告', () => {
     await runQuotaDiff(runner, dailyParams());
 
     expect(executed[0]!.sql).toContain('ORDER BY identity_id, model');
+    // 防回归（评审 1）：SELECT 的非聚合列必须有 GROUP BY，缺了 PG 报 42803
+    // （quota_diff 在真库恒 500）；fake runner 不解析 SQL，这里钉住文本。
+    expect(executed[0]!.sql).toContain('GROUP BY identity_id, model');
+  });
+
+  it('平台查询 GROUP BY 在通道过滤之后（daily 的 channel 条件仍在 WHERE 段）', async () => {
+    const { runner, executed } = makeQueuedRunner([
+      [],
+      [],
+    ]);
+
+    await runQuotaDiff(runner, dailyParams());
+
+    const sql = executed[0]!.sql;
+    // channel = $3 是 WHERE 的延续，必须出现在 GROUP BY 之前
+    const channelIndex = sql.indexOf('AND channel = $3');
+    const groupByIndex = sql.indexOf('GROUP BY identity_id, model');
+    expect(channelIndex).toBeGreaterThan(-1);
+    expect(groupByIndex).toBeGreaterThan(channelIndex);
   });
 });
 

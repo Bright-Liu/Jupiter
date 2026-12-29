@@ -264,8 +264,10 @@ describe('migrations (seat_ledger schema)', () => {
       VALUES ($1, $2, 'caller-a', 'glm-5', $3, 'identity-a', 'seat', 'sess-1', 1, now())`;
     // 合法行
     await admin.query(base, ['att-ok', 'corr-ok', 'channel1']);
-    // channel 越界
-    await expect(admin.query(base, ['att-bad-channel', 'corr-1', 'channel3'])).rejects.toMatchObject({ code: '23514' });
+    // channel3（PAYG 兜底）已由 20261229120000_allow_channel3_attempts 放行
+    await admin.query(base, ['att-channel3-ok', 'corr-ch3', 'channel3']);
+    // channel 越界（三通道之外的值仍被 CHECK 拒绝）
+    await expect(admin.query(base, ['att-bad-channel', 'corr-1', 'channelX'])).rejects.toMatchObject({ code: '23514' });
     // status 越界
     await expect(
       admin.query(

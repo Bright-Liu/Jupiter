@@ -94,6 +94,9 @@ const CHANNEL_BY_KIND: Partial<Record<LedgerKind, string>> = {
  * 平台侧按 (identity_id, model) 的明细聚合（身份级收敛的输入）。
  * 先取模型粒度是为了把「每个模型各贡献多少」写进报告 note，总量在
  * convergeIdentityTotals 收敛；查询_count 按次计量、total_tokens 通道二口径求和。
+ * 非聚合列 identity_id/model 必须与 count/sum 同现于 GROUP BY（评审 1：缺
+ * GROUP BY 时 PG 报 42803，quota_diff 在真库恒 500；02e68f3 重写时丢失）。
+ * GROUP BY 在调用点拼在通道过滤之后、ORDER BY 之前。
  */
 const PLATFORM_MODEL_DETAIL_SQL =
   `SELECT identity_id, model, ` +
@@ -101,6 +104,9 @@ const PLATFORM_MODEL_DETAIL_SQL =
   `COALESCE(sum(total_tokens), 0)::text AS total_tokens ` +
   `FROM attempts ` +
   `WHERE ${EFFECTIVE_TIME_SQL} >= $1 AND ${EFFECTIVE_TIME_SQL} < $2`;
+
+/** GROUP BY 子句：与 SELECT 的两个非聚合列对齐，缺了就是 42803。 */
+const PLATFORM_MODEL_GROUP_BY_SQL = 'GROUP BY identity_id, model';
 
 /** PLATFORM_MODEL_DETAIL_SQL 的一行（pg bigint 列以字符串返回）。 */
 export interface PlatformModelDetailRow {
@@ -186,7 +192,8 @@ export async function runQuotaDiff(
       ? [params.windowStart, params.windowEnd, channel]
       : [params.windowStart, params.windowEnd];
   const platformResult = await runner.query(
-    `${PLATFORM_MODEL_DETAIL_SQL}${channelCondition} ORDER BY identity_id, model`,
+    `${PLATFORM_MODEL_DETAIL_SQL}${channelCondition} ` +
+      `${PLATFORM_MODEL_GROUP_BY_SQL} ORDER BY identity_id, model`,
     platformParams
   );
   const convergences = convergeIdentityTotals(
