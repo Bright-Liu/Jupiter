@@ -10,8 +10,11 @@
  *   3. ledger.close   —— 台账 HTTP writer 有界排空（tasks 2.4，可选目标：
  *      未注入台账生产端时本步跳过、不产生结果项）；排在 app.close 之后是因为
  *      在飞请求的台账事件要先落完，排空在 redis/pool 关闭前完成；
- *   4. redis.close    —— closeAdmissionRedis：优先 quit 排空缓冲命令，失败改 disconnect；
- *   5. pool.end       —— 归还并关闭全部 PG 连接。
+ *   4. oauth.close    —— GE OAuth 刷新运行时停机（add-ge-credential-refresh
+ *      tasks 2.1/2.6，可选目标）：撤销主动刷新与回写重试定时器（在途刷新等待
+ *      自然结束，请求有超时上限）；未注入 OAuth provider 时跳过；
+ *   5. redis.close    —— closeAdmissionRedis：优先 quit 排空缓冲命令，失败改 disconnect；
+ *   6. pool.end       —— 归还并关闭全部 PG 连接。
  *
  * 可测性：序列收敛为纯函数，逐步返回结果（步骤名 + 成败 + 脱敏错误摘要），
  * 单元测试用假 server/app/redis/pool 记录调用顺序并注入单步故障；
@@ -28,11 +31,12 @@ import type { Pool } from 'pg';
 
 import { redactText } from '../redact.js';
 
-/** 关闭步骤名，枚举顺序即执行顺序（ledger.close 可选，无目标时不在结果里）。 */
+/** 关闭步骤名，枚举顺序即执行顺序（ledger.close/oauth.close 可选，无目标时不在结果里）。 */
 export type ShutdownStepName =
   | 'server.close'
   | 'app.close'
   | 'ledger.close'
+  | 'oauth.close'
   | 'redis.close'
   | 'pool.end';
 
@@ -51,6 +55,8 @@ export interface ShutdownTargets {
   app: { close(): Promise<void> };
   /** 台账 HTTP writer（tasks 2.4）；缺省时 ledger.close 步骤整体跳过。 */
   ledgerWriter?: { close(): Promise<void> };
+  /** GE OAuth 刷新运行时（tasks 2.6）；缺省时 oauth.close 步骤整体跳过。 */
+  oauth?: { close(): Promise<void> };
   /** 准入 Redis 客户端（closeAdmissionRedis 消费）。 */
   redis: Redis;
   /** PG 连接池。 */
@@ -74,6 +80,9 @@ export async function shutdownAdapter(targets: ShutdownTargets): Promise<Shutdow
     ['app.close', () => targets.app.close()],
     ...(targets.ledgerWriter !== undefined
       ? [['ledger.close', () => targets.ledgerWriter!.close()] as const]
+      : []),
+    ...(targets.oauth !== undefined
+      ? [['oauth.close', () => targets.oauth!.close()] as const]
       : []),
     ['redis.close', () => closeAdmissionRedis(targets.redis)],
     ['pool.end', () => targets.pool.end()],

@@ -26,6 +26,27 @@ export interface HealthCheckers {
   checkPostgres?: HealthChecker;
   /** Redis 连通性探针（生产实现为 `PING`）。缺省视为不可用。 */
   checkRedis?: HealthChecker;
+  /**
+   * 非密凭据状态快照（add-ge-credential-refresh tasks 2.6）：assistant-adapter
+   * 注入 OAuth 凭据选择器的状态输出（mode/state/expiresInSeconds）。缺省不输出
+   * credential 字段（seat-router 等消费方响应体保持原形状）。
+   * 刷新失败不改变 ready 判定（liveness/readiness 不因刷新失败重启 Pod）。
+   */
+  credentialStatus?: () => CredentialHealth | null;
+}
+
+/** 凭据健康快照：只含模式、状态机枚举与剩余秒数，绝不含令牌值。 */
+export interface CredentialHealth {
+  mode: 'static' | 'oauth';
+  state:
+    | 'unconfigured'
+    | 'cold'
+    | 'active'
+    | 'refreshing'
+    | 'refresh_failing'
+    | 'invalid_grant'
+    | 'revoked_local';
+  expiresInSeconds: number | null;
 }
 
 /** 单个依赖的检查结果：只允许这两种枚举值，杜绝把错误细节带进响应体。 */
@@ -48,10 +69,11 @@ async function checkWithTimeout(check: HealthChecker, timeoutMs: number): Promis
   }
 }
 
-/** 就绪响应体：状态加依赖枚举，没有其他字段。 */
+/** 就绪响应体：状态加依赖枚举；注入 credentialStatus 时附加 credential 字段。 */
 interface ReadinessBody {
   status: 'ok' | 'unavailable';
   dependencies: { postgres: DependencyStatus; redis: DependencyStatus };
+  credential?: CredentialHealth;
 }
 
 /** 注册健康检查路由。探针由 server.ts 注入真实依赖；测试注入可控探针。 */
@@ -73,6 +95,17 @@ export function registerHealthRoutes(app: FastifyInstance, checkers: HealthCheck
     if (redis.status === 'rejected') body.dependencies.redis = 'unavailable';
     if (body.dependencies.postgres === 'unavailable' || body.dependencies.redis === 'unavailable') {
       body.status = 'unavailable';
+    }
+    // 凭据状态是附加信息：快照抛错只降级为不输出该字段，不影响 ready 判定。
+    if (checkers.credentialStatus !== undefined) {
+      try {
+        const credential = checkers.credentialStatus();
+        if (credential !== null) {
+          body.credential = credential;
+        }
+      } catch (error) {
+        app.log.warn({ err: error }, 'credential status snapshot failed');
+      }
     }
     // 拒绝理由（含未配置探针的装配错误）只留在服务端日志侧，绝不进响应体。
     for (const result of [postgres, redis]) {

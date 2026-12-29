@@ -64,6 +64,7 @@ import {
   matchModelPattern,
   registerHealthRoutes,
   type AdmissionRedis,
+  type CredentialHealth,
 } from '@jupiter/admission';
 import { Registry } from 'prom-client';
 
@@ -127,6 +128,12 @@ export interface AdapterAppDeps {
    * createLedgerWriterMetrics 的闭包）；缺省不同步（测试隔离用）。
    */
   metricsSync?: () => void;
+  /**
+   * /health/ready 附加的非密凭据状态快照（add-ge-credential-refresh tasks 2.6）：
+   * 生产接线 StaticFallbackCredentialProvider.status；缺省不输出 credential 字段
+   * （响应体保持共享包原形状，既有断言不受影响）。
+   */
+  credentialStatus?: () => CredentialHealth | null;
   /**
    * 逐请求访问日志出口（registerRequestLog）。缺省不记（测试隔离用）；
    * 生产装配注入一行一个 JSON 对象的出口，字段见 observability.ts。
@@ -568,6 +575,7 @@ export function buildAdapterApp(deps: AdapterAppDeps): FastifyInstance {
   // ── 第 7 段（只读端点）：健康检查（匿名）；探针注入真实依赖，1s 超时在共享包内施加。
   //    注册位置在 correlationHook/errorHandler 之后，ready 响应头同样含关联 ID。──
   registerHealthRoutes(app, {
+    credentialStatus: deps.credentialStatus,
     checkPostgres: async () => {
       await deps.pool.query('SELECT 1');
     },

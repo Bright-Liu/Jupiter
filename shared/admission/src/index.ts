@@ -104,4 +104,4 @@ export {
   HEALTH_CHECK_TIMEOUT_MS,
   registerHealthRoutes,
 } from './health/routes.js';
-export type { HealthChecker, HealthCheckers } from './health/routes.js';
+export type { CredentialHealth, HealthChecker, HealthCheckers } from './health/routes.js';

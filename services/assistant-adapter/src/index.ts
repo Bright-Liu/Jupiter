@@ -25,6 +25,7 @@
  */
 
 import { createAdmissionRedis } from '@jupiter/admission';
+import { readFile } from 'node:fs/promises';
 import { Registry } from 'prom-client';
 
 import { createAdmissionPool } from './admission/pool.js';
@@ -34,10 +35,25 @@ import { createLedgerProducer } from './ledger/producer.js';
 import { buildAdapterApp } from './server/app.js';
 import { createLedgerWriterMetrics } from './server/ledger-writer-metrics.js';
 import { createAttemptMetrics } from './server/metrics.js';
+import { createGeCredentialMetrics } from './server/oauth-metrics.js';
 import type { RequestLog } from './server/observability.js';
 import { shutdownAdapter } from './server/shutdown.js';
-import { StaticTokenCredentialProvider } from './upstream/credentials.js';
+import { StaticFallbackCredentialProvider } from './upstream/credentials.js';
+import { CredentialFileStore } from './upstream/credential-files.js';
+import { KubernetesSecretStore } from './upstream/k8s-secret-store.js';
+import { OAuthRefreshTokenProvider } from './upstream/oauth-token-provider.js';
+import { GE_REFRESH_LOCK_KEY, createRefreshLock } from './upstream/refresh-lock.js';
 import { redactText } from './redact.js';
+
+/** 本 change 的 OAuth Secret 名（与 deploy/k8s/assistant-adapter.yaml 逐字一致）。 */
+const GE_OAUTH_SECRET_NAME = 'assistant-adapter-ge-oauth';
+/** ServiceAccount 挂载的命名空间文件（集群内约定路径）。 */
+const SA_NAMESPACE_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
+
+/** 启动与运行期告警出口：一行 JSON，消息经脱敏。 */
+const warnLog = (message: string): void => {
+  console.warn(JSON.stringify({ msg: redactText(message) }));
+};
 
 main().catch((error: unknown) => {
   if (error instanceof ConfigError) {
@@ -80,6 +96,52 @@ async function main(): Promise<void> {
   // （writer 降级），onLedger 退化为纯关联日志；故障不中断模型流（producer.ts）。
   const ledger = createLedgerProducer(config, log);
 
+  // GE OAuth 凭据刷新运行时（add-ge-credential-refresh tasks 2.1/2.6）。
+  // 双 provider 选择：凭据目录三键就位 → OAuth；缺位 → 静态 GE_BEARER_TOKEN
+  // （StaticFallbackCredentialProvider 内部处理；目录缺位时行为与旧镜像一致）。
+  const geFiles = new CredentialFileStore(config.geOAuth.credentialsDir, config.geOAuth.fileCacheTtlMs);
+  // 命名空间取 SA 挂载文件（集群内必然存在）；读本机/测试环境缺失时 'unknown'，
+  // 仅影响审计事件与回写定位，不影响刷新本体。
+  let namespace = 'unknown';
+  try {
+    namespace = (await readFile(SA_NAMESPACE_FILE, 'utf8')).trim() || namespace;
+  } catch {
+    // 无 SA 挂载（本地/测试）：回写器同时失去凭据来源，下面一并关闭。
+  }
+  const oauthMetrics = createGeCredentialMetrics(registry);
+  const oauthProvider = new OAuthRefreshTokenProvider({
+    now: Date.now,
+    readCredentials: (options) => geFiles.read(options),
+    fetchImpl: fetch,
+    tokenUrl: config.geOAuth.tokenUrl,
+    refreshSkewSeconds: config.geOAuth.refreshSkewSeconds,
+    refreshTimeoutMs: config.geOAuth.refreshTimeoutMs,
+    backoffBaseMs: config.geOAuth.backoffBaseMs,
+    backoffMaxMs: config.geOAuth.backoffMaxMs,
+    invalidGrantRetryMs: config.geOAuth.invalidGrantRetryMs,
+    // 回写器仅在开关开启且 SA 命名空间可读时装配；无 RBAC/确认不轮换时关开关。
+    writer: config.geOAuth.rotationWritebackEnabled
+      ? new KubernetesSecretStore({ namespace, secretName: GE_OAUTH_SECRET_NAME, logWarn: warnLog })
+      : null,
+    lock:
+      config.geOAuth.refreshLockTtlMs > 0
+        ? createRefreshLock(redis as never, GE_REFRESH_LOCK_KEY, config.geOAuth.refreshLockTtlMs)
+        : null,
+    events: (event) => {
+      log.info(event, 'ge credential event');
+    },
+    metrics: oauthMetrics,
+    // 通道一 v1 单身份：身份标识用通道别名（非密不透明标识，不是邮箱）。
+    identityId: 'channel1-ge-oauth',
+    secretRef: { namespace, name: GE_OAUTH_SECRET_NAME },
+    logWarn: warnLog,
+  });
+  const provider = new StaticFallbackCredentialProvider({
+    filesRead: () => geFiles.read(),
+    oauth: oauthProvider,
+    staticToken: config.bearerToken,
+  });
+
   const app = buildAdapterApp({
     pool,
     redis,
@@ -95,9 +157,11 @@ async function main(): Promise<void> {
     // 台账 writer 指标（tasks 2.6）：渲染前把 writer 队列/丢弃/死信/发送/关停
     // 计数差值同步进同一注册表；writer 降级（空实现）时计数恒零，序列仍可见。
     metricsSync: createLedgerWriterMetrics(registry, ledger.writer),
+    // 非密凭据状态进 /health/ready（tasks 2.6）：刷新失败不改 ready 判定。
+    credentialStatus: () => provider.status(),
     executor: {
       fetchImpl: fetch,
-      provider: new StaticTokenCredentialProvider(config.bearerToken),
+      provider,
       onLedger: ledger.onLedger,
       metrics: createAttemptMetrics(registry),
       // 工具模拟结构化事件（design D8）：与访问日志同一 JSON 出口。
@@ -123,6 +187,8 @@ async function main(): Promise<void> {
       // ledger.close（tasks 2.4）：在 app.close 排空在飞请求之后、redis/pool 之前
       // 有界排空台账批；producer.close 委托 writer.close（内部超时保护）。
       ledgerWriter: { close: () => ledger.close() },
+      // oauth.close（tasks 2.6）：撤销刷新/回写定时器（在途请求有超时上限自然收尾）。
+      oauth: { close: () => Promise.resolve(oauthProvider.close()) },
       redis,
       pool,
     })
