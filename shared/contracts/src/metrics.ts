@@ -274,6 +274,35 @@ export const METRIC_CATALOG: readonly MetricDefinition[] = [
     source: 'harden-dispatch-state-machine design.md D7',
   },
 
+  // 调度策略面指标（add-seat-pool-scheduling tasks 6.2 登记）：冷却、粘滞重绑定、
+  // 熔断/恢复三类机制事件计数。均衡出票类指标不在本批登记——其机制（共享储备
+  // 百分位排序）随 tasks 5.6（BLOCKED-ON-E3/E8）交付，机制落地时随消费方一起
+  // 增补，避免登记无消费方的死名。
+  {
+    name: 'jupiter_identity_cooldown_total',
+    type: 'counter',
+    labels: ['identity_id', 'direction'],
+    description:
+      '身份冷却状态迁移计数，direction 白名单 enter/exit（enter=故障处置判入冷却，exit=冷却截止到期恢复）',
+    source: 'add-seat-pool-scheduling tasks 6.2',
+  },
+  {
+    name: 'jupiter_sticky_rebinds_total',
+    type: 'counter',
+    labels: ['reason'],
+    description:
+      '粘滞重绑定计数，reason 取重绑定原因白名单 binding_dangling/state_frozen/tos_frozen/disabled/quota_exhausted（与 sticky_rebind 审计事件 reason 同源）',
+    source: 'add-seat-pool-scheduling tasks 6.2',
+  },
+  {
+    name: 'jupiter_breaker_transitions_total',
+    type: 'counter',
+    labels: ['scope', 'direction'],
+    description:
+      '熔断与恢复迁移计数，scope 白名单 pool/channel（scope 串 channel:channel2 归一为 channel），direction 白名单 open/restore',
+    source: 'add-seat-pool-scheduling tasks 6.2',
+  },
+
   // 台账服务端指标（complete-ledger-pipeline tasks 4.4 登记，原名由 add-seat-ledger
   // task 10 与 tasks 3.6 先行产出）：seat-ledger /metrics 暴露，命名与
   // services/seat-ledger/src/metrics.ts 的 LEDGER_METRIC_NAMES 一一对应。

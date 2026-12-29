@@ -221,6 +221,35 @@
       "type": "counter"
     },
     {
+      "description": "身份冷却状态迁移计数，direction 白名单 enter/exit（enter=故障处置判入冷却，exit=冷却截止到期恢复）",
+      "labels": [
+        "identity_id",
+        "direction"
+      ],
+      "name": "jupiter_identity_cooldown_total",
+      "source": "add-seat-pool-scheduling tasks 6.2",
+      "type": "counter"
+    },
+    {
+      "description": "粘滞重绑定计数，reason 取重绑定原因白名单 binding_dangling/state_frozen/tos_frozen/disabled/quota_exhausted（与 sticky_rebind 审计事件 reason 同源）",
+      "labels": [
+        "reason"
+      ],
+      "name": "jupiter_sticky_rebinds_total",
+      "source": "add-seat-pool-scheduling tasks 6.2",
+      "type": "counter"
+    },
+    {
+      "description": "熔断与恢复迁移计数，scope 白名单 pool/channel（scope 串 channel:channel2 归一为 channel），direction 白名单 open/restore",
+      "labels": [
+        "scope",
+        "direction"
+      ],
+      "name": "jupiter_breaker_transitions_total",
+      "source": "add-seat-pool-scheduling tasks 6.2",
+      "type": "counter"
+    },
+    {
       "description": "台账 attempts 行成功写入累计（按批行数，含 ingest 路由写入）",
       "labels": [],
       "name": "jupiter_ledger_write_success_total",
