@@ -104,4 +104,14 @@ describe('recomputeAggregates 分类桶参数', () => {
     expect(insert.params[2]).toBe(KEY.window_start);
     expect(insert.params[3]).toBe('gemini-3.8-flash');
   });
+
+  it('DELETE 与 INSERT 重算都按 model = $4 过滤，避免跨模型混算聚合行', async () => {
+    const { runner, executed } = makeFakeRunner();
+
+    await recomputeAggregates(runner, [KEY]);
+
+    const [del, insert] = executed;
+    expect(del!.sql).toContain('model = $4');
+    expect(insert!.sql).toMatch(/\bAND\s+model\s*=\s*\$4\b/);
+  });
 });
