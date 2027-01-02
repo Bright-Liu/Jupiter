@@ -148,6 +148,7 @@ export async function recomputeAggregates(
        FROM attempts
        WHERE identity_id = $1
          AND channel = '${channel}'
+         AND model = $4
          AND coalesce(finished_at, started_at, received_at) >= $3::timestamptz
          AND coalesce(finished_at, started_at, received_at) < $3::timestamptz + interval '${windowLength}'`,
       [
